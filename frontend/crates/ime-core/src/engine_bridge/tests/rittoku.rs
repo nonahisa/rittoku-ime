@@ -1,0 +1,942 @@
+// rittoku: Rittoku IME で足した試し（構造の整理 2.1 で元の tests から移した。中身は替えていない）
+use super::*;
+
+/// オリジナルIME：打っている途中に読み全体の候補をもう受けていても、スペースでは、核へ「もしかして」を確かめ直す
+/// 頼み（recheck）を送る。答えの2番目のひらがなの直し（もちろん）が窓に出て、1番目は選んだまま
+#[test]
+fn space_rechecks_the_typo_fix_with_the_core() {
+    let (mut bridge, mock) = bridge_with_mock();
+    type_str(&mut bridge, "morochinn");
+    mock.set_result("もろちん", &["もろちん", "諸ちん"]);
+    bridge.apply_async_result();
+    let before = mock.dispatched_readings().len();
+    bridge.handle_space();
+    let after = mock.dispatched_readings();
+    assert_eq!(after.len(), before + 1, "スペースで確かめ直しの頼みを送る");
+    assert_eq!(after.last().map(String::as_str), Some("もろちん"));
+    let last_id = mock.state.dispatched.borrow().last().unwrap().0;
+    assert_eq!(crate::child_daemon::recheck_req(), last_id, "確かめ直しの印");
+    mock.set_result("もろちん", &["もろちん", "もちろん", "諸ちん"]);
+    let actions = bridge.apply_async_result();
+    let shown = actions.iter().find_map(|a| match a {
+        Action::ShowCandidates { list, selected } => Some((list.clone(), *selected)),
+        _ => None,
+    });
+    let (list, selected) = shown.expect("窓を出し直す");
+    assert_eq!(list.get(1).map(String::as_str), Some("もちろん"), "並び：{list:?}");
+    assert_eq!(selected, 0);
+}
+
+/// オリジナルIME：打っているあいだはエンジンが zenz なしで速く答え、手が 0.3秒ほど止まったら
+/// 裏で zenz の並べ直しを頼む。読みが変わっていなければ、見える字と候補を入れ替える
+#[test]
+fn a_pause_reorders_the_conversion_with_zenz() {
+    let (mut bridge, mock) = bridge_with_mock();
+    type_str(&mut bridge, "kareha");
+    mock.set_result("かれは", &["枯れは", "彼は"]);
+    assert_eq!(preedit(&bridge.apply_async_result()).as_deref(), Some("枯れは"));
+    let wait = bridge.deferred_for().expect("並べ直しの時を待つ");
+    assert!(wait <= Duration::from_millis(REORDER_IDLE_MS) && wait >= Duration::from_millis(REORDER_IDLE_MS - 50), "{wait:?}");
+    let before = mock.dispatched_readings().len();
+    assert!(bridge.tick().is_empty());
+    assert_eq!(mock.dispatched_readings().len(), before, "0.3秒たつ前は頼まない");
+    bridge.reorder.as_mut().unwrap().until = Instant::now();
+    assert!(bridge.tick().is_empty(), "頼むだけで、見える字はまだ変えない");
+    let sent = mock.dispatched_readings();
+    assert_eq!(sent.len(), before + 1);
+    assert_eq!(sent.last().map(String::as_str), Some("かれは"));
+    let id = mock.state.dispatched.borrow().last().unwrap().0;
+    assert_eq!(bridge.reorder_sent, id, "並べ直しの印");
+    assert!(bridge.deferred_for().is_none(), "1回だけ頼む");
+    mock.set_result("かれは", &["彼は", "枯れは"]);
+    assert_eq!(preedit(&bridge.apply_async_result()).as_deref(), Some("彼は"));
+    assert!(bridge.deferred_for().is_none(), "並べ直しの答えのあとは、もう頼まない");
+    // スペースで開く窓も、並べ直した順
+    let shown = bridge.handle_space().actions.into_iter().find_map(|a| match a {
+        Action::ShowCandidates { list, .. } => Some(list),
+        _ => None,
+    });
+    assert_eq!(shown.and_then(|l| l.first().cloned()).as_deref(), Some("彼は"));
+}
+
+/// 並べ直しを頼んだあとも打ち続けていたら（読みが変わったら）、その答えは捨てる
+#[test]
+fn a_reorder_is_dropped_when_the_reading_moved_on() {
+    let reordered = |id: u64| EngineResult {
+        req_id: id,
+        reading: "かれは".into(),
+        candidates: vec!["彼は".into(), "枯れは".into()],
+        ..Default::default()
+    };
+    let (mut bridge, mock) = bridge_with_mock();
+    type_str(&mut bridge, "kareha");
+    mock.set_result("かれは", &["枯れは", "彼は"]);
+    bridge.apply_async_result();
+    bridge.reorder.as_mut().unwrap().until = Instant::now();
+    bridge.tick();
+    let id = bridge.reorder_sent;
+    type_str(&mut bridge, "no");
+    *mock.state.next.borrow_mut() = Some(reordered(id));
+    assert!(bridge.apply_async_result().is_empty(), "打ち続けた：捨てる");
+    // 手が止まる前に打ち続けたら、頼まない
+    let (mut bridge, mock) = bridge_with_mock();
+    type_str(&mut bridge, "kareha");
+    mock.set_result("かれは", &["枯れは", "彼は"]);
+    bridge.apply_async_result();
+    type_str(&mut bridge, "no");
+    bridge.reorder.as_mut().unwrap().until = Instant::now();
+    let before = mock.dispatched_readings().len();
+    bridge.tick();
+    assert_eq!(mock.dispatched_readings().len(), before, "読みが変わった：頼まない");
+}
+
+/// 並べ直しの答えが、スペースで窓を開いたあとに着いたとき：読みは同じなので入れ替える（エンジンはこの並べ方を覚え、
+/// あとの確かめ直しも同じ並べ方で答える）。選び直した候補は、字で選んだまま
+#[test]
+fn a_reorder_after_space_swaps_the_window_and_keeps_the_choice() {
+    let reordered = |id: u64| EngineResult {
+        req_id: id,
+        reading: "かれは".into(),
+        candidates: vec!["彼は".into(), "枯れは".into(), "離れは".into()],
+        ..Default::default()
+    };
+    let window = |actions: &[Action]| {
+        actions.iter().find_map(|a| match a {
+            Action::ShowCandidates { list, selected } => Some((list.clone(), *selected)),
+            _ => None,
+        })
+    };
+    let (mut bridge, mock) = bridge_with_mock();
+    type_str(&mut bridge, "kareha");
+    mock.set_result("かれは", &["枯れは", "離れは", "彼は"]);
+    bridge.apply_async_result();
+    bridge.reorder.as_mut().unwrap().until = Instant::now();
+    bridge.tick();
+    let id = bridge.reorder_sent;
+    bridge.handle_space();
+    *mock.state.next.borrow_mut() = Some(reordered(id));
+    let (list, selected) = window(&bridge.apply_async_result()).expect("窓を出し直す");
+    assert_eq!((list[0].as_str(), selected), ("彼は", 0));
+    // 選び直してから着いたら、選んだ字のまま
+    let (mut bridge, mock) = bridge_with_mock();
+    type_str(&mut bridge, "kareha");
+    mock.set_result("かれは", &["枯れは", "離れは", "彼は"]);
+    bridge.apply_async_result();
+    bridge.reorder.as_mut().unwrap().until = Instant::now();
+    bridge.tick();
+    let id = bridge.reorder_sent;
+    bridge.handle_space();
+    bridge.handle_down();
+    *mock.state.next.borrow_mut() = Some(reordered(id));
+    let (list, selected) = window(&bridge.apply_async_result()).expect("窓を出し直す");
+    assert_eq!(list[selected], "離れは", "{list:?}");
+}
+
+/// オリジナルIME：エンジンが位置を決めた候補（印。ノートPC用の版では上から2個）を戻すのは、作者が自分で決めたこと
+/// （ユーザー辞書の語・表示しない候補）より前の段で。作者の登録した語を2個の後ろへ押し下げず、隠した候補を戻さない
+#[test]
+fn the_engines_pins_do_not_override_the_authors_own_words() {
+    let dir = std::env::temp_dir().join(format!("setsuna-bridge-pins-own-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut bridge, mock) = bridge_with_mock();
+    let (entries, _) = crate::user_dict::parse("かさ\t笠\t名詞\n");
+    bridge.set_user_dict(Some(crate::user_dict::UserDict::new(&entries)));
+    bridge.set_hidden(Some(crate::hidden::Hidden::at(dir.join("hidden.jsonl"))));
+    let convert = |bridge: &mut EngineBridge| {
+        type_str(bridge, "kasa");
+        let req_id = mock.state.dispatched.borrow().iter().rev().find(|(_, _, r)| r == "かさ").map_or(1, |r| r.0);
+        *mock.state.next.borrow_mut() = Some(EngineResult {
+            req_id,
+            reading: "かさ".to_string(),
+            candidates: ["傘", "嵩", "暈"].iter().map(|s| s.to_string()).collect(),
+            scores: vec![0.0; 3],
+            pinned: vec![true, true, false],
+            ..Default::default()
+        });
+        bridge.apply_async_result();
+        bridge.handle_space()
+    };
+    let (list, _) = shown(&convert(&mut bridge).actions).unwrap();
+    assert_eq!(list[0], "笠", "{list:?}");
+    assert_eq!(&list[1..3], ["傘", "嵩"], "{list:?}");
+    // 印の付いた 嵩 を隠す（Ctrl+Delete）と、次から出ない
+    bridge.handle_down();
+    bridge.handle_down();
+    bridge.handle_forget_candidate();
+    bridge.handle_escape();
+    bridge.handle_escape();
+    let (list, _) = shown(&convert(&mut bridge).actions).unwrap();
+    assert!(!list.contains(&"嵩".to_string()), "{list:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// オリジナルIME：直前が英字でも、句読点は 、。 のまま
+/// （英文の頭の大文字・i→I は今のまま。Shift で打った英字の続きは英字のまま）
+#[test]
+fn japanese_input_keeps_its_punctuation_after_english() {
+    let (mut bridge, _mock) = bridge_with_mock();
+    bridge.set_app_context(Some("This is a pen"));
+    let out = bridge.handle_punctuation("。");
+    assert_eq!(preedit(&out.actions).as_deref(), Some("。"));
+    bridge.handle_escape();
+    bridge.set_app_context(Some("OK"));
+    let out = bridge.handle_punctuation("、");
+    assert_eq!(preedit(&out.actions).as_deref(), Some("、"));
+    bridge.handle_escape();
+    // Shift で打った英字の続きは、今までどおり
+    bridge.handle_shifted_alpha('T');
+    type_str(&mut bridge, "his");
+    let out = bridge.handle_punctuation("！");
+    assert_eq!(preedit(&out.actions).as_deref(), Some("This!"));
+}
+
+#[test]
+fn japanese_input_keeps_its_punctuation_after_mixed_english() {
+    let (mut bridge, _mock) = mixed_bridge();
+    type_str(&mut bridge, "hello");
+    let out = bridge.handle_punctuation("、");
+    assert_eq!(preedit(&out.actions).as_deref(), Some("hello、"));
+}
+
+/// 六徳 IME：鍵や URL・パスワードを告げる語のような字（privacy::is_sensitive）は、選んでも学習にも予測にも書かない
+/// （学習は辞書チューニングの MCP で外の AI へ渡ることがある）
+#[test]
+fn a_sensitive_pick_is_neither_learned_nor_recorded() {
+    let dir = std::env::temp_dir().join(format!("rittoku-bridge-sensitive-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut bridge, mock) = bridge_with_mock();
+    bridge.set_learning(Some(Learning::at(dir.join("learning.jsonl"), &crate::config::LearningCfg::default())));
+    type_str(&mut bridge, "pasuwa-do");
+    mock.set_result("ぱすわーど", &["ぱすわーど", "パスワード"]);
+    bridge.apply_async_result();
+    bridge.handle_space();
+    bridge.handle_down();
+    assert_eq!(bridge.handle_enter().actions[0], Action::Commit { text: "パスワード".into() });
+    let written = std::fs::read_to_string(dir.join("learning.jsonl")).unwrap_or_default();
+    assert!(!written.contains("パスワード"), "学習に書かない：{written}");
+    // ふつうの語は今までどおり覚える（同じ学習のファイルで、新しい橋から）
+    let (mut bridge, mock) = bridge_with_mock();
+    bridge.set_learning(Some(Learning::at(dir.join("learning.jsonl"), &crate::config::LearningCfg::default())));
+    type_str(&mut bridge, "kami");
+    mock.set_result("かみ", &["神", "紙"]);
+    bridge.apply_async_result();
+    bridge.handle_space();
+    bridge.handle_down();
+    bridge.handle_enter();
+    assert!(std::fs::read_to_string(dir.join("learning.jsonl")).unwrap_or_default().contains("紙"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 六徳 IME：アプリ連動の口の段2。確定のたびに、字と読みを
+/// エンジンへ知らせる（エンジンが、作者の許した口のアプリへだけ渡す）。パスワード欄・学習しない欄と、
+/// 鍵や URL のような字は、フロントエンドから出さない
+#[test]
+fn each_commit_is_told_to_the_engine_but_not_from_a_private_field() {
+    let (mut bridge, mock) = bridge_with_mock();
+    type_str(&mut bridge, "kasano");
+    mock.set_result("かさの", &["傘の"]);
+    bridge.apply_async_result();
+    bridge.handle_enter();
+    type_str(&mut bridge, "kasano");
+    mock.set_result("かさの", &["傘の", "笠の"]);
+    bridge.apply_async_result();
+    bridge.handle_space();
+    bridge.handle_down();
+    bridge.handle_enter();
+    assert_eq!(
+        *mock.state.commits.borrow(),
+        vec![("傘の".to_string(), "かさの".to_string()), ("笠の".to_string(), "かさの".to_string())]
+    );
+    bridge.set_private_field(true);
+    type_str(&mut bridge, "kasano");
+    mock.set_result("かさの", &["傘の"]);
+    bridge.apply_async_result();
+    bridge.handle_enter();
+    bridge.set_private_field(false);
+    assert_eq!(mock.state.commits.borrow().len(), 2, "パスワード欄の確定は知らせない");
+    // 変換を通らない確定（英字の Enter・英字のあとの記号・全角の空白）も知らせる。読みは無い
+    mock.state.commits.borrow_mut().clear();
+    bridge.handle_shifted_alpha('A');
+    bridge.handle_shifted_alpha('B');
+    bridge.handle_enter();
+    bridge.handle_shifted_alpha('C');
+    bridge.handle_punctuation("「");
+    bridge.handle_escape();
+    bridge.handle_shift_space();
+    let got: Vec<(String, String)> = mock.state.commits.borrow().clone();
+    assert_eq!(
+        got,
+        vec![("AB".to_string(), String::new()), ("C".to_string(), String::new()), ("\u{3000}".to_string(), String::new())]
+    );
+}
+
+/// 六徳 IME：先読みの係の代わり（頼んだもの〔番号・前の字・読み〕を溜め、置いた答えを返す）
+#[derive(Clone, Default)]
+struct MockSaki {
+    asked: Rc<RefCell<Vec<(u64, String, String)>>>,
+    next: Rc<RefCell<Option<crate::sakiyomi::SakiAnswer>>>,
+    off: Rc<std::cell::Cell<bool>>,
+    warmed: Rc<std::cell::Cell<u32>>,
+}
+
+impl crate::sakiyomi::SakiyomiClient for MockSaki {
+    fn wait(&self) -> Option<Duration> {
+        (!self.off.get()).then(|| Duration::from_millis(1200))
+    }
+    fn dispatch(&self, req_id: u64, before: &str, reading: &str) {
+        self.asked.borrow_mut().push((req_id, before.to_string(), reading.to_string()));
+    }
+    fn take_latest(&self) -> Option<crate::sakiyomi::SakiAnswer> {
+        self.next.borrow_mut().take()
+    }
+    fn warm(&self) {
+        self.warmed.set(self.warmed.get() + 1);
+    }
+}
+
+fn lookahead(actions: &[Action]) -> Option<Vec<String>> {
+    actions.iter().find_map(|a| match a {
+        Action::ShowLookahead { lines, .. } => Some(lines.0.clone()),
+        _ => None,
+    })
+}
+
+/// 六徳 IME：先読み。打っている間か変換中に、エンジンの答えのあと
+/// 係の待つ間（1.2秒）だけ手が止まったら1回だけ頼む。次のキーのあとに着いた前の答えは出さない
+#[test]
+fn lookahead_is_asked_once_after_the_pause_and_a_stale_answer_is_dropped() {
+    let (mut bridge, mock) = bridge_with_mock();
+    let saki = MockSaki::default();
+    bridge.set_sakiyomi(Some(Box::new(saki.clone())));
+    // 打っている間に予測の窓が出る形で（ライブ変換では、打っている間は窓が無いので先読みを出さない）
+    bridge.cfg.live_conversion = false;
+    bridge.set_app_context(Some("雨の夜だった。"));
+    type_str(&mut bridge, "kasano");
+    mock.set_result("かさの", &["傘の"]);
+    bridge.apply_async_result();
+    assert!(bridge.deferred_for().is_some(), "時を合わせる");
+    bridge.saki.as_mut().expect("先読みの時").until = Instant::now() + Duration::from_secs(5);
+    bridge.tick();
+    assert!(saki.asked.borrow().is_empty(), "頼む時のうちは頼まない");
+    bridge.saki.as_mut().unwrap().until = Instant::now();
+    bridge.tick();
+    bridge.tick();
+    let asked = saki.asked.borrow().clone();
+    assert_eq!(asked.len(), 1, "1回だけ");
+    assert_eq!((asked[0].1.as_str(), asked[0].2.as_str()), ("雨の夜だった。", "かさの"));
+    *saki.next.borrow_mut() = Some(crate::sakiyomi::SakiAnswer { req_id: asked[0].0, lines: vec!["傘の下で待った。".into(), "傘の骨が折れた。".into()] });
+    bridge.saki_show_at = Some(Instant::now());
+    assert_eq!(lookahead(&bridge.apply_async_result()), Some(vec!["傘の下で待った。".to_string(), "傘の骨が折れた。".to_string()]));
+    // 次のキーのあとに着いた前の答えは出さない
+    bridge.saki.as_mut().map(|s| s.until = Instant::now());
+    type_str(&mut bridge, "si");
+    mock.set_result("かさのし", &["傘の死"]);
+    bridge.apply_async_result();
+    bridge.saki.as_mut().unwrap().until = Instant::now();
+    bridge.tick();
+    let first = saki.asked.borrow()[0].0;
+    type_str(&mut bridge, "ta");
+    *saki.next.borrow_mut() = Some(crate::sakiyomi::SakiAnswer { req_id: saki.asked.borrow()[1].0, lines: vec!["古い".into(), "答え".into()] });
+    assert_eq!(lookahead(&bridge.apply_async_result()), None, "打ち続けたあとの古い答え");
+    *saki.next.borrow_mut() = Some(crate::sakiyomi::SakiAnswer { req_id: first, lines: vec!["もっと古い".into(), "答え".into()] });
+    assert_eq!(lookahead(&bridge.apply_async_result()), None);
+}
+
+/// 六徳 IME：先読みを選ぶキー。先読みの行が出ている間だけ、Tab のキーで先読みへ移る
+/// （もう一度で次へ、Shift+Tab で戻る）。Enter のキーで、いまの変換を確定してから先読みの字を入れる。Escape のキーで先読みから出る。
+/// ほかのキーで先読みは消え、出ていなければ Tab は今までどおり
+#[test]
+fn tab_moves_into_the_lookahead_only_while_it_is_shown() {
+    let (mut bridge, mock) = bridge_with_mock();
+    let saki = MockSaki::default();
+    bridge.set_sakiyomi(Some(Box::new(saki.clone())));
+    assert!(matches!(bridge.lookahead_key(&KeyKind::Tab), Err(ref a) if a.is_empty()), "出ていなければ今までどおり");
+    let show = |bridge: &mut EngineBridge, mock: &MockClient| {
+        type_str(bridge, "kasano");
+        mock.set_result("かさの", &["傘の", "笠の"]);
+        bridge.apply_async_result();
+        bridge.handle_space();
+        bridge.saki.as_mut().expect("先読みの時").until = Instant::now();
+        bridge.tick();
+        let id = saki.asked.borrow().last().unwrap().0;
+        *saki.next.borrow_mut() = Some(crate::sakiyomi::SakiAnswer { req_id: id, lines: vec!["下で待った".into(), "骨が折れた".into()] });
+        bridge.saki_show_at = Some(Instant::now());
+        let a = bridge.apply_async_result();
+        assert_eq!(lookahead(&a), Some(vec!["下で待った".to_string(), "骨が折れた".to_string()]));
+    };
+    show(&mut bridge, &mock);
+    let sel = |o: Result<KeyOutcome, Vec<Action>>| match o {
+        Ok(o) => o.actions.iter().find_map(|a| match a {
+            Action::ShowLookahead { selected, .. } => Some(*selected),
+            _ => None,
+        }),
+        Err(_) => panic!("先読みのキーとして受けていない"),
+    };
+    assert_eq!(sel(bridge.lookahead_key(&KeyKind::Tab)), Some(Some(0)), "Tab で1本目へ");
+    assert_eq!(sel(bridge.lookahead_key(&KeyKind::Tab)), Some(Some(1)), "もう一度で次へ");
+    assert_eq!(sel(bridge.lookahead_key(&KeyKind::Tab)), Some(Some(0)), "終わりから頭へ");
+    assert_eq!(sel(bridge.lookahead_key(&KeyKind::ShiftTab)), Some(None), "Shift+Tab で戻ると、先読みから出る");
+    assert_eq!(sel(bridge.lookahead_key(&KeyKind::ShiftTab)), Some(Some(1)), "Shift+Tab で終わりの1本へ");
+    assert_eq!(sel(bridge.lookahead_key(&KeyKind::Escape)), Some(None), "Escape で先読みから出る（変換はそのまま）");
+    assert!(bridge.is_converting());
+    assert!(matches!(bridge.lookahead_key(&KeyKind::Enter), Err(_)), "選んでいなければ Enter は今までどおり");
+    // Enter で入れる（いまの変換を確定してから、先読みの字）
+    show(&mut bridge, &mock);
+    bridge.lookahead_key(&KeyKind::Tab).ok().expect("Tab");
+    let o = bridge.lookahead_key(&KeyKind::Enter).ok().expect("Enter");
+    let commits: Vec<&str> = o.actions.iter().filter_map(|a| match a { Action::Commit { text } => Some(text.as_str()), _ => None }).collect();
+    assert_eq!(commits, vec!["傘の下で待った"]);
+    assert!(!bridge.is_active(), "確定して終わる");
+    assert!(matches!(bridge.lookahead_key(&KeyKind::Tab), Err(ref a) if a.is_empty()), "入れたあとは今までどおり");
+    // ほかのキーで消える
+    show(&mut bridge, &mock);
+    match bridge.lookahead_key(&KeyKind::Down) {
+        Err(a) => assert_eq!(lookahead(&a), Some(vec![]), "消す"),
+        Ok(_) => panic!("↓ は先読みのキーでない"),
+    }
+    assert!(matches!(bridge.lookahead_key(&KeyKind::Tab), Err(ref a) if a.is_empty()), "消えたあとの Tab は今までどおり");
+}
+
+/// 六徳 IME：先回り。エンジンの答えから 0.3秒（待つ間がそれより短ければ待つ間）で裏で頼み、
+/// 答えは手が止まって待つ間が過ぎたときに出す（先に着いても待つ間までは出さない）。打てば、持っている答えも捨てる。
+/// 係を置いたとき、先読みが入っていれば1回温める
+#[test]
+fn lookahead_is_asked_ahead_and_shown_when_the_pause_is_reached() {
+    let (mut bridge, mock) = bridge_with_mock();
+    bridge.cfg.live_conversion = false;
+    let saki = MockSaki::default();
+    bridge.set_sakiyomi(Some(Box::new(saki.clone())));
+    assert_eq!(saki.warmed.get(), 1, "置いたときに温める");
+    type_str(&mut bridge, "kasano");
+    mock.set_result("かさの", &["傘の"]);
+    bridge.apply_async_result();
+    let ask_in = bridge.saki.as_ref().expect("頼む時").until.saturating_duration_since(Instant::now());
+    let show_in = bridge.saki_show_at.expect("出す時").saturating_duration_since(Instant::now());
+    assert!(ask_in <= Duration::from_millis(300), "先回りで頼む：{ask_in:?}");
+    assert!(show_in > Duration::from_millis(1000), "出すのは待つ間のあと：{show_in:?}");
+    bridge.saki.as_mut().unwrap().until = Instant::now();
+    bridge.tick();
+    let id = saki.asked.borrow().last().expect("頼んだ").0;
+    *saki.next.borrow_mut() = Some(crate::sakiyomi::SakiAnswer { req_id: id, lines: vec!["下で待った".into(), "骨が折れた".into()] });
+    assert_eq!(lookahead(&bridge.apply_async_result()), None, "待つ間までは出さない");
+    let d = bridge.deferred_for().expect("出す時に起こしてもらう");
+    assert!(d > Duration::from_millis(500), "{d:?}");
+    assert_eq!(lookahead(&bridge.tick()), None, "まだ");
+    bridge.saki_show_at = Some(Instant::now());
+    assert_eq!(lookahead(&bridge.tick()), Some(vec!["下で待った".to_string(), "骨が折れた".to_string()]), "待つ間が過ぎたら出す");
+    assert_eq!(lookahead(&bridge.tick()), None, "1回だけ");
+    // 持っている答えは、打てば捨てる
+    type_str(&mut bridge, "si");
+    mock.set_result("かさのし", &["傘の死"]);
+    bridge.apply_async_result();
+    bridge.saki.as_mut().unwrap().until = Instant::now();
+    bridge.tick();
+    let id = saki.asked.borrow().last().unwrap().0;
+    *saki.next.borrow_mut() = Some(crate::sakiyomi::SakiAnswer { req_id: id, lines: vec!["古い".into()] });
+    bridge.apply_async_result();
+    type_str(&mut bridge, "ta");
+    bridge.saki_show_at = Some(Instant::now());
+    assert_eq!(lookahead(&bridge.tick()), None, "打ったあとは、持っていた答えを出さない");
+    // 切なら温めない
+    let (mut bridge, _mock) = bridge_with_mock();
+    let off = MockSaki::default();
+    off.off.set(true);
+    bridge.set_sakiyomi(Some(Box::new(off.clone())));
+    assert_eq!(off.warmed.get(), 0);
+}
+
+/// 先読みを頼まない時：係の設定が切・パスワード欄・読みや前の字に鍵や URL のような字があるとき
+#[test]
+fn lookahead_is_not_asked_when_off_private_or_sensitive() {
+    let ask_after = |bridge: &mut EngineBridge, mock: &MockClient| {
+        type_str(bridge, "kasano");
+        mock.set_result("かさの", &["傘の"]);
+        bridge.apply_async_result();
+        if let Some(s) = bridge.saki.as_mut() {
+            s.until = Instant::now();
+        }
+        bridge.tick();
+        bridge.handle_escape();
+    };
+    let (mut bridge, mock) = bridge_with_mock();
+    let saki = MockSaki::default();
+    saki.off.set(true);
+    bridge.set_sakiyomi(Some(Box::new(saki.clone())));
+    ask_after(&mut bridge, &mock);
+    assert!(saki.asked.borrow().is_empty(), "係の設定が切");
+    saki.off.set(false);
+    bridge.set_private_field(true);
+    ask_after(&mut bridge, &mock);
+    bridge.set_private_field(false);
+    assert!(saki.asked.borrow().is_empty(), "パスワード欄");
+    bridge.set_app_context(Some("https://example.com/?token=abc"));
+    ask_after(&mut bridge, &mock);
+    assert!(saki.asked.borrow().iter().all(|(_, before, _)| !before.contains("example.com")), "URL は渡さない");
+    let (mut bridge, mock) = bridge_with_mock();
+    ask_after(&mut bridge, &mock);
+    assert!(bridge.saki.is_none(), "係がいなければ待たない");
+}
+
+/// オリジナルIME：辞書でふるう段は、辞書の上でその読みと読める候補だけを残す。エンジンの「もしかして」が出す
+/// ひらがなの直し（もろちん → もちろん）は、読みとは読めないが、落とさない（本物の IME で、この段で落ちて窓に出なかった）
+#[test]
+fn the_lexicon_keeps_the_typo_fix_in_hiragana() {
+    let table = "諸	もろ	12.0	noun
+ちん	ちん	12.0	noun
+もちろん	もちろん	8.0	adv
+";
+    let path = std::env::temp_dir().join(format!(
+        "setsuna-bridge-lexicon-typo-{}.lexicon",
+        std::process::id()
+    ));
+    std::fs::write(&path, crate::lexicon::Lexicon::build(table, None).unwrap()).unwrap();
+    let (mut bridge, mock) = bridge_with_mock();
+    bridge.set_lexicon(&crate::config::LexiconCfg {
+        file: Some(path.to_string_lossy().into_owned()),
+    });
+    type_str(&mut bridge, "morochinn");
+    answer_scored(&mock, &["もろちん", "もちろん", "諸ちん"], &[-1.0, -1.1, -1.2]);
+    bridge.apply_async_result();
+    let (list, _) = shown(&bridge.handle_space().actions).unwrap();
+    assert_eq!(list.get(1).map(String::as_str), Some("もちろん"), "{list:?}");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// オリジナルIME：エンジンが自分で位置を決めた候補（`candidate_pinned`。漢数字の形・旧字・作品の語など）は、
+/// 辞書でふるう段でも落とさず、その位置のまま出す。本物の IME で、11gatu7ka の窓に「十一月七日」が無く、1番目が「11月7か」だった
+/// （エンジンの点が 0 なので、この段が辞書の点だけで並べ直し、辞書で読めない「十一月七日」を落としていた）
+#[test]
+fn the_engines_pinned_candidates_keep_their_place() {
+    let table = "月	がつ	6.0	suffix
+日	か	9.0	suffix
+か	か	3.0	particle
+";
+    let path = std::env::temp_dir().join(format!(
+        "setsuna-bridge-lexicon-pinned-{}.lexicon",
+        std::process::id()
+    ));
+    std::fs::write(&path, crate::lexicon::Lexicon::build(table, None).unwrap()).unwrap();
+    let answer = |mock: &MockClient, cands: &[&str], pinned: &[bool]| {
+        let (req_id, _, reading) = mock.state.dispatched.borrow().last().cloned().unwrap();
+        *mock.state.next.borrow_mut() = Some(EngineResult {
+            req_id,
+            reading,
+            candidates: cands.iter().map(|s| s.to_string()).collect(),
+            scores: vec![0.0; cands.len()],
+            pinned: pinned.to_vec(),
+            ..Default::default()
+        });
+    };
+    let lexicon = crate::config::LexiconCfg { file: Some(path.to_string_lossy().into_owned()) };
+    // 横書き：1番目 11月7日・2番目 十一月七日
+    let (mut bridge, mock) = bridge_with_mock();
+    bridge.set_lexicon(&lexicon);
+    type_str(&mut bridge, "11gatu7ka");
+    answer(&mock, &["11月7日", "十一月七日", "11月7か", "11月7火"], &[true, true, false, false]);
+    bridge.apply_async_result();
+    let (list, _) = shown(&bridge.handle_space().actions).unwrap();
+    assert_eq!(list.get(..2), Some(&["11月7日".to_string(), "十一月七日".to_string()][..]), "{list:?}");
+    // 縦書き：1番目 十一月七日
+    let (mut bridge, mock) = bridge_with_mock();
+    bridge.set_lexicon(&lexicon);
+    type_str(&mut bridge, "11gatu7ka");
+    answer(&mock, &["十一月七日", "11月7日", "11月7か"], &[true, true, false]);
+    bridge.apply_async_result();
+    let (list, _) = shown(&bridge.handle_space().actions).unwrap();
+    assert_eq!(list.first().map(String::as_str), Some("十一月七日"), "{list:?}");
+    // 印の無い答え（前のエンジン）では、今までどおり辞書で並べる（落ちてもよい）
+    let (mut bridge, mock) = bridge_with_mock();
+    bridge.set_lexicon(&lexicon);
+    type_str(&mut bridge, "11gatu7ka");
+    answer(&mock, &["11月7日", "十一月七日", "11月7か"], &[]);
+    bridge.apply_async_result();
+    assert!(shown(&bridge.handle_space().actions).is_some());
+    let _ = std::fs::remove_file(&path);
+}
+
+/// オリジナルIME：エンジンの答え1つ（NOVEL_IME_ONE の JSON：読み r・候補 c・印 p）を、本物の窓と同じ段に通し、
+/// 段ごとの並びを出す。候補がどの段で足されたか（「學校の桜」など）を見る。作り物の読みだけに使う
+/// `NOVEL_IME_ONE=<json> cargo test -p setsuna-core --lib window_stages_of_one_answer -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn window_stages_of_one_answer() {
+    let lex = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap()).join("setsuna-ime/models/lexicon/lexicon-v1.lexicon");
+    let s: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(std::env::var("NOVEL_IME_ONE").unwrap()).unwrap()).unwrap();
+    let cfg = crate::config::LexiconCfg { file: Some(lex.to_string_lossy().into_owned()) };
+    let (mut bridge, _mock) = bridge_with_mock();
+    bridge.set_lexicon(&cfg);
+    let reading = s["r"].as_str().unwrap().to_string();
+    let cands: Vec<String> = s["c"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    let pins: Vec<bool> = s["p"].as_array().unwrap().iter().map(|v| v.as_bool().unwrap()).collect();
+    let mut res = EngineResult { reading: reading.clone(), scores: vec![0.0; cands.len()], candidates: cands.clone(), pinned: pins, ..Default::default() };
+    bridge.order_engine_result(&mut res);
+    println!("order_engine_result: {:?}", res.candidates);
+    let raw = std::mem::take(&mut res.candidates);
+    let p: Vec<(usize, String)> = raw.iter().enumerate().filter(|(i, _)| res.pinned.get(*i).copied().unwrap_or(false)).map(|(i, c)| (i, c.clone())).collect();
+    println!("finish_list_pinned: {:?}", bridge.finish_list_pinned(&reading, None, raw, true, &p));
+}
+
+/// オリジナルIME：エンジンの1位と、本物の辞書で並べ直したあとの窓の1位が、どれだけ食い違うか。
+/// NOVEL_IME_REAL_SET の JSON（並び：読み r・正しい字 gold・候補 c・印 p）を、本物の窓と同じ段（`order_engine_result`・
+/// `finish_list`・`repin`）に通し、数だけを出す（本文は出さない）
+/// `cargo test -p setsuna-core --lib how_often_the_window_changes_the_top -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn how_often_the_window_changes_the_top() {
+    let lex = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap()).join("setsuna-ime/models/lexicon/lexicon-v1.lexicon");
+    let set: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(std::env::var("NOVEL_IME_REAL_SET").unwrap()).unwrap()).unwrap();
+    let cfg = crate::config::LexiconCfg { file: Some(lex.to_string_lossy().into_owned()) };
+    let (mut bridge, _mock) = bridge_with_mock();
+    bridge.set_lexicon(&cfg);
+    let (mut n, mut differ, mut eng_ok, mut win_ok, mut win_ok_pinned_off, mut win_ok_all) = (0, 0, 0, 0, 0, 0);
+    for s in &set {
+        let reading = s["r"].as_str().unwrap().to_string();
+        let gold = s["gold"].as_str().unwrap();
+        let cands: Vec<String> = s["c"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        if cands.is_empty() {
+            continue;
+        }
+        let pins: Vec<bool> = s["p"].as_array().unwrap().iter().map(|v| v.as_bool().unwrap()).collect();
+        let mut window = |pinned: Vec<bool>| -> Vec<String> {
+            let mut res = EngineResult { reading: reading.clone(), scores: vec![0.0; cands.len()], candidates: cands.clone(), pinned, ..Default::default() };
+            bridge.order_engine_result(&mut res);
+            let raw = std::mem::take(&mut res.candidates);
+            let p: Vec<(usize, String)> = if res.pinned.len() == raw.len() {
+                raw.iter().enumerate().filter(|(i, _)| res.pinned[*i]).map(|(i, c)| (i, c.clone())).collect()
+            } else {
+                Vec::new()
+            };
+            bridge.finish_list_pinned(&reading, None, raw, true, &p)
+        };
+        let w = window(pins);
+        let w0 = window(Vec::new());
+        // 案：エンジンの並びをそのまま使う（全部に印）
+        let wa = window(vec![true; cands.len()]);
+        win_ok_all += (wa.first().map(String::as_str) == Some(gold)) as usize;
+        n += 1;
+        differ += (w.first() != cands.first()) as usize;
+        eng_ok += (cands[0] == gold) as usize;
+        win_ok += (w.first().map(String::as_str) == Some(gold)) as usize;
+        win_ok_pinned_off += (w0.first().map(String::as_str) == Some(gold)) as usize;
+    }
+    // 上から k 個だけに印（ほかの印はそのまま）：1位・3位までの当たり・窓の長さ（全部に印で妙な候補が残った）
+    for k in [1usize, 2, 3, 5, 99] {
+        let (mut t1, mut t3, mut len) = (0, 0, 0);
+        for s in &set {
+            let reading = s["r"].as_str().unwrap().to_string();
+            let gold = s["gold"].as_str().unwrap();
+            let cands: Vec<String> = s["c"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+            if cands.is_empty() {
+                continue;
+            }
+            let p0: Vec<bool> = s["p"].as_array().unwrap().iter().map(|v| v.as_bool().unwrap()).collect();
+            let pinned: Vec<bool> = (0..cands.len()).map(|i| i < k || p0.get(i).copied().unwrap_or(false)).collect();
+            let mut res = EngineResult { reading: reading.clone(), scores: vec![0.0; cands.len()], candidates: cands.clone(), pinned, ..Default::default() };
+            bridge.order_engine_result(&mut res);
+            let raw = std::mem::take(&mut res.candidates);
+            let p: Vec<(usize, String)> = if res.pinned.len() == raw.len() {
+                raw.iter().enumerate().filter(|(i, _)| res.pinned[*i]).map(|(i, c)| (i, c.clone())).collect()
+            } else {
+                Vec::new()
+            };
+            let w = bridge.finish_list_pinned(&reading, None, raw, true, &p);
+            t1 += (w.first().map(String::as_str) == Some(gold)) as usize;
+            t3 += w.iter().take(3).any(|c| c == gold) as usize;
+            len += w.len();
+            if reading == "11がつ7か" || reading == "11がつ7にち" {
+                println!("上から{k}：{reading} → {:?}", &w[..w.len().min(8)]);
+            }
+        }
+        println!("上から{k}個に印：1位 {t1}・3位まで {t3}・窓の長さ 計 {len}");
+    }
+    println!("区切り {n}：窓の1位がエンジンの1位と違う {differ}。1位の当たり エンジン {eng_ok}・窓（印あり）{win_ok}・窓（印なし＝前の版）{win_ok_pinned_off}・案：エンジンの並びのまま {win_ok_all}");
+}
+
+/// オリジナルIME：本物の辞書（%LOCALAPPDATA%\setsuna-ime の lexicon-v1）と、エンジンの本物の答え
+/// （環境変数 NOVEL_IME_REAL_ANSWERS の JSON：読みごとに候補 c と印 p）で、窓の並びを見る。
+/// `cargo test -p setsuna-core --lib real_lexicon -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn real_lexicon_keeps_the_engines_pinned_candidates() {
+    let lex = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap()).join("setsuna-ime/models/lexicon/lexicon-v1.lexicon");
+    let answers: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(std::env::var("NOVEL_IME_REAL_ANSWERS").unwrap()).unwrap()).unwrap();
+    let cfg = crate::config::LexiconCfg { file: Some(lex.to_string_lossy().into_owned()) };
+    for (romaji, reading, pinned_on) in [("11gatu7ka", "11がつ7か", true), ("11gatu7ka", "11がつ7か", false), ("gakkounosakura", "がっこうのさくら", true)] {
+        let a = &answers[reading];
+        let cands: Vec<String> = a["c"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        let pins: Vec<bool> = if pinned_on { a["p"].as_array().unwrap().iter().map(|v| v.as_bool().unwrap()).collect() } else { vec![] };
+        let (mut bridge, mock) = bridge_with_mock();
+        bridge.set_lexicon(&cfg);
+        type_str(&mut bridge, romaji);
+        let (req_id, _, r) = mock.state.dispatched.borrow().last().cloned().unwrap();
+        *mock.state.next.borrow_mut() = Some(EngineResult {
+            req_id,
+            reading: r,
+            scores: vec![0.0; cands.len()],
+            candidates: cands.clone(),
+            pinned: pins,
+            ..Default::default()
+        });
+        bridge.apply_async_result();
+        let (list, _) = shown(&bridge.handle_space().actions).unwrap();
+        println!("{reading} 印{} → {:?}", if pinned_on { "あり" } else { "なし" }, &list[..list.len().min(6)]);
+        println!("   後ろ {:?}", &list[list.len().saturating_sub(5)..]);
+        if pinned_on && reading == "11がつ7か" {
+            assert_eq!(&list[..2], ["11月7日", "十一月七日"]);
+        }
+        if pinned_on && reading == "がっこうのさくら" {
+            assert!(list.contains(&"學校の櫻".to_string()), "{list:?}");
+        }
+    }
+}
+
+/// Rittoku IME：元の setsuna-ime の 3408bff（issue #6）の試しを、手元の作り（英日混在のモデルを直に読む）に合わせて移した
+#[test]
+fn a_shift_released_a_key_late_offers_the_reading_put_right_as_rittoku_reads_it() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/mixed");
+    let model = std::sync::Arc::new(crate::mixed::MixedModel::load(&dir).unwrap());
+    let mixed_bridge = || {
+        let (mut bridge, mock) = bridge_with_mock();
+        bridge.set_mixed(Some(model.clone()), &crate::config::default_symbol_map(), crate::mixed::Casing::of(&crate::config::FrontendCfg::default()));
+        (bridge, mock)
+    };
+    // 手元の英日混在は IMENo をはじめから IME＋の と読むことがあるので、直した読みが本読みか Space の別の読みの
+    // どちらかで頼まれることを見る（元の試しは IMEN を英語のまま残す前提）
+    for (typed, meant) in [("IMENotsukaikata", "IMEのつかいかた"), ("PCWokatta", "PCをかった"), ("AIDake", "AIだけ")] {
+        let (mut bridge, mock) = mixed_bridge();
+        type_str(&mut bridge, typed);
+        let first = mock.dispatched_readings().last().unwrap().clone();
+        mock.set_result(&first, &[first.as_str()]);
+        bridge.apply_async_result();
+        bridge.handle_space();
+        let asked = mock.dispatched_readings();
+        assert!(asked.iter().any(|r| r == meant), "{typed}: {asked:?}");
+    }
+    // 打ったとおりの英語の語（IMENote は英語でも読める）は、本読みを替えない
+    let (mut bridge, mock) = mixed_bridge();
+    type_str(&mut bridge, "IMENote");
+    assert!(mock.dispatched_readings().last().unwrap().starts_with("IME"), "{:?}", mock.dispatched_readings());
+}
+
+/// Rittoku IME：元の setsuna-ime の aea41c4（issue #6）の考え方：Shift の押し残しを直した読みの候補を一度選ぶと、
+/// 次からは1番目に出る（学習を、別の読みの候補も入った一覧全体にかける）。手元の英日混在に合わせて AIDake で
+#[test]
+fn a_slip_put_right_chosen_once_comes_first_after_as_rittoku_reads_it() {
+    let dir = std::env::temp_dir().join(format!("setsuna-bridge-slip-learn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let model = std::sync::Arc::new(crate::mixed::MixedModel::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/mixed")).unwrap());
+    let (mut bridge, mock) = bridge_with_mock();
+    bridge.set_mixed(Some(model), &crate::config::default_symbol_map(), crate::mixed::Casing::of(&crate::config::FrontendCfg::default()));
+    bridge.set_learning(Some(Learning::at(dir.join("learning.jsonl"), &crate::config::LearningCfg::default())));
+    let convert = |bridge: &mut EngineBridge| {
+        type_str(bridge, "AIDake");
+        let first = mock.dispatched_readings().last().unwrap().clone();
+        mock.set_result(&first, &["AIDあけ"]);
+        bridge.apply_async_result();
+        bridge.handle_space();
+        assert_eq!(mock.dispatched_readings().last().unwrap(), "AIだけ");
+        mock.set_result("AIだけ", &["AIだけ", "AIダケ"]);
+        shown(&bridge.apply_async_result()).unwrap()
+    };
+    let (list, _) = convert(&mut bridge);
+    assert_ne!(list[0], "AIだけ", "{list:?}");
+    let at = list.iter().position(|c| c == "AIだけ").unwrap();
+    for _ in 0..at {
+        bridge.handle_down();
+    }
+    assert_eq!(commits(&bridge.handle_enter().actions), vec!["AIだけ"]);
+    let (list, _) = convert(&mut bridge);
+    assert_eq!(list[0], "AIだけ", "{list:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 辞書チューニングで上げた字・下げた字が、フロントエンドの辞書の並べ直しのあとも保たれるか（実機確認リスト 96）。
+/// エンジンの答え（`RITTOKU_PRIO_ANSWERS`、仮の置き場で優先.json を当てて取ったもの）と本物の辞書（読むだけ）で。
+/// `cargo test -p setsuna-core --lib real_lexicon_keeps_tuning -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn real_lexicon_keeps_tuning_priority() {
+    let lex = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap()).join("setsuna-ime/models/lexicon/lexicon-v1.lexicon");
+    let answers: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(std::env::var("RITTOKU_PRIO_ANSWERS").unwrap()).unwrap()).unwrap();
+    let cfg = crate::config::LexiconCfg { file: Some(lex.to_string_lossy().into_owned()) };
+    for key in ["きしゃ（優先なし）", "きしゃ"] {
+        let cands: Vec<String> = answers[key]["c"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        let pins: Vec<bool> = answers[key]["p"].as_array().unwrap().iter().map(|v| v.as_bool().unwrap()).collect();
+        let (mut bridge, mock) = bridge_with_mock();
+        bridge.set_lexicon(&cfg);
+        type_str(&mut bridge, "kisya");
+        let (req_id, _, r) = mock.state.dispatched.borrow().last().cloned().unwrap();
+        *mock.state.next.borrow_mut() = Some(EngineResult {
+            req_id,
+            reading: r,
+            scores: vec![0.0; cands.len()],
+            candidates: cands.clone(),
+            pinned: if pins.iter().any(|&p| p) { pins } else { vec![] },
+            ..Default::default()
+        });
+        bridge.apply_async_result();
+        let (list, _) = shown(&bridge.handle_space().actions).unwrap();
+        println!("{key} エンジン {:?}", &cands[..cands.len().min(10)]);
+        println!("{key} 窓     {:?}", &list[..list.len().min(10)]);
+        if key == "きしゃ" {
+            assert_eq!(list[0], "汽者", "{list:?}");
+            let pos = list.iter().position(|c| c == "記者").unwrap();
+            assert!(pos >= 8, "記者が {pos} 番目（0から）：{list:?}");
+        }
+    }
+}
+
+/// 「学習で1番目に上がってよい」（上がっても印は付けたまま）
+#[test]
+fn the_typo_fix_is_marked_for_the_window() {
+    let (mut bridge, mock) = bridge_with_mock();
+    type_str(&mut bridge, "morochinn");
+    answer_scored(&mock, &["もろちん", "もちろん", "諸ちん"], &[-1.0, -1.1, -1.2]);
+    bridge.apply_async_result();
+    let (list, _) = shown(&bridge.handle_space().actions).unwrap();
+    let marks = bridge.typo_marks(&list);
+    let marked: Vec<&str> = list
+        .iter()
+        .zip(&marks)
+        .filter(|(_, m)| **m)
+        .map(|(c, _)| c.as_str())
+        .collect();
+    assert_eq!(marked, ["もちろん"], "{list:?}");
+    // 学習で1番目に上がっても、印は付けたまま
+    let learned: Vec<String> = ["もちろん", "もろちん", "モロチン"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(bridge.typo_marks(&learned), [true, false, false]);
+}
+
+#[test]
+fn no_typo_marks_without_a_list_reading() {
+    let (bridge, _mock) = bridge_with_mock();
+    let list: Vec<String> = ["もちろん"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(bridge.typo_marks(&list), [false]);
+}
+
+// IME-N-05：エンジンが止まっても打てなくならない（かなで確定できる）
+
+#[test]
+fn no_engine_commits_the_kana() {
+    let mut bridge = EngineBridge::new(None);
+    type_str(&mut bridge, "kana");
+    assert_eq!(commits(&bridge.handle_enter().actions), vec!["かな"]);
+    type_str(&mut bridge, "kana");
+    let space = bridge.handle_space();
+    assert!(space.consumed);
+    assert_eq!(commits(&bridge.handle_enter().actions), vec!["かな"]);
+    type_str(&mut bridge, "kana");
+    bridge.handle_convert_to(Form::Katakana);
+    assert_eq!(commits(&bridge.handle_enter().actions), vec!["カナ"]);
+}
+
+#[test]
+fn an_engine_that_stops_mid_typing_still_commits() {
+    let (mut bridge, mock) = bridge_with_mock();
+    type_str(&mut bridge, "ka");
+    mock.set_result("か", &["蚊"]);
+    bridge.apply_async_result();
+    mock.state.gone.set(true);
+    type_str(&mut bridge, "na");
+    bridge.apply_async_result();
+    let out = bridge.handle_enter();
+    // 止まる前の答え（蚊）は読みがもう違うので使わず、打った字のかなで確定する
+    assert_eq!(commits(&out.actions), vec!["かな"]);
+    type_str(&mut bridge, "kana");
+    bridge.handle_space();
+    bridge.apply_async_result();
+    assert_eq!(commits(&bridge.handle_enter().actions), vec!["かな"]);
+}
+
+#[test]
+fn an_engine_that_never_answers_still_commits() {
+    // 生きているが答えない（固まった）エンジン：キーの道は待たずに、かなで確定できる
+    let (mut bridge, _mock) = bridge_with_mock();
+    type_str(&mut bridge, "kana");
+    bridge.apply_async_result();
+    let t = Instant::now();
+    let space = bridge.handle_space();
+    assert!(space.consumed);
+    let out = bridge.handle_enter();
+    assert!(t.elapsed() < Duration::from_millis(400), "{:?}", t.elapsed());
+    assert_eq!(commits(&out.actions), vec!["かな"]);
+}
+
+/// 六徳 IME（本物の IME で確かめた）：/ のキー（中点）を3回打って Space は、空白を打たず変換する
+/// （英日混在が記号だけの入力を英語と見て、Space で空白を足していた。エンジンは「・・・」の1位に「…」を出す）
+#[test]
+fn three_slashes_and_space_convert_rather_than_type_a_space() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/mixed");
+    let model = std::sync::Arc::new(crate::mixed::MixedModel::load(&dir).unwrap());
+    let mut symbols = crate::config::default_symbol_map();
+    symbols.insert("slash".into(), "・".into());
+    for before in [Some("あ"), Some(""), Some("これは")] {
+        let (mut bridge, mock) = bridge_with_mock();
+        bridge.set_mixed(Some(model.clone()), &symbols, crate::mixed::Casing::of(&crate::config::FrontendCfg::default()));
+        bridge.set_app_context(before);
+        for _ in 0..3 {
+            bridge.handle_punctuation("・");
+        }
+        assert_eq!(bridge.composing.preedit(), "・・・", "{before:?}");
+        let out = bridge.handle_space();
+        assert_ne!(preedit(&out.actions).as_deref(), Some("・・・ "), "空白を足さない {before:?}");
+        assert_ne!(preedit(&out.actions).as_deref(), Some("/// "), "空白を足さない {before:?}");
+        assert_eq!(mock.state.dispatched.borrow().last().map(|d| d.2.clone()).as_deref(), Some("・・・"), "{before:?}");
+    }
+}
+
+/// 六徳 IME：配るモデルで、Shift で打った略語のあとの
+/// ローマ字はかなに、読点は「、」になる（キーの流れのまま：Shift の字・字・読点のキー）
+#[test]
+fn keys_after_a_shifted_acronym_go_back_to_kana() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/mixed");
+    let model = std::sync::Arc::new(crate::mixed::MixedModel::load(&dir).unwrap());
+    let keys = |bridge: &mut EngineBridge, s: &str| {
+        for c in s.chars() {
+            match c {
+                ',' => bridge.handle_punctuation("、"),
+                c if c.is_ascii_uppercase() => bridge.handle_shifted_alpha(c),
+                c => bridge.handle_char(c),
+            };
+        }
+    };
+    // エンジンが読みをそのまま1位に返す（本物の窓では、打つたびに答えが戻って先に当たる）
+    let echo_keys = |bridge: &mut EngineBridge, mock: &MockClient, s: &str| {
+        for c in s.chars() {
+            match c {
+                ',' => bridge.handle_punctuation("、"),
+                c if c.is_ascii_uppercase() => bridge.handle_shifted_alpha(c),
+                c => bridge.handle_char(c),
+            };
+            let last = mock.state.dispatched.borrow().last().map(|d| d.2.clone());
+            if let Some(r) = last {
+                mock.set_result(&r, &[r.as_str()]);
+                bridge.apply_async_result();
+            }
+        }
+    };
+    for before in [None, Some(""), Some("これは")] {
+        for (typed, want) in [("IMEno", "IMEの"), ("IME,", "IME、"), ("IME,mada,", "IME、まだ、")] {
+            let (mut bridge, mock) = bridge_with_mock();
+            bridge.set_mixed(Some(model.clone()), &crate::config::default_symbol_map(), crate::mixed::Casing::of(&crate::config::FrontendCfg::default()));
+            bridge.set_app_context(before);
+            echo_keys(&mut bridge, &mock, typed);
+            let sent = mock.state.dispatched.borrow().last().map(|d| d.2.clone()).unwrap_or_default();
+            assert_eq!(sent, want, "エンジンへの読み {before:?} {typed}");
+        }
+    }
+    for before in [None, Some(""), Some("これは"), Some("今日は")] {
+        for (typed, want) in [("IMEno", "IMEの"), ("IME,mada,", "IME、まだ、"), ("IMEwotsukau", "IMEをつかう"), ("IMENo", "IMEの")] {
+            let (mut bridge, _mock) = bridge_with_mock();
+            bridge.set_mixed(Some(model.clone()), &crate::config::default_symbol_map(), crate::mixed::Casing::of(&crate::config::FrontendCfg::default()));
+            bridge.set_app_context(before);
+            keys(&mut bridge, typed);
+            let out = bridge.handle_enter();
+            assert_eq!(commits(&out.actions).concat(), want, "{before:?} {typed}");
+        }
+    }
+}

@@ -1,0 +1,143 @@
+//! 字の決まり：かなの判定・読みの照らし合わせ・語の境目での差し込み（試しの画面の server.py と同じ）。
+
+use crate::{hira, Word};
+
+pub fn is_hira(c: char) -> bool {
+    ('ぁ'..='ゖ').contains(&c)
+}
+pub fn is_kata(c: char) -> bool {
+    ('ァ'..='ヶ').contains(&c)
+}
+/// `[ぁ-ゖー]+`
+pub fn all_hira(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| is_hira(c) || c == 'ー')
+}
+/// `[一-鿿々ァ-ヶ]` を含むか
+pub fn has_kanji_or_kata(s: &str) -> bool {
+    s.chars().any(|c| ('一'..='鿿').contains(&c) || c == '々' || is_kata(c))
+}
+pub fn clen(s: &str) -> usize {
+    s.chars().count()
+}
+
+fn is_kana_tok(c: char) -> bool {
+    // [ぁ-ゖァ-ヴー]
+    is_hira(c) || ('ァ'..='ヴ').contains(&c) || c == 'ー'
+}
+fn is_punct(c: char) -> bool {
+    c.is_whitespace() || "、。，．！？!?「」『』（）()…・―〜～".contains(c)
+}
+
+/// 読みの照らし合わせ：候補のかなが読みと食い違わないか（漢字の並びは1字以上の読みに当たる、記号は読み0〜2字）。
+pub fn passes(cand: &str, reading: &str) -> bool {
+    enum T {
+        K(char),
+        P,
+        W,
+    }
+    let mut toks: Vec<T> = Vec::new();
+    for c in cand.chars() {
+        if is_kana_tok(c) {
+            toks.push(T::K(hira(&c.to_string()).chars().next().unwrap_or(c)));
+        } else if is_punct(c) {
+            toks.push(T::P);
+        } else if matches!(toks.last(), Some(T::W)) {
+            continue;
+        } else {
+            toks.push(T::W);
+        }
+    }
+    let r: Vec<char> = hira(reading).chars().collect();
+    let n = r.len();
+    let mut cur = vec![false; n + 1];
+    cur[0] = true;
+    for t in &toks {
+        let mut nx = vec![false; n + 1];
+        for i in 0..=n {
+            if !cur[i] {
+                continue;
+            }
+            match t {
+                T::K(v) => {
+                    if i < n && r[i] == *v {
+                        nx[i + 1] = true;
+                    }
+                }
+                T::P => {
+                    for j in i..=(i + 2).min(n) {
+                        nx[j] = true;
+                    }
+                }
+                T::W => {
+                    for j in i + 1..=n {
+                        nx[j] = true;
+                    }
+                }
+            }
+        }
+        cur = nx;
+        if !cur.iter().any(|&b| b) {
+            return false;
+        }
+    }
+    cur[n]
+}
+
+/// 候補を語に切ったもので、語の境目から境目までの読みが辞書の語の読みと同じ所を、その語に差し替えた候補を作る（bound の守り）。
+/// `terms` は（表記, 読み）の並び（作った順）。
+pub fn substitute(cand_words: &[Word], reading: &str, terms: &[(String, String)]) -> Vec<String> {
+    let mut out = Vec::new();
+    let rl = clen(reading);
+    let n = cand_words.len();
+    for i in 0..n {
+        let mut acc = String::new();
+        for j in i..n.min(i + 6) {
+            acc.push_str(&cand_words[j].r);
+            let surf: String = cand_words[i..=j].iter().map(|x| x.s.as_str()).collect();
+            for (w, r) in terms {
+                if *r == acc && *w != surf {
+                    let mut new: String = cand_words[..i].iter().map(|x| x.s.as_str()).collect();
+                    new.push_str(w);
+                    new.extend(cand_words[j + 1..].iter().map(|x| x.s.as_str()));
+                    out.push(new);
+                }
+            }
+            if clen(&acc) > rl {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 候補を語に切ったもので、語の境目から境目までの所が、もう辞書の語（表記と読み）と同じか
+pub fn has_term(cand_words: &[Word], terms: &[(String, String)]) -> bool {
+    let n = cand_words.len();
+    (0..n).any(|i| {
+        let (mut acc, mut surf) = (String::new(), String::new());
+        cand_words[i..n.min(i + 6)].iter().any(|w| {
+            acc.push_str(&w.r);
+            surf.push_str(&w.s);
+            terms.iter().any(|(t, r)| *r == acc && *t == surf)
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn passes_basic() {
+        assert!(passes("剣を抜いた", "けんをぬいた"));
+        assert!(!passes("わは", "わては"));
+        assert!(passes("「魔法", "「まほう"));
+    }
+    #[test]
+    fn has_term_sees_a_span_already_spelled_like_the_term() {
+        let w = |s: &str, r: &str| Word { s: s.into(), r: r.into() };
+        let c = [w("すぐ", "すぐ"), w("に", "に"), w("勘", "かん")];
+        assert!(has_term(&c, &[("すぐ".into(), "すぐ".into())]));
+        assert!(!has_term(&c, &[("直ぐ".into(), "すぐ".into())]));
+        assert!(has_term(&c, &[("すぐに".into(), "すぐに".into())]), "語をまたいでも");
+    }
+}

@@ -1,0 +1,134 @@
+{
+  "schema": "setsuna-model-download-v1",
+  "name": "Cymbidium-v1.2-xsmall",
+  "repository": "esehe/Cymbidium-v1.2-xsmall",
+  "revision": "67465654ddda4ad069974e66f49b4b1a4d304f45",
+  "license": "Apache-2.0",
+  "variants": {
+    "int8": {
+      "manifest": "Cymbidium-v1.2-xsmall.manifest.json",
+      "files": [
+        {
+          "path": "Cymbidium-v1.2-xsmall.manifest.json",
+          "size": 632,
+          "sha256": "dcc2f0bf79d0831a6c75a3b411e984d216b9a8996271cf99b0b8b40cecbee14f"
+        },
+        {
+          "path": "Cymbidium-v1.2-xsmall.encoder.safetensors",
+          "size": 22667388,
+          "sha256": "2f5d0a3fddbcece9c757b0e47a45086490a508c69d5b2afc9da35317f0785265"
+        },
+        {
+          "path": "Cymbidium-v1.2-xsmall.vocab.hex.tsv",
+          "size": 95166,
+          "sha256": "5a15c688b99120c68e72d7cb47f056ca0a82081a1a25ff0649d8bf873f895072"
+        },
+        {
+          "path": "config.json",
+          "size": 113,
+          "sha256": "ab81637a64c1f26c3e928c520b3bca06eedbd96bb810de975a63cd0ec59909b7"
+        }
+      ]
+    }
+  },
+  "models": {
+    "Diphylleia-v1.0-flash": {
+      "repository": "esehe/Diphylleia-v1.0-flash",
+      "revision": "cd178d6c02283fb0c308cdfb41d698311de77761",
+      "license": "Apache-2.0",
+      "variants": {
+        "int8": {
+          "manifest": "Diphylleia-v1.0-flash.manifest.json",
+          "files": [
+            {
+              "path": "Diphylleia-v1.0-flash.manifest.json",
+              "size": 1061,
+              "sha256": "1d5f3d81c5cc3adb42e955c629c9f8ecd818e15ab8919eaac23981d68d190bca"
+            },
+            {
+              "path": "Diphylleia-v1.0-flash.encoder.safetensors",
+              "size": 22264649,
+              "sha256": "c04bc91a5a89a256d8255677a170f92d48c9419db74954ef8f4840c4c31fc1e7"
+            },
+            {
+              "path": "Diphylleia-v1.0-flash.ar_step.safetensors",
+              "size": 2348990,
+              "sha256": "d4478c23153a6a50c21289d777c1ab6d5cb98bf9ce9f4972af6f5c676e39d797"
+            },
+            {
+              "path": "Diphylleia-v1.0-flash.vocab.hex.tsv",
+              "size": 95166,
+              "sha256": "5a15c688b99120c68e72d7cb47f056ca0a82081a1a25ff0649d8bf873f895072"
+            },
+            {
+              "path": "config.json",
+              "size": 113,
+              "sha256": "2090fe0f164650b4b0d5696294576c471ccf988e4435194c61f9c449e01be437"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "components": {
+    "lexicon": {
+      "repository": "esehe/setsuna-ime-dict",
+      "revision": "a211a4a57a589eb3ef1404a4a4863c755702f1e3",
+      "license": "CC-BY-SA-4.0",
+      "entry": "lexicon-v2.lexicon",
+      "files": [
+        {
+          "path": "lexicon-v2.lexicon",
+          "size": 28389376,
+          "sha256": "d7148093f33c1ebd4dcd84ee411a8b38287e439d2dd4d91b6c9506d4edea0da8"
+        }
+      ]
+    },
+    "analyzer": {
+      "repository": "esehe/setsuna-ime-dict",
+      "revision": "a211a4a57a589eb3ef1404a4a4863c755702f1e3",
+      "license": "CC-BY-SA-4.0",
+      "entry": "nid-ma-v2-600k-tb-packed/analyzer.manifest.json",
+      "files": [
+        {
+          "path": "nid-ma-v2-600k-tb-packed/analyzer.manifest.json",
+          "size": 2664,
+          "sha256": "fd6268dbda447edfa20ef49274a1b82f161f6e8c5ab6341115a4ef9e1a2f1dc1"
+        },
+        {
+          "path": "nid-ma-v2-600k-tb-packed/system.dic.zst",
+          "size": 7148196,
+          "sha256": "b64e2ff1e4b2e894c260704c103444b0d57b43a829b8380311b2afd8e5d92f39"
+        }
+      ]
+    },
+    "corrector": {
+      "repository": "esehe/Nandina-v1.0-tiny",
+      "revision": "9d72bb674e085846caa8123b4f0073c2050b843b",
+      "license": "Apache-2.0",
+      "entry": "Nandina-v1.0-tiny.manifest.json",
+      "files": [
+        {
+          "path": "Nandina-v1.0-tiny.manifest.json",
+          "size": 3681,
+          "sha256": "1d6ab5d2e4b8e305a3492449d244d2891db00b9a2970363b5e1b0e9e8dda4b4f"
+        },
+        {
+          "path": "Nandina-v1.0-tiny.encoder.safetensors",
+          "size": 4065808,
+          "sha256": "ffa053b8e30f4a65ae46cf36b418e7c31959e5c09d00defac784b704a27684d4"
+        },
+        {
+          "path": "Nandina-v1.0-tiny.vocab.hex.tsv",
+          "size": 95166,
+          "sha256": "5a15c688b99120c68e72d7cb47f056ca0a82081a1a25ff0649d8bf873f895072"
+        },
+        {
+          "path": "config.json",
+          "size": 109,
+          "sha256": "43a49d7f6657dccc756734741dacb96065a3df3f17ad1f453a90cfac6cd288aa"
+        }
+      ]
+    }
+  }
+}

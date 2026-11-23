@@ -1,0 +1,61 @@
+[package]
+name = "novel-ime-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "オリジナルIME の変換の核（段階1）。setsuna-ime の engine（Aster）と analyzer を使い、読みの照らし合わせ・作品辞書・学習・zenz の並べ替えを足す。"
+publish = false
+# 名前を rittoku-ime にそろえる：出てくる exe の名前だけを替える（ソースのファイル名・パッケージ名はそのまま。
+# 元の setsuna-ime の更新を取り込むときにぶつかる所を少なくするため）
+autobins = false
+
+[[bin]]
+name = "rittoku-ime-core"
+path = "src/main.rs"
+
+[[bin]]
+name = "rittoku-ime-sakiyomi"
+path = "src/bin/rittoku-sakiyomi.rs"
+
+[[bin]]
+name = "rittoku-ime-sync"
+path = "src/bin/novel-ime-sync.rs"
+
+# 元の 0.3.0 の crate へ移した（core-on-0.3.0）。道は下の [workspace.dependencies] の1か所。
+[dependencies]
+setsuna-engine = { workspace = true }
+setsuna-analyzer = { workspace = true }
+setsuna-artifact = { workspace = true }
+# engine と同じ版・同じ機能にそろえる（ONNX Runtime はプロセスに1つしか読めない）
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic"] }
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }  # 学習の JSON の順を保つ（Python の dict と同じ「最初の最大」を選ぶため）
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+anyhow = "1"
+sha2 = "0.10"  # 同期のアプリの目録（syncdir.rs）
+
+# IME の殻とつなぐ名前付きパイプ（setsuna-engine serve と同じ作り）
+[target.'cfg(windows)'.dependencies]
+setsuna-pipe = { workspace = true }
+# Store 版のアプリの外で親を起こす・省電力の扱いを断る（core/src/winproc.rs）。setsuna-pipe と同じ版
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Memory", "Win32_Storage_Packaging_Appx", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_Security_Isolation"] }
+
+# 元の setsuna-ime の crate の道は、ここ1か所に書く。版を上げるときは、下の4行の「setsuna-ime-0.3.0」を替える。
+[workspace]
+
+[workspace.dependencies]
+setsuna-engine = { path = "../frontend/crates/engine" }
+setsuna-analyzer = { path = "../frontend/crates/analyzer" }
+setsuna-artifact = { path = "../frontend/crates/artifact" }
+setsuna-pipe = { path = "../frontend/crates/pipe" }
+
+[features]
+# エンジンのとおりに並べる：上から2個の候補にも印（candidate_pinned）を付け、上の並びをフロントエンドの辞書で並べ直させない。
+# ノートPC用のパッケージだけこれで作る（デスクトップは付けない）
+engine-order = []
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

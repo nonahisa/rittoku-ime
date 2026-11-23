@@ -1,0 +1,1841 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rittoku IME 設定</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f3f3f3;
+  --card: #fbfbfb;
+  --card-hover: #f6f6f6;
+  --line: #e5e5e5;
+  --ink: #1b1b1b;
+  --ink-2: #5f5f5f;
+  --ink-3: #8a8a8a;
+  --accent: #b85f00;
+  --accent-ink: #ffffff;
+  --field: #ffffff;
+  --field-line: #d1d1d1;
+  --danger: #c42b1c;
+  --bar: rgba(243, 243, 243, 0.92);
+  --font: "Segoe UI Variable Text", "Segoe UI", "Yu Gothic UI", "Hiragino Sans",
+          "Noto Sans CJK JP", system-ui, sans-serif;
+  --mono: "Cascadia Mono", Consolas, "SF Mono", "Noto Sans Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #202020;
+    --card: #2b2b2b;
+    --card-hover: #323232;
+    --line: #1c1c1c;
+    --ink: #ffffff;
+    --ink-2: #cfcfcf;
+    --ink-3: #9a9a9a;
+    --accent: #ffb03b;
+    --accent-ink: #1b1b1b;
+    --field: #2d2d2d;
+    --field-line: #454545;
+    --danger: #ff99a4;
+    --bar: rgba(32, 32, 32, 0.92);
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; background: var(--bg); color: var(--ink); }
+body {
+  font-family: var(--font);
+  font-size: 14px;
+  line-height: 1.5;
+  /* Japanese line breaking: no line starting with a small kana or a closing mark (きし / ゃ) */
+  line-break: strict;
+  padding: 28px 32px 96px;
+  max-width: 880px;
+  margin: 0 auto;
+}
+h1 { font-size: 28px; font-weight: 600; margin: 0 0 4px; letter-spacing: -0.01em; }
+.path { font-family: var(--mono); font-size: 12px; color: var(--ink-3); word-break: break-all; }
+h2 { font-size: 15px; font-weight: 600; margin: 28px 0 8px; }
+.banner {
+  margin-top: 16px; padding: 12px 16px; border-radius: 6px;
+  border: 1px solid var(--danger); color: var(--danger);
+}
+
+/* ---- cards ---------------------------------------------------------- */
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.row {
+  display: flex; align-items: center; gap: 24px;
+  padding: 14px 18px; min-height: 64px;
+}
+.row + .row, [data-windows]:not([hidden]) + .row { border-top: 1px solid var(--line); }
+.row .text { flex: 1; min-width: 0; }
+.row .title { font-size: 14px; }
+.row .desc { font-size: 12.5px; color: var(--ink-2); margin-top: 1px; }
+.row .control { flex: none; display: flex; align-items: center; gap: 10px; }
+.row.disabled .text, .row.disabled .control { opacity: 0.45; pointer-events: none; }
+
+/* ---- toggle switch ---------------------------------------------------- */
+.switch { position: relative; display: inline-flex; align-items: center; gap: 10px; cursor: pointer; }
+.switch input { position: absolute; opacity: 0; pointer-events: none; }
+.switch .track {
+  width: 40px; height: 20px; border-radius: 10px;
+  border: 1px solid var(--ink-2); position: relative; transition: background .12s, border-color .12s;
+}
+.switch .track::after {
+  content: ""; position: absolute; top: 3px; left: 3px;
+  width: 12px; height: 12px; border-radius: 50%; background: var(--ink-2);
+  transition: transform .12s, background .12s;
+}
+.switch input:checked + .track { background: var(--accent); border-color: var(--accent); }
+.switch input:checked + .track::after { transform: translateX(20px); background: var(--accent-ink); }
+.switch input:focus-visible + .track { outline: 2px solid var(--ink); outline-offset: 2px; }
+.switch .state { width: 2.5em; color: var(--ink-2); font-size: 13px; }
+
+/* ---- fields ----------------------------------------------------------- */
+select, input[type=text], button {
+  font: inherit; color: var(--ink);
+}
+select, input[type=text] {
+  background: var(--field); border: 1px solid var(--field-line);
+  border-radius: 4px; padding: 5px 10px; min-height: 32px;
+}
+select:focus, input[type=text]:focus { outline: none; border-bottom: 2px solid var(--accent); }
+button {
+  background: var(--field); border: 1px solid var(--field-line);
+  border-radius: 4px; padding: 5px 14px; min-height: 32px; cursor: pointer;
+}
+button:hover:not(:disabled) { background: var(--card-hover); }
+button:disabled { opacity: 0.45; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+button.primary:hover:not(:disabled) { filter: brightness(1.08); background: var(--accent); }
+button.danger { color: var(--danger); }
+
+.segmented { display: inline-flex; border: 1px solid var(--field-line); border-radius: 4px; overflow: hidden; }
+.segmented button { border: 0; border-radius: 0; min-height: 30px; padding: 4px 12px; background: var(--field); }
+.segmented button + button { border-left: 1px solid var(--field-line); }
+.segmented button[aria-pressed=true] { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+
+input[type=range] { width: 180px; accent-color: var(--accent); }
+.value { font-variant-numeric: tabular-nums; width: 3em; text-align: right; color: var(--ink-2); }
+
+/* ---- replacements ------------------------------------------------------- */
+.reps { padding: 6px 18px 14px; }
+.rep { display: flex; align-items: center; gap: 10px; padding: 6px 0; }
+.rep.app { flex-wrap: wrap; }
+.app-field { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--ink-2); }
+.rep input[type=text] { flex: 1; min-width: 0; }
+.rep .arrow { color: var(--ink-3); }
+.reps .empty { color: var(--ink-3); padding: 8px 0; }
+.rep.text-learn { padding: 6px 18px; }
+.rep.text-learn select { flex: 1; min-width: 0; }
+.rep.text-learn textarea { flex: 1; min-width: 0; resize: vertical; font: inherit; }
+.text-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.text-size, .text-when { color: var(--ink-2); font-size: 12px; white-space: nowrap; }
+
+/* ---- typed symbols ------------------------------------------------------ */
+.syms { border-top: 1px solid var(--line); padding: 10px 18px; }
+.syms + .row { border-top: 1px solid var(--line); }
+.syms summary { cursor: pointer; font-size: 13px; color: var(--ink-2); }
+.symgrid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px 16px; padding: 10px 0 4px;
+}
+.sym { display: flex; align-items: center; gap: 8px; }
+.sym .key {
+  width: 2em; text-align: center; font-family: Consolas, monospace;
+  border: 1px solid var(--field-line); border-radius: 4px; padding: 2px 0;
+}
+.sym select { flex: 1; min-width: 0; }
+
+/* ---- action bar --------------------------------------------------------- */
+.bar {
+  position: fixed; left: 0; right: 0; bottom: 0;
+  background: var(--bar); backdrop-filter: blur(12px);
+  border-top: 1px solid var(--line);
+}
+.bar .inner {
+  max-width: 880px; margin: 0 auto; padding: 12px 32px;
+  display: flex; align-items: center; gap: 10px;
+}
+.bar .status { flex: 1; color: var(--ink-2); font-size: 13px; }
+
+/* ---- rewriter ------------------------------------------------------------ */
+input[type=password] {
+  font: inherit; color: var(--ink);
+  background: var(--field); border: 1px solid var(--field-line);
+  border-radius: 4px; padding: 5px 10px; min-height: 32px; width: 240px;
+}
+input[type=password]:focus { outline: none; border-bottom: 2px solid var(--accent); }
+input.wide { width: 300px; }
+textarea {
+  font: inherit; font-size: 13px; color: var(--ink);
+  background: var(--field); border: 1px solid var(--field-line);
+  border-radius: 4px; padding: 8px 10px; width: 100%; min-height: 96px; resize: vertical;
+}
+textarea:focus { outline: none; border-bottom: 2px solid var(--accent); }
+.row.stack { flex-direction: column; align-items: stretch; gap: 8px; }
+.note { font-size: 12.5px; color: var(--ink-2); padding: 12px 18px; }
+.row + .note, .note + .row { border-top: 1px solid var(--line); }
+.desc.lines { white-space: pre-line; }
+/* an example kept on one line */
+.nobr { white-space: nowrap; }
+.link { background: none; border: 0; padding: 0; min-height: 0; color: var(--accent); text-decoration: underline; cursor: pointer; }
+.link:hover:not(:disabled) { background: none; }
+.pill {
+  display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 10px;
+  border: 1px solid var(--field-line); color: var(--ink-2); margin-left: 8px;
+}
+button.chatgpt {
+  background: #0d0d0d; border-color: #0d0d0d; color: #fff; font-weight: 600;
+  display: inline-flex; align-items: center; gap: 8px;
+}
+button.chatgpt svg { width: 20px; height: 20px; flex: none; }
+button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
+@media (prefers-color-scheme: dark) {
+  button.chatgpt { background: #fff; border-color: #fff; color: #0d0d0d; }
+  button.chatgpt:hover:not(:disabled) { background: #e6e6e6; }
+}
+.modal {
+  position: fixed; inset: 0; background: rgba(0, 0, 0, 0.4);
+  display: flex; align-items: center; justify-content: center; padding: 24px;
+}
+.modal[hidden] { display: none; }
+.modal .box {
+  background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+  padding: 22px 24px; max-width: 440px; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3);
+}
+.modal h3 { margin: 0 0 8px; font-size: 18px; }
+.modal .actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
+
+/* ---- a phone's width (the Android app) -------------------------------------- */
+@media (max-width: 640px) {
+  body { padding: 16px 12px 88px; }
+  h1 { font-size: 24px; }
+  .row { flex-wrap: wrap; gap: 8px 16px; padding: 12px 14px; }
+  .row .text { flex: 1 1 200px; }
+  .row .control { flex-wrap: wrap; max-width: 100%; }
+  .row .control input[type=text] { flex: 1 1 140px; min-width: 0; }
+  .reps { padding: 6px 14px 12px; }
+  .rep { flex-wrap: wrap; }
+  .rep input[type=text] { flex: 1 1 40%; }
+  .segmented button { padding: 4px 10px; }
+  .symgrid { grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); }
+  .bar .inner { padding: 10px 12px; }
+}
+</style>
+</head>
+<body>
+<h1>Rittoku IME 設定</h1>
+<div class="path" id="version"></div>
+<div class="path" id="path"></div>
+<div class="banner" id="error" hidden></div>
+
+<section data-android hidden>
+<h2>セットアップ</h2>
+<div class="card">
+  <div class="row">
+    <div class="text"><div class="title">入力方法</div><div class="desc" id="app_ime"></div></div>
+    <div class="control"><button id="app_open_ime">入力方法の設定</button><button id="app_pick_ime">切り替え</button></div>
+  </div>
+  <div class="row">
+    <div class="text"><div class="title">変換モデル</div><div class="desc lines" id="app_model"></div></div>
+    <div class="control"><button class="primary" id="app_get_model">ダウンロード</button></div>
+  </div>
+  <div class="row">
+    <div class="text"><div class="title">読み辞書・形態素解析器</div><div class="desc lines" id="app_dicts"></div></div>
+    <div class="control"><button id="app_get_dicts">ダウンロード</button></div>
+  </div>
+  <div class="note" id="app_download" hidden></div>
+  <div class="row stack"><textarea id="app_try" placeholder="ここで入力を試せます"></textarea></div>
+</div>
+</section>
+
+<section data-android hidden>
+<h2>キーボード</h2>
+<div class="card">
+  <div class="row">
+    <div class="text"><div class="title">タップ時の振動</div></div>
+    <div class="control" id="kb_vibrate"></div>
+  </div>
+  <div class="row">
+    <div class="text">
+      <div class="title">長押し時の振動</div>
+      <div class="desc">地球儀キーの長押しで入力方法を切り替えるときなどに振動します。</div>
+    </div>
+    <div class="control" id="kb_vibrate_hold"></div>
+  </div>
+  <div class="row">
+    <div class="text">
+      <div class="title">キーポップアップ</div>
+      <div class="desc">押したキーの文字をキーの上に拡大表示します。</div>
+    </div>
+    <div class="control" id="kb_preview"></div>
+  </div>
+  <div class="row">
+    <div class="text"><div class="title">キーボードの高さ</div></div>
+    <div class="control">
+      <input type="range" id="kb_height" min="80" max="130" step="5">
+      <span class="value" id="kb_height_value"></span>
+    </div>
+  </div>
+</div>
+</section>
+
+<section data-desktop>
+<h2 data-linux-text="候補の表示">候補ウィンドウ</h2>
+<div class="card">
+  <div data-windows>
+    <div class="row">
+      <div class="text">
+        <div class="title">テーマ</div>
+        <div class="desc">「自動」を選ぶと、Windows のアプリモード（ライト／ダーク）に合わせます。</div>
+      </div>
+      <div class="control"><div class="segmented" id="window_theme"></div></div>
+    </div>
+    <div class="row" data-window-range="size_percent" data-min="80" data-max="200" data-step="10" data-unit="%">
+      <div class="text"><div class="title">ウィンドウサイズ</div></div>
+    </div>
+    <div class="row" data-window-range="font_pt" data-min="10" data-max="32" data-step="1" data-unit="px">
+      <div class="text"><div class="title">フォントサイズ</div></div>
+    </div>
+    <div class="row" data-window-range="font_weight" data-min="300" data-max="700" data-step="100" data-unit="">
+      <div class="text"><div class="title">フォントの太さ</div><div class="desc">400 が標準、700 が太字です。</div></div>
+    </div>
+    <div class="row" data-window-range="corner_radius" data-min="0" data-max="24" data-step="1" data-unit="px">
+      <div class="text"><div class="title">角の丸み</div></div>
+    </div>
+    <div class="row" data-window-range="opacity_percent" data-min="20" data-max="100" data-step="5" data-unit="%">
+      <div class="text"><div class="title">不透明度</div></div>
+    </div>
+  </div>
+  <div class="row">
+    <div class="text">
+      <div class="title">リランク完了までライブ変換の更新を待つ</div>
+      <div class="desc">LM リランカーの使用時、入力が止まってから並べ替えが完了するまで（最長 0.25 秒）変換表示の更新を待ち、先頭候補が 2 度切り替わるちらつきを抑えます。</div>
+    </div>
+    <div class="control" id="defer_switch"></div>
+  </div>
+</div>
+</section>
+
+<h2>入力方式</h2>
+<div class="card">
+  <div class="row">
+    <div class="text">
+      <div class="title">ローマ字・かな入力</div>
+      <div class="desc">AZIK は木村清氏考案の拡張ローマ字入力、JIS かなは JIS 配列のかな入力です。Mozc 形式（入力・出力・保留のタブ区切り）のカスタム表ファイルも指定できます。</div>
+    </div>
+    <div class="control"><div class="segmented" id="romaji_table"></div></div>
+  </div>
+  <div class="row" data-desktop>
+    <div class="text">
+      <div class="title">カスタム表ファイルのパス</div>
+      <div class="desc">「ファイル」選択時に読み込むローマ字表ファイルのパスを指定します。</div>
+    </div>
+    <div class="control"><input type="text" id="romaji_path" placeholder="C:/path/to/romaji.tsv"></div>
+  </div>
+  <div class="row">
+    <div class="text">
+      <div class="title">入力ミスの補正</div>
+      <div class="desc">ローマ字として解釈できない入力に対し、隣接キー・余分なキー・文字の入れ替えを補正した候補を提示します（例: kaisga → 会社）。「ず／づ」の取り違えも補正します（例: tuzuku → 続く）。</div>
+    </div>
+    <div class="control" data-switch="frontend.typo_correction"></div>
+  </div>
+  <div class="row">
+    <div class="text">
+      <div class="title">/コマンド・@ファイルを直接入力</div>
+      <div class="desc">行頭や空白の直後に続く /・$・@ で始まる文字列を変換せずそのままアプリへ送ります（AI エージェントの補完機能などに便利です）。カーソル前のテキストを取得できるアプリでのみ動作します。</div>
+    </div>
+    <div class="control" data-switch="frontend.pass_through_commands"></div>
+  </div>
+  <div class="row" data-desktop>
+    <div class="text">
+      <div class="title">IME のオン／オフ切替キー</div>
+      <div class="desc">カンマ区切りで指定します。Zenkaku（半角/全角）、Henkan、Muhenkan、Eisu、Kana、Space、英字、F1〜F24 などに Ctrl+ / Shift+ / Alt+ を組み合わせられます。Ctrl+Space は多くのアプリのショートカットと競合するため、必要な場合のみ追加してください。</div>
+    </div>
+    <div class="control"><input type="text" class="wide" data-keys="toggle_keys" placeholder="Zenkaku, Alt+Zenkaku, Alt+`"></div>
+  </div>
+  <div class="row" data-desktop>
+    <div class="text">
+      <div class="title">IME をオンにするキー</div>
+      <div class="desc" data-linux-text="IME をオンにする専用キーを指定します（例: Henkan、Kana）。fcitx5 が先に処理するキーは fcitx5 側で設定してください。">IME をオンにする専用キーを指定します。ImeOn は VK_IME_ON を送信するキーボード用です（例: Henkan）。</div>
+    </div>
+    <div class="control"><input type="text" class="wide" data-keys="on_keys" placeholder="ImeOn"></div>
+  </div>
+  <div class="row" data-desktop>
+    <div class="text">
+      <div class="title">IME をオフにするキー</div>
+      <div class="desc" data-linux-text="IME をオフにする専用キーを指定します（例: Muhenkan、Eisu）。">IME をオフにする専用キーを指定します。ImeOff は VK_IME_OFF を送信するキーボード用です（例: Muhenkan）。</div>
+    </div>
+    <div class="control"><input type="text" class="wide" data-keys="off_keys" placeholder="ImeOff"></div>
+  </div>
+</div>
+
+<h2>記号・句読点</h2>
+<div class="card">
+  <div class="row">
+    <div class="text">
+      <div class="title">変換候補の記号幅</div>
+      <div class="desc">変換候補に含まれる記号の全角・半角を設定します。「自動」ではカーソル前の文章の表記に合わせます。</div>
+    </div>
+    <div class="control"><div class="segmented" id="symbol_width"></div></div>
+  </div>
+  <div class="row">
+    <div class="text">
+      <div class="title">記号キーの入力文字</div>
+      <div class="desc">記号キーを押したときに入力される文字を一括設定します（全角: ！（）＃、半角: ! ( ) #。どちらも 、。・「」 は維持されます）。下のメニューからキーごとに個別設定もできます。</div>
+    </div>
+    <div class="control"><div class="segmented" id="symbol_preset"></div></div>
+  </div>
+  <details class="syms">
+    <summary>キーごとに個別設定</summary>
+    <div class="symgrid" id="symbols"></div>
+  </details>
+  <div class="row">
+    <div class="text">
+      <div class="title">句読点のスタイル</div>
+      <div class="desc">変換候補の句読点を指定した組み合わせに統一します。</div>
+    </div>
+    <div class="control"><select id="punctuation"></select></div>
+  </div>
+  <div class="row">
+    <div class="text">
+      <div class="title">中黒を「・」に統一</div>
+      <div class="desc">変換候補の ･ · ‧ ⋅ ∙ をすべて「・」に統一します。</div>
+    </div>
+    <div class="control" data-switch="frontend.normalize_middle_dot"></div>
+  </div>
+  <div class="row">
+    <div class="text">
+      <div class="title">未入力の記号を含む候補を除外</div>
+      <div class="desc">句読点や括弧など、入力していない記号が付与された候補を除外します。</div>
+    </div>
+    <div class="control" data-switch="frontend.drop_untyped_symbols"></div>
+  </div>
+  <div class="row">
+    <div class="text">
+      <div class="title">記号辞書</div>
+      <div class="desc">「やじるし」→「→」、「かっこ」→「（）」のように、読みから記号を変換候補に表示します。</div>
+    </div>
+    <div class="control" data-switch="frontend.symbol_dictionary"></div>
+  </div>
+</div>
+
+<h2>日付・時刻・数字・絵文字</h2>
+<div class="card">
+  <div class="row">
+    <div class="text">
+      <div class="title">日付・時刻の変換候補</div>
+      <div class="desc">「きょう」「いま」「1じかんご」などの読みから日付・時刻の候補を生成します。端末のローカル時刻を使用し、曜日は今日以降の直近の日付、週は月曜始まりとして計算します。</div>
+    </div>
+    <div class="control" data-switch="frontend.date_time_candidates"></div>
+  </div>
+  <div class="row">
+    <div class="text">
+      <div class="title">数字・計算の変換候補</div>
+      <div class="desc">数値・和暦・簡易計算・文字コードの変換候補を生成します（例: 1234 → 1,234／千二百三十四／壱阡弐百参拾四／12:34、じゅうに → 12、2025ねん → 令和7年、れいわ7ねん → 2025年、1+2= → 3、U+3042 → あ）。</div>
+    </div>
+    <div class="control" data-switch="frontend.number_candidates"></div>
+  </div>
+  <div class="row">
+    <div class="text">
+      <div class="title">絵文字・顔文字の変換候補</div>
+      <div class="desc">「にこにこ」→「😊」「＼(^o^)／」などの候補を表示します。「えもじ」「かおもじ」と入力すると一覧から選べます。</div>
+    </div>
+    <div class="control" data-switch="frontend.emoji_candidates"></div>
+  </div>
+</div>
+
+<h2>英日混在入力</h2>
+<div class="card">
+  <div class="row">
+    <div class="text">
+      <div class="title">小文字入力時の自動大文字化</div>
+      <div class="desc">英日混在入力モデルの使用時、小文字で入力した英単語の表記を自動調整します。「固有名詞」は辞書に基づき変換し（例: github → GitHub、iphone → iPhone）、「略語」は英単語として読めないつづり（pc → PC、sns → SNS、usb → USB）や ok・api・id などを大文字にします。word や apple など一般名詞としても使われる語はそのまま残します。</div>
+    </div>
+    <div class="control"><div class="segmented" id="name_case"></div></div>
+  </div>
+  <div class="row">
+    <div class="text">
+      <div class="title">英文の文頭を大文字にする</div>
+      <div class="desc">2 語以上の英文では文頭および . ! ? の直後を大文字にし、単独の i を I に変換します。また、文中の . や , を句読点に変換せずそのまま保持します。</div>
+    </div>
+    <div class="control" data-switch="frontend.sentence_case"></div>
+  </div>
+</div>
+
+<h2>読み補正モデル</h2>
+<div class="card">
+  <div class="row">
+    <div class="text">
+      <div class="title">補正候補を先頭に表示するしきい値</div>
+      <div class="desc">読み補正モデルが「元の読みより補正後の読みのほうが確かだ」と判断する基準値です。この値を超えたら補正後の変換を先頭に、この値以下なら 2 番目に表示します。値を下げるほど誤入力が自動補正されやすくなりますが、正しい読みが意図せず書き換わる場合も増えます（目安: 4〜5）。「既定」の値は 4 です。</div>
+    </div>
+    <div class="control">
+      <input type="range" id="corrector_threshold" min="0" max="15" step="0.5" data-default="4">
+      <span class="value" id="corrector_threshold_value"></span>
+      <button id="corrector_threshold_reset">既定に戻す</button>
+    </div>
+  </div>
+</div>
+
+<h2>文字列の置換</h2>
+<div class="card">
+  <div class="row">
+    <div class="text">
+      <div class="title">変換候補の文字列を自動置換</div>
+      <div class="desc">登録したルールを上から順にすべての変換候補へ適用します。</div>
+    </div>
+    <div class="control"><button id="add_rep">追加</button></div>
+  </div>
+  <div class="reps" id="reps"></div>
+</div>
+
+<h2>アプリ別設定</h2>
+<div class="card">
+  <div class="row">
+    <div class="text">
+      <div class="title">アプリごとの個別設定</div>
+      <div class="desc" data-android-text="パッケージ名（例: com.android.chrome）ごとに、開始時の IME オン／オフや各機能の有効・無効を設定できます。「既定」を選ぶと全体設定に従います。なお、URL・メール・数値・パスワードなどの入力欄ではすべてのアプリで直接入力になります。" data-linux-text="プログラム名（例: firefox、konsole）ごとに、起動時の IME オン／オフや各機能の有効・無効を設定できます。「既定」を選ぶと全体設定に従います。なお、URL・メール・数値・パスワードなどの入力欄ではすべてのアプリで直接入力になります。">実行ファイル名（例: code.exe）ごとに、起動時の IME オン／オフや各機能の有効・無効を設定できます。「既定」を選ぶと全体設定に従います。なお、URL・メール・数値・パスワードなどの入力欄ではすべてのアプリで直接入力になります。</div>
+    </div>
+    <div class="control"><button id="add_app">追加</button></div>
+  </div>
+  <div class="reps" id="apps"></div>
+</div>
+
+<h2 id="works_head" hidden>作品の辞書</h2>
+<div class="card" id="works_card" hidden>
+  <div class="rep works-default">
+    <span class="works-app">決めていないアプリ</span>
+    <select id="works_default"></select>
+  </div>
+  <div class="reps" id="works_rows"></div>
+  <div class="row">
+    <div class="text"></div>
+    <div class="control">
+      <button id="works_add">追加</button>
+      <button id="works_save" class="primary">保存</button>
+    </div>
+  </div>
+</div>
+
+<h2 id="saki_head" hidden>先読み</h2>
+<div class="card" id="saki_card" hidden>
+  <div class="row">
+    <div class="text"><div class="title">手元の AI に続きの文を頼む</div></div>
+    <div class="control" id="saki_switch"></div>
+  </div>
+  <div class="row">
+    <div class="text"><div class="title">モデル</div></div>
+    <div class="control"><input type="text" id="saki_model" placeholder="gemma4:e4b"></div>
+  </div>
+  <div class="row">
+    <div class="text"><div class="title">出し方</div></div>
+    <div class="control"><select id="saki_mode"><option value="words">次の語（確率の高い順）</option><option value="lines">続きの文</option></select></div>
+  </div>
+  <div class="row" id="saki_words_row">
+    <div class="text"><div class="title">語の数</div></div>
+    <div class="control"><select id="saki_words"><option value="3">3</option><option value="4">4</option><option value="5">5</option></select></div>
+  </div>
+  <div class="row" id="saki_lines_row">
+    <div class="text"><div class="title">本数</div></div>
+    <div class="control"><select id="saki_lines"><option value="2">2</option><option value="3">3</option></select></div>
+  </div>
+  <div class="row">
+    <div class="text"><div class="title">手が止まってから頼むまで（秒）</div></div>
+    <div class="control"><input type="number" id="saki_wait" min="0.3" max="5" step="0.1"></div>
+  </div>
+  <div class="row">
+    <div class="text"></div>
+    <div class="control"><button id="saki_save" class="primary">保存</button></div>
+  </div>
+</div>
+
+<h2 id="links_head" hidden>確定した字を送るアプリ</h2>
+<div class="card" id="links_card" hidden>
+  <div id="links_rows"></div>
+  <div class="row">
+    <div class="text"></div>
+    <div class="control"><button id="links_save" class="primary">保存</button></div>
+  </div>
+</div>
+
+<h2 id="text_head" hidden>文章から覚える</h2>
+<div class="card" id="text_card" hidden>
+  <div class="rep text-learn">
+    <select id="text_target"></select>
+    <button id="text_files">ファイル</button>
+    <button id="text_folder">フォルダー</button>
+    <input type="file" id="text_files_in" accept=".txt,.md,text/plain,text/markdown" multiple hidden>
+    <input type="file" id="text_folder_in" webkitdirectory multiple hidden>
+  </div>
+  <div class="rep text-learn">
+    <textarea id="text_paste" rows="4" placeholder="ここに文章を貼り付け"></textarea>
+    <button id="text_paste_learn" class="primary">覚える</button>
+  </div>
+  <div class="reps" id="text_rows"></div>
+</div>
+
+<h2 id="tune_head" hidden>辞書チューニング</h2>
+<div class="card" id="tune_card" hidden>
+  <div class="row">
+    <div class="text"><div class="title">外の AI に辞書を整理させる（MCP）</div><div class="desc">入れると、つないだ AI（クラウドならその会社）に、登録した語・表示しない候補・学習・作品辞書が渡ります。学習には直前の語（本文のかけら）と、チャットやブラウザなど作品の外で打った語も入っています。鍵や URL・パスワードのような字は渡しません。</div></div>
+    <div class="control" id="tune_switch"></div>
+  </div>
+  <div class="row" id="tune_register_row" hidden>
+    <div class="text"><code id="tune_register"></code></div>
+    <div class="control"><button id="tune_copy">コピー</button></div>
+  </div>
+  <div class="reps" id="tune_rows"></div>
+  <div class="reps" id="tune_backups"></div>
+</div>
+
+<h2>ユーザー辞書</h2>
+<div class="card">
+  <div class="row">
+    <div class="text">
+      <div class="title">登録単語</div>
+      <div class="desc" id="dict_desc">読みはひらがなで入力します（ローマ字入力可）。英字・記号のみの読み（例: w → (笑)）はそのまま入力して Space キーで変換できます。読み全体だけでなく一部に一致した場合も候補に表示されます。品詞に「短縮よみ」を指定すると完全一致時のみ表示され、「抑制単語」を指定すると変換候補から除外されます。</div>
+    </div>
+    <div class="control">
+      <input type="text" id="dict_search" placeholder="検索">
+      <button id="dict_add">追加</button>
+    </div>
+  </div>
+  <div class="reps" id="dict_rows"></div>
+  <div class="row">
+    <div class="text">
+      <div class="desc">Google 日本語入力 / Mozc、Microsoft IME、ATOK、Gboard からエクスポートした辞書ファイルをインポートできます。</div>
+    </div>
+    <div class="control">
+      <input type="file" id="dict_file" accept=".txt,.tsv,.csv" hidden>
+      <button id="dict_import">インポート…</button>
+      <button id="dict_save" class="primary">辞書を保存</button>
+    </div>
+  </div>
+</div>
+
+<h2>学習・予測</h2>
+<div class="card">
+  <div class="row">
+    <div class="text">
+      <div class="title">選択した候補を学習する</div>
+      <div class="desc">確定した変換候補を記憶し、次回以降の候補順位に反映します。</div>
+    </div>
+    <div class="control" data-switch="learning.enabled"></div>
+  </div>
+  <div class="row" data-learning>
+    <div class="text">
+      <div class="title">学習の強さ</div>
+      <div class="desc">1.0 にすると、同じ読みで以前選択した候補が先頭に表示されます。</div>
+    </div>
+    <div class="control">
+      <input type="range" id="strength" min="0" max="3" step="0.1">
+      <span class="value" id="strength_value"></span>
+    </div>
+  </div>
+  <div class="row" data-learning>
+    <div class="text">
+      <div class="title">類似する読みへの適用範囲</div>
+      <div class="desc">読み全体の文字 bigram コサイン類似度がこの値以上の場合に学習結果を適用します。1.00 で完全一致のみに適用されます。</div>
+    </div>
+    <div class="control">
+      <input type="range" id="similarity_threshold" min="0.3" max="1" step="0.05">
+      <span class="value" id="similarity_threshold_value"></span>
+    </div>
+  </div>
+  <div class="row" data-learning>
+    <div class="text">
+      <div class="title">単語単位で学習する</div>
+      <div class="desc">選び直した単語を、前後の読みが共通する別の文にも反映します<span class="nobr">（例: きしゃ「記者」→「貴社」）</span>。</div>
+    </div>
+    <div class="control" data-switch="learning.words"></div>
+  </div>
+  <div class="row" data-desktop>
+    <div class="text">
+      <div class="title">予測変換</div>
+      <div class="desc">確定した変換履歴を記憶し、読みの途中まで入力して Tab キーを押すと予測候補を表示します。</div>
+    </div>
+    <div class="control" data-switch="frontend.prediction"></div>
+  </div>
+  <div class="row">
+    <div class="text">
+      <div class="title">学習履歴</div>
+      <div class="desc" id="learned"></div>
+    </div>
+    <div class="control" id="clear_controls"></div>
+  </div>
+  <div class="row" data-desktop>
+    <div class="text">
+      <div class="title">非表示にした候補</div>
+      <div class="desc">変換中に Ctrl+Delete で非表示にした候補の一覧です（学習によって上位に来ていた候補の場合は、学習の取り消しのみが行われます）。</div>
+      <div id="hidden_list"></div>
+    </div>
+  </div>
+</div>
+
+<section data-desktop>
+<h2>書き直し</h2>
+<div class="card">
+  <div class="row">
+    <div class="text">
+      <div class="title">書き直しを有効にする</div>
+      <div class="desc">Space キーで変換すると、入力内容を自然な日本語に書き直した候補を先頭に表示します。有効時は入力モード表示が「直」になります。</div>
+    </div>
+    <div class="control" data-switch="rewriter.enabled"></div>
+  </div>
+  <div class="row" data-rw>
+    <div class="text">
+      <div class="title">接続先</div>
+      <div class="desc" id="provider_desc"></div>
+    </div>
+    <div class="control"><select id="provider"></select></div>
+  </div>
+  <div class="row" data-rw data-provider="chatgpt">
+    <div class="text">
+      <div class="title">ChatGPT アカウント<span class="pill" id="plan_pill" hidden>Using ChatGPT plan</span></div>
+      <div class="desc" id="account_desc"></div>
+    </div>
+    <div class="control" id="account_controls"></div>
+  </div>
+  <div class="row" data-rw data-provider="compatible">
+    <div class="text">
+      <div class="title">ベース URL</div>
+      <div class="desc">OpenAI 互換 API のエンドポイント URL を指定します（例: http://127.0.0.1:8080/v1）。</div>
+    </div>
+    <div class="control"><input type="text" class="wide" id="base_url" placeholder="http://127.0.0.1:8080/v1"></div>
+  </div>
+  <div class="row" data-rw data-provider="compatible">
+    <div class="text">
+      <div class="title">API 形式</div>
+    </div>
+    <div class="control"><select id="api"></select></div>
+  </div>
+  <div class="row" data-rw data-provider="openai compatible">
+    <div class="text">
+      <div class="title">API キー</div>
+      <div class="desc" id="key_desc"></div>
+    </div>
+    <div class="control">
+      <input type="password" id="api_key" placeholder="sk-..." autocomplete="off">
+      <button id="save_key">保存</button>
+      <button id="delete_key" class="danger">削除</button>
+    </div>
+  </div>
+  <div class="row" data-rw>
+    <div class="text">
+      <div class="title">モデル</div>
+      <div class="desc" id="models_desc">「一覧を取得」から選択するか、モデル名を直接入力してください。</div>
+    </div>
+    <div class="control">
+      <input type="text" id="model" list="model_list" placeholder="モデル名">
+      <datalist id="model_list"></datalist>
+      <button id="list_models">一覧を取得</button>
+    </div>
+  </div>
+  <div class="row" data-rw data-api="responses">
+    <div class="text">
+      <div class="title">推論の深さ</div>
+      <div class="desc">推論モデル使用時の思考量を設定します。低いほど応答が速くなります。</div>
+    </div>
+    <div class="control"><select id="reasoning_effort"></select></div>
+  </div>
+  <div class="row" data-rw>
+    <div class="text">
+      <div class="title">カーソル前の文脈を送信</div>
+      <div class="desc">カーソル直前の文章も送信して文脈に沿った書き直しを行います。送信されるテキスト量が増えます。</div>
+    </div>
+    <div class="control" data-switch="rewriter.send_context"></div>
+  </div>
+  <div class="row stack" data-rw>
+    <div class="text">
+      <div class="title">書き直しの指示</div>
+      <div class="desc">空欄の場合は既定の指示を使用します。</div>
+    </div>
+    <textarea id="instructions"></textarea>
+  </div>
+  <div class="note">書き直しモードでの変換時は、読み・変換結果（および有効時はカーソル前の文章）が選択した接続先へ送信されます。</div>
+</div>
+</section>
+
+<h2 id="update_head" hidden>更新</h2>
+<div class="card" id="update_card" hidden>
+  <div class="row" id="update_found" hidden>
+    <div class="text">
+      <div class="title" id="update_found_title"></div>
+      <div class="desc" id="update_found_summary"></div>
+    </div>
+    <div class="control">
+      <button id="update_install" class="primary">入れる</button>
+      <button id="update_later">あとで</button>
+      <button id="update_skip">この版は飛ばす</button>
+    </div>
+  </div>
+  <div class="row">
+    <div class="text"><div class="title" id="update_installed"></div></div>
+    <div class="control">
+      <button id="update_check">今すぐ確かめる</button>
+      <button id="update_back">前の版へ戻す</button>
+    </div>
+  </div>
+  <div class="row">
+    <div class="text"><div class="title">新しい版を確かめる（1日に1回まで）</div></div>
+    <div class="control" id="update_switch"></div>
+  </div>
+</div>
+
+<h2>この IME について</h2>
+<div class="card" id="about">
+  <div class="row">
+    <div class="text">
+      <div class="title">Rittoku IME</div>
+      <div class="desc">setsuna-ime（MIT）を元に、小説を書く人向けに作った IME。Rittoku IME のソースは MIT</div>
+    </div>
+    <button id="about_license">LICENSE を開く</button>
+  </div>
+  <div class="row">
+    <div class="text">
+      <div class="title">元の IME</div>
+      <div class="desc">setsuna-ime 0.3.1（画面の側・設定のアプリ・シム）と 0.3.0 の crate（エンジンの土台）。MIT、github.com/esehehelp/setsuna-ime</div>
+    </div>
+  </div>
+  <div class="row">
+    <div class="text">
+      <div class="title">変換のモデル・読みの直し役</div>
+      <div class="desc">Diphylleia-v1.0-flash・Nandina-v1.0-tiny（Apache-2.0、huggingface.co/esehe）。入れるときに取ってくる</div>
+    </div>
+  </div>
+  <div class="row">
+    <div class="text">
+      <div class="title">読みの辞書・解析器</div>
+      <div class="desc">setsuna-ime-dict（CC BY-SA 4.0、huggingface.co/esehe/setsuna-ime-dict。SudachiDict・Mozc・UniDic・JMdict から作られた辞書）。入れるときに取ってくる</div>
+    </div>
+  </div>
+  <div class="row">
+    <div class="text">
+      <div class="title">カタカナ英語の表</div>
+      <div class="desc">JMdict（EDRDG）から作った表。CC BY-SA 4.0 のまま使える</div>
+    </div>
+  </div>
+  <div class="row">
+    <div class="text">
+      <div class="title">ほかに使っているもの</div>
+      <div class="desc">ONNX Runtime（MIT）・英日混在のモデルのデータ（ODC-By 1.0）・常用漢字表（告示）など</div>
+    </div>
+    <button id="about_notices">許諾の一覧を開く</button>
+  </div>
+</div>
+
+<div class="modal" id="plan_notice" hidden>
+  <div class="box">
+    <h3>You're using your ChatGPT plan</h3>
+    <p>書き直し機能のリクエストには、ChatGPT プランの利用枠（またはクレジット残高）が消費されます。使用状況は ChatGPT の設定画面で確認・管理できます。なお、この利用枠は Setsuna IME の料金とは無関係です（Setsuna IME は無料です）。</p>
+    <div class="actions">
+      <button class="link" data-open="https://chatgpt.com/settings/usage">Manage usage</button>
+      <button class="primary" id="plan_ok">Got it</button>
+    </div>
+  </div>
+</div>
+
+<div class="bar">
+  <div class="inner">
+    <div class="status" id="status"></div>
+    <button id="revert">元に戻す</button>
+    <button class="primary" id="save">保存</button>
+  </div>
+</div>
+
+<script>
+// rittoku: 版の行（Rittoku IME の版と、元の setsuna-ime の版・コミット）
+let rittokuVersion = "", baseVersion = "";
+function showVersion() {
+  const el = document.getElementById("version");
+  if (!el) return;
+  el.textContent = rittokuVersion && rittokuVersion !== "前の入れ方"
+    ? `Rittoku IME ${rittokuVersion}（元の setsuna-ime ${baseVersion}）`
+    : (baseVersion ? `バージョン ${baseVersion}` : "");
+}
+
+"use strict";
+
+const WIDTHS = [["as_typed", "入力どおり"], ["full", "全角"], ["half", "半角"], ["auto", "自動"]];
+const NAME_CASES = [["off", "オフ"], ["proper", "固有名詞"], ["acronyms", "固有名詞・略語"]];
+const WINDOW_THEMES = [["auto", "自動"], ["setsuna", "ライト"], ["setsuna-dark", "ダーク"], ["classic", "クラシック"]];
+
+function renderWindow() {
+  $("defer_switch").replaceChildren(toggle(cfg.rerank.defer_ms > 0, (v) => {
+    cfg.rerank.defer_ms = v ? 250 : 0;
+    changed();
+  }));
+  const w = cfg.ui.candidate_window;
+  const seg = $("window_theme");
+  seg.replaceChildren(...WINDOW_THEMES.map(([value, label]) => {
+    const b = el("button", { textContent: label });
+    b.setAttribute("aria-pressed", w.theme === value);
+    b.addEventListener("click", () => {
+      w.theme = value;
+      for (const o of seg.children) o.setAttribute("aria-pressed", o === b);
+      changed();
+    });
+    return b;
+  }));
+  for (const row of document.querySelectorAll("[data-window-range]")) {
+    const key = row.dataset.windowRange;
+    const value = el("span", { className: "value", textContent: `${w[key]}${row.dataset.unit}` });
+    const input = el("input", { type: "range", min: row.dataset.min, max: row.dataset.max, step: row.dataset.step, value: w[key] });
+    input.addEventListener("input", () => {
+      w[key] = Number(input.value);
+      value.textContent = `${w[key]}${row.dataset.unit}`;
+      changed();
+    });
+    row.querySelector(".control")?.remove();
+    row.append(el("div", { className: "control" }, input, value));
+  }
+}
+
+const ROMAJI_TABLES = [["standard", "標準"], ["azik", "AZIK"], ["kana_jis", "JIS かな"], ["file", "ファイル"]];
+const PUNCTUATION = [
+  ["as_is", "変換結果のまま"], ["toten_kuten", "、。"], ["comma_period", "，．"],
+  ["comma_kuten", "，。"], ["toten_period", "、．"],
+];
+
+let cfg = null;        // the config being edited
+let saved = "";        // JSON of the config as last loaded / saved
+let canSave = false;   // false while the file could not be read
+let learned = null;
+let dict = [];
+const DICT_POS = ["名詞", "固有名詞", "人名", "地名", "組織", "短縮よみ", "抑制単語"];
+let hidden = [];
+let confirmClear = false;
+
+const $ = (id) => document.getElementById(id);
+// In the Android app's WebView the page posts to its bridge (crates/android
+// answers the config's and dictionary's messages as the desktop app does, the
+// app the keyboard's); it has no rewriter, no candidate window and no keys of
+// a PC keyboard, and names apps by their packages.
+const ANDROID = !!window.SetsunaAndroid;
+let platform = ANDROID ? "android" : "windows";
+const send = (msg) => ANDROID
+  ? window.SetsunaAndroid.post(JSON.stringify(msg))
+  : window.ipc.postMessage(JSON.stringify(msg));
+for (const e of document.querySelectorAll("[data-desktop]")) if (ANDROID) e.hidden = true;
+for (const e of document.querySelectorAll("[data-android]")) e.hidden = !ANDROID;
+for (const e of document.querySelectorAll("[data-android-text]")) {
+  if (ANDROID) e.textContent = e.dataset.androidText;
+}
+function applyPlatform(p) {
+  if (!p) return;
+  platform = p;
+  for (const e of document.querySelectorAll("[data-windows]")) {
+    e.hidden = platform !== "windows";
+  }
+  if (!ANDROID && platform !== "windows") {
+    $("romaji_path").placeholder = "/path/to/romaji.tsv";
+    document.querySelector('[data-keys="toggle_keys"]').placeholder = "Zenkaku, Alt+Zenkaku, `, Alt+`";
+    document.querySelector('[data-keys="on_keys"]').placeholder = "Henkan";
+    document.querySelector('[data-keys="off_keys"]').placeholder = "Muhenkan";
+    for (const e of document.querySelectorAll("[data-linux-text]")) {
+      e.textContent = e.dataset.linuxText;
+    }
+  }
+}
+const at = (path) => path.split(".").reduce((o, k) => o[k], cfg);
+const setAt = (path, v) => {
+  const keys = path.split(".");
+  const last = keys.pop();
+  keys.reduce((o, k) => o[k], cfg)[last] = v;
+};
+
+function el(tag, props = {}, ...children) {
+  const e = document.createElement(tag);
+  Object.assign(e, props);
+  for (const c of children) e.append(c);
+  return e;
+}
+
+function toggle(checked, onChange) {
+  const input = el("input", { type: "checkbox", checked });
+  const state = el("span", { className: "state", textContent: checked ? "オン" : "オフ" });
+  input.addEventListener("change", () => {
+    state.textContent = input.checked ? "オン" : "オフ";
+    onChange(input.checked);
+  });
+  return el("label", { className: "switch" }, state, input, el("span", { className: "track" }));
+}
+
+// buttons in the element `id`, one per [value, label], for cfg.frontend[id]
+function segmented(id, choices) {
+  const seg = $(id);
+  seg.replaceChildren(...choices.map(([value, label]) => {
+    const b = el("button", { textContent: label });
+    b.setAttribute("aria-pressed", cfg.frontend[id] === value);
+    b.addEventListener("click", () => {
+      cfg.frontend[id] = value;
+      for (const o of seg.children) o.setAttribute("aria-pressed", o === b);
+      changed();
+    });
+    return b;
+  }));
+}
+
+// The romaji table: a preset, or a file whose path is typed below.
+function renderRomaji() {
+  const presets = ROMAJI_TABLES.map(([v]) => v).filter((v) => v !== "file");
+  const current = cfg.frontend.romaji_table || "standard";
+  const mode = presets.includes(current) ? current : "file";
+  const path = $("romaji_path");
+  if (mode === "file") path.value = current;
+  path.disabled = mode !== "file";
+  const seg = $("romaji_table");
+  seg.replaceChildren(...ROMAJI_TABLES.map(([value, label]) => {
+    const b = el("button", { textContent: label });
+    b.setAttribute("aria-pressed", value === mode);
+    b.addEventListener("click", () => {
+      cfg.frontend.romaji_table = value === "file" ? path.value.trim() : value;
+      if (value === "file") path.disabled = false;
+      for (const o of seg.children) o.setAttribute("aria-pressed", o === b);
+      path.disabled = value !== "file";
+      changed();
+    });
+    return b;
+  }));
+}
+
+$("romaji_path").addEventListener("input", () => {
+  cfg.frontend.romaji_table = $("romaji_path").value.trim();
+  changed();
+});
+
+// The on / off keys: cfg.frontend[key] as a comma-separated list.
+function renderKeys() {
+  for (const input of document.querySelectorAll("[data-keys]")) {
+    input.value = (cfg.frontend[input.dataset.keys] || []).join(", ");
+  }
+}
+
+for (const input of document.querySelectorAll("[data-keys]")) {
+  input.addEventListener("input", () => {
+    cfg.frontend[input.dataset.keys] = input.value.split(",").map((k) => k.trim()).filter((k) => k);
+    changed();
+  });
+}
+
+// What each symbol key may type ({name, key, japanese, full, half}).
+let symbolKeys = [];
+
+// The typed symbols, cfg.frontend.symbols: 全角 / 半角 set every key to its
+// full- / half-width form but those typing their Japanese symbol (、。・「」),
+// as config::symbols_in_width does; the table sets one key.
+function renderSymbols() {
+  const syms = (cfg.frontend.symbols ??= {});
+  const inWidth = (full) => symbolKeys.every((k) =>
+    syms[k.name] === (full ? k.full : k.half) || (k.japanese && syms[k.name] === k.japanese));
+  const current = inWidth(true) ? "full" : inWidth(false) ? "half" : null;
+  const seg = $("symbol_preset");
+  seg.replaceChildren(...[["full", "全角"], ["half", "半角"]].map(([value, label]) => {
+    const b = el("button", { textContent: label });
+    b.setAttribute("aria-pressed", value === current);
+    b.addEventListener("click", () => {
+      for (const k of symbolKeys) {
+        if (!(k.japanese && syms[k.name] === k.japanese)) syms[k.name] = value === "full" ? k.full : k.half;
+      }
+      renderSymbols();
+      changed();
+    });
+    return b;
+  }));
+  $("symbols").replaceChildren(...symbolKeys.map((k) => {
+    const value = syms[k.name] ?? "";
+    const list = [];
+    if (k.japanese) list.push([k.japanese, k.japanese]);
+    list.push([k.full, `${k.full} 全角`], [k.half, `${k.half} 半角`]);
+    if (value && !list.some(([v]) => v === value)) list.push([value, value]);
+    const sel = el("select", { title: k.name });
+    options(sel, list, value);
+    sel.addEventListener("change", () => { syms[k.name] = sel.value; renderSymbols(); changed(); });
+    return el("label", { className: "sym" }, el("span", { className: "key", textContent: k.key }), sel);
+  }));
+}
+
+function render() {
+  renderSymbols();
+  for (const slot of document.querySelectorAll("[data-switch]")) {
+    const path = slot.dataset.switch;
+    slot.replaceChildren(toggle(at(path), (v) => { setAt(path, v); changed(); }));
+  }
+
+  segmented("symbol_width", WIDTHS);
+  segmented("name_case", NAME_CASES);
+  renderRomaji();
+  renderKeys();
+  renderApps();
+  renderWindow();
+
+  const sel = $("punctuation");
+  sel.replaceChildren(...PUNCTUATION.map(([value, label]) =>
+    el("option", { value, textContent: label, selected: cfg.frontend.punctuation === value })));
+
+  $("strength").value = cfg.learning.strength;
+  $("similarity_threshold").value = cfg.learning.similarity_threshold;
+  // unset (the IME's default, config::DEFAULT_CORRECTOR_THRESHOLD): the thumb there, "既定" beside it
+  $("corrector_threshold").value = cfg.engine.corrector_threshold ?? $("corrector_threshold").dataset.default;
+  renderReplacements();
+  renderRewriter();
+  renderKeyboard();
+  changed();
+}
+
+function renderReplacements() {
+  const list = cfg.frontend.replacements;
+  const box = $("reps");
+  if (list.length === 0) {
+    box.replaceChildren(el("div", { className: "empty", textContent: "置換ルールは登録されていません" }));
+    return;
+  }
+  box.replaceChildren(...list.map((r, i) => {
+    const from = el("input", { type: "text", value: r.from, placeholder: "置換前" });
+    const to = el("input", { type: "text", value: r.to, placeholder: "置換後" });
+    from.addEventListener("input", () => { r.from = from.value; changed(); });
+    to.addEventListener("input", () => { r.to = to.value; changed(); });
+    const del = el("button", { textContent: "削除", className: "danger" });
+    del.addEventListener("click", () => { list.splice(i, 1); renderReplacements(); changed(); });
+    return el("div", { className: "rep" },
+      toggle(r.enabled, (v) => { r.enabled = v; changed(); }),
+      from, el("span", { className: "arrow", textContent: "→" }), to, del);
+  }));
+}
+
+const APP_FIELDS = [
+  ["live_conversion", "ライブ変換"],
+  ["learning", "学習"],
+  ["rewrite", "書き直し"],
+  ["mixed_input", "英日混在"],
+  ["prediction", "予測変換"],
+].filter(([key]) => !(ANDROID && (key === "rewrite" || key === "prediction")));
+
+function triState(value, onChange) {
+  const s = el("select", {},
+    el("option", { value: "", textContent: "既定" }),
+    el("option", { value: "on", textContent: "オン" }),
+    el("option", { value: "off", textContent: "オフ" }));
+  s.value = value === true ? "on" : value === false ? "off" : "";
+  s.addEventListener("change", () => onChange(s.value === "" ? null : s.value === "on"));
+  return s;
+}
+
+function renderApps() {
+  cfg.apps = cfg.apps ?? [];
+  $("apps").replaceChildren(...cfg.apps.map((a, i) => {
+    const name = el("input", {
+      type: "text",
+      value: a.process,
+      placeholder: ANDROID ? "com.android.chrome" : platform === "linux" ? "firefox" : "code.exe",
+    });
+    name.addEventListener("input", () => { a.process = name.value; changed(); });
+    const start = el("select", {},
+      el("option", { value: "keep", textContent: "初期状態: 既定" }),
+      el("option", { value: "on", textContent: "初期状態: オン" }),
+      el("option", { value: "off", textContent: "初期状態: オフ" }));
+    start.value = a.start ?? "keep";
+    start.addEventListener("change", () => { a.start = start.value; changed(); });
+    const fields = APP_FIELDS.map(([key, label]) => el("label", { className: "app-field" },
+      el("span", { textContent: label }),
+      triState(a[key], (v) => { if (v === null) delete a[key]; else a[key] = v; changed(); })));
+    const del = el("button", { textContent: "削除", className: "danger" });
+    del.addEventListener("click", () => { cfg.apps.splice(i, 1); renderApps(); changed(); });
+    return el("div", { className: "rep app" }, name, start, ...fields, del);
+  }));
+}
+
+$("add_app").addEventListener("click", () => {
+  cfg.apps = cfg.apps ?? [];
+  cfg.apps.push({ process: "", start: "keep" });
+  renderApps();
+  changed();
+});
+
+// オリジナルIME：アプリごとに、どの作品の辞書と学習で変換するか（novel-ime の docs/作品ごとの辞書の切り替え_計画.md 5）
+let works = { apps: [], works: [], rules: [], default: "app" };
+function worksChoices(withFollow) {
+  const c = [];
+  if (withFollow) c.push(["follow", "統合のとおり"]);
+  c.push(["last", "最後の作品"]);
+  for (const w of works.works) c.push([`work:${w.workUid}`, w.title || w.workUid]);
+  c.push(["app", "作品の語なし"]);
+  return c;
+}
+function worksSelect(value, withFollow, onChange) {
+  const s = el("select", {}, ...worksChoices(withFollow).map(([v, label]) => el("option", { value: v, textContent: label })));
+  s.value = value;
+  s.addEventListener("change", () => onChange(s.value));
+  return s;
+}
+const ruleValue = (r) => (r.use === "work" ? `work:${r.workUid}` : r.use);
+function setRule(r, v) {
+  if (v.startsWith("work:")) { r.use = "work"; r.workUid = v.slice(5); } else { r.use = v; delete r.workUid; }
+}
+function renderWorks() {
+  const def = worksSelect(works.default, false, (v) => { works.default = v; });
+  def.id = "works_default";
+  $("works_default").replaceWith(def);
+  $("works_rows").replaceChildren(...works.rules.map((r, i) => {
+    const name = el("input", { type: "text", value: r.app, placeholder: "notepad.exe", list: "works_apps" });
+    name.addEventListener("input", () => { r.app = name.value; });
+    const title = el("input", { type: "text", value: r.title ?? "", placeholder: "窓の題名の言葉" });
+    title.addEventListener("input", () => { if (title.value) r.title = title.value; else delete r.title; });
+    const use = worksSelect(ruleValue(r), true, (v) => setRule(r, v));
+    const del = el("button", { textContent: "削除", className: "danger" });
+    del.addEventListener("click", () => { works.rules.splice(i, 1); renderWorks(); });
+    return el("div", { className: "rep" }, name, title, use, del);
+  }), el("datalist", { id: "works_apps" }, ...works.apps.map((a) => el("option", { value: a }))));
+}
+// 六徳 IME：先読み（既定は切。novel-ime の docs/先読み_設計の案.md 7.6）
+let saki = { enabled: false };
+// 出し方に合う数の欄だけ見せる
+function sakiRows() {
+  const words = $("saki_mode").value === "words";
+  $("saki_words_row").hidden = !words;
+  $("saki_lines_row").hidden = words;
+}
+$("saki_mode").addEventListener("change", sakiRows);
+$("update_check").addEventListener("click", () => { $("status").textContent = "確かめています…"; send({ type: "update_check" }); });
+$("update_install").addEventListener("click", () => { $("status").textContent = "インストーラーを取ってきて照らしています…"; send({ type: "update_install" }); });
+$("update_later").addEventListener("click", () => { $("update_found").hidden = true; });
+$("update_skip").addEventListener("click", () => send({ type: "update_skip" }));
+$("update_back").addEventListener("click", () => send({ type: "update_back" }));
+$("saki_save").addEventListener("click", () => {
+  send({
+    type: "saki_save",
+    enabled: saki.enabled,
+    model: $("saki_model").value,
+    lines: Number($("saki_lines").value),
+    mode: $("saki_mode").value,
+    words: Number($("saki_words").value),
+    wait_ms: Math.round(Number($("saki_wait").value || "1.2") * 1000),
+  });
+});
+
+// 六徳 IME：アプリ連動の口の段2。名乗ったアプリごとに、確定した字を送るか（既定はオフ。novel-ime の docs/アプリ連動の口_設計の案.md 5.1）
+let links = [];
+function renderLinks() {
+  $("links_rows").replaceChildren(...links.map((a) => el("div", { className: "row" },
+    el("div", { className: "text" }, el("div", { className: "title", textContent: a.name })),
+    el("div", { className: "control" }, toggle(a.commit, (v) => { a.commit = v; })))));
+}
+$("links_save").addEventListener("click", () => {
+  send({ type: "links_save", grants: Object.fromEntries(links.map((a) => [a.appId, a.commit])) });
+});
+
+$("works_add").addEventListener("click", () => {
+  const used = new Set(works.rules.map((r) => r.app.toLowerCase()));
+  const next = works.apps.find((a) => !used.has(a.toLowerCase())) ?? "";
+  works.rules.push({ app: next, use: "last" });
+  renderWorks();
+});
+$("works_save").addEventListener("click", () => {
+  const rules = works.rules.filter((r) => r.app.trim()).map((r) => ({ ...r, app: r.app.trim() }));
+  send({ type: "works_save", default: works.default, rules });
+});
+
+// オリジナルIME：文章から覚える（novel-ime の docs/文章から覚える_設計の案.md。文章はこの機械の中だけで扱う）
+let textSources = [];
+let textBusy = false;
+function textTargets() {
+  const c = [["", "いまの作品"]];
+  for (const w of works.works) c.push([w.workUid, w.title || w.workUid]);
+  for (const a of works.apps) c.push([`app-${a.toLowerCase()}`, a]);
+  return c;
+}
+function renderTextTarget() {
+  const cur = $("text_target").value;
+  $("text_target").replaceChildren(...textTargets().map(([v, label]) => el("option", { value: v, textContent: label })));
+  $("text_target").value = textTargets().some(([v]) => v === cur) ? cur : "";
+}
+function renderText() {
+  for (const id of ["text_files", "text_folder", "text_paste_learn"]) $(id).disabled = textBusy;
+  $("text_rows").replaceChildren(...textSources.map((x) => {
+    const name = x.name.replace(/^.*[\\/]/, "");
+    const when = x.at ? new Date(x.at).toLocaleString("ja-JP", { month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
+    const del = el("button", { textContent: "削除", className: "danger" });
+    del.addEventListener("click", () => send({ type: "text_forget", target: $("text_target").value, tag: x.tag }));
+    return el("div", { className: "rep" }, el("span", { className: "text-name", textContent: name, title: x.name }),
+      el("span", { className: "text-size", textContent: `${x.chars} 字` }), el("span", { className: "text-when", textContent: when }), del);
+  }));
+}
+function textLearn(items) {
+  items = items.filter((i) => i.text.trim());
+  if (!items.length) return;
+  textBusy = true;
+  renderText();
+  $("status").textContent = `${items.length} 件を覚えています…`;
+  send({ type: "text_learn", target: $("text_target").value, items });
+}
+async function textFiles(input) {
+  const files = [...input.files].filter((f) => /\.(txt|md)$/i.test(f.name) && !(f.webkitRelativePath || "").split("/").some((p) => p.startsWith(".")));
+  const items = [];
+  for (const f of files) items.push({ name: f.webkitRelativePath || f.name, text: await f.text() });
+  input.value = "";
+  textLearn(items);
+}
+$("text_files").addEventListener("click", () => $("text_files_in").click());
+$("text_folder").addEventListener("click", () => $("text_folder_in").click());
+$("text_files_in").addEventListener("change", () => textFiles($("text_files_in")));
+$("text_folder_in").addEventListener("change", () => textFiles($("text_folder_in")));
+$("text_paste_learn").addEventListener("click", () => {
+  const t = $("text_paste").value;
+  const d = new Date();
+  textLearn([{ name: `貼り付けた文章 ${d.toLocaleString("ja-JP")}`, text: t }]);
+  $("text_paste").value = "";
+});
+$("text_target").addEventListener("change", () => send({ type: "text_load", target: $("text_target").value }));
+
+// 六徳 IME：辞書チューニング（AI が置いた案を1件ずつ認める・断る。当てる前にエンジンが控えを置く）
+let tune = { enabled: false, proposals: [], backups: [] };
+let tuneMeasuring = null;
+const tuneMeasured = {};
+function renderTune() {
+  $("tune_switch").replaceChildren(toggle(tune.enabled, (v) => send({ type: "tune_switch", enabled: v })));
+  $("tune_register_row").hidden = !tune.enabled;
+  $("tune_register").textContent = tune.register ?? "";
+  const waiting = tune.proposals.filter((p) => p.status === "待ち");
+  $("tune_rows").replaceChildren(...waiting.map((p) => {
+    const ok = el("button", { textContent: "認める", className: "primary" });
+    ok.addEventListener("click", () => send({ type: "tune_apply", id: p.id }));
+    const no = el("button", { textContent: "断る" });
+    no.addEventListener("click", () => send({ type: "tune_reject", id: p.id }));
+    const test = el("button", { textContent: tuneMeasuring === p.id ? "測っています…" : "測る", disabled: !!tuneMeasuring });
+    test.addEventListener("click", () => { tuneMeasuring = p.id; renderTune(); send({ type: "tune_measure", id: p.id }); });
+    const body = el("div", { className: "text" },
+      el("div", { className: "title", textContent: p.reason || "（理由なし）" }),
+      ...p.lines.map((l) => el("div", { className: "desc", textContent: l })),
+      ...(tuneMeasured[p.id] ? [el("div", { className: "desc", textContent: tuneMeasured[p.id] })] : []));
+    return el("div", { className: "rep" }, body, test, ok, no);
+  }));
+  // 当てた案は、その案が変えた分だけ取り消せる（あとで足した語・隠した候補は残る）
+  const applied = tune.proposals.filter((p) => p.status === "当てた" && p.backup);
+  $("tune_backups").replaceChildren(...applied.slice(0, 5).map((p) => {
+    const back = el("button", { textContent: "取り消す" });
+    back.addEventListener("click", () => send({ type: "tune_restore", name: p.backup }));
+    return el("div", { className: "rep" },
+      el("div", { className: "text" }, el("div", { className: "title", textContent: `当てた案：${p.reason || "（理由なし）"}` }),
+        ...p.lines.map((l) => el("div", { className: "desc", textContent: l }))), back);
+  }));
+}
+$("tune_copy").addEventListener("click", () => navigator.clipboard?.writeText($("tune_register").textContent));
+
+function renderDict() {
+  const query = $("dict_search").value.trim();
+  const rows = dict
+    .map((e, i) => [e, i])
+    .filter(([e]) => !query || e.reading.includes(query) || e.word.includes(query));
+  $("dict_rows").replaceChildren(...rows.slice(0, 300).map(([e, i]) => {
+    const reading = el("input", { type: "text", value: e.reading, placeholder: "読み" });
+    const word = el("input", { type: "text", value: e.word, placeholder: "単語" });
+    const pos = el("select", {}, ...[...new Set([...DICT_POS, e.pos])].map((p) =>
+      el("option", { value: p, textContent: p, selected: p === e.pos })));
+    const comment = el("input", { type: "text", value: e.comment, placeholder: "コメント" });
+    reading.addEventListener("input", () => { e.reading = reading.value; });
+    word.addEventListener("input", () => { e.word = word.value; });
+    pos.addEventListener("change", () => { e.pos = pos.value; });
+    comment.addEventListener("input", () => { e.comment = comment.value; });
+    const del = el("button", { textContent: "削除", className: "danger" });
+    del.addEventListener("click", () => { dict.splice(i, 1); renderDict(); });
+    return el("div", { className: "rep" }, reading, word, pos, comment, del);
+  }));
+  $("dict_desc").dataset.count = dict.length;
+}
+
+$("dict_search").addEventListener("input", renderDict);
+$("dict_add").addEventListener("click", () => {
+  dict.unshift({ reading: "", word: "", pos: "名詞", comment: "" });
+  $("dict_search").value = "";
+  renderDict();
+});
+$("dict_save").addEventListener("click", () => send({ type: "dict_save", entries: dict }));
+$("dict_import").addEventListener("click", () => $("dict_file").click());
+$("dict_file").addEventListener("change", async () => {
+  const file = $("dict_file").files[0];
+  if (!file) return;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  // UTF-16 by its BOM (MS-IME), else UTF-8, else Shift_JIS
+  let text;
+  if (bytes[0] === 0xFF && bytes[1] === 0xFE) text = new TextDecoder("utf-16le").decode(bytes);
+  else if (bytes[0] === 0xFE && bytes[1] === 0xFF) text = new TextDecoder("utf-16be").decode(bytes);
+  else {
+    try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+    catch { text = new TextDecoder("shift_jis").decode(bytes); }
+  }
+  $("dict_file").value = "";
+  send({ type: "dict_import", text });
+});
+
+function renderHidden() {
+  const box = $("hidden_list");
+  if (!hidden.length) {
+    box.replaceChildren(el("div", { className: "desc", textContent: "非表示にした候補はありません" }));
+    return;
+  }
+  box.replaceChildren(...hidden.map(([reading, surface]) => {
+    const back = el("button", { textContent: "表示に戻す" });
+    back.addEventListener("click", () => send({ type: "show_hidden", reading, surface }));
+    return el("div", { className: "rep" },
+      el("span", { textContent: reading }), el("span", { className: "arrow", textContent: "→" }),
+      el("span", { textContent: surface }), back);
+  }));
+}
+
+function renderLearned() {
+  $("learned").textContent = learned === null
+    ? "学習履歴の保存先が見つかりません。"
+    : `学習済み: ${learned} 件`;
+  const box = $("clear_controls");
+  if (confirmClear) {
+    const yes = el("button", { textContent: "消去", className: "danger" });
+    const no = el("button", { textContent: "キャンセル" });
+    yes.addEventListener("click", () => { confirmClear = false; send({ type: "clear_learning" }); });
+    no.addEventListener("click", () => { confirmClear = false; renderLearned(); });
+    box.replaceChildren(el("span", { textContent: "学習履歴をすべて消去しますか？" }), yes, no);
+  } else {
+    const clear = el("button", { textContent: "学習履歴を消去", disabled: !(learned > 0) });
+    clear.addEventListener("click", () => { confirmClear = true; renderLearned(); });
+    box.replaceChildren(clear);
+  }
+}
+
+// The Android keyboard's settings ({vibrate, vibrate_hold, preview, height}), which the
+// app keeps; null elsewhere.
+let kb = null;
+let kbSaved = "";
+
+function renderKeyboard() {
+  if (!kb) return;
+  $("kb_vibrate").replaceChildren(toggle(kb.vibrate, (v) => { kb.vibrate = v; changed(); }));
+  $("kb_vibrate_hold").replaceChildren(
+    toggle(kb.vibrate_hold !== false, (v) => { kb.vibrate_hold = v; changed(); }));
+  $("kb_preview").replaceChildren(toggle(kb.preview, (v) => { kb.preview = v; changed(); }));
+  $("kb_height").value = kb.height;
+  $("kb_height_value").textContent = `${kb.height}%`;
+}
+
+$("kb_height").addEventListener("input", (e) => {
+  kb.height = Number(e.target.value);
+  $("kb_height_value").textContent = `${kb.height}%`;
+  changed();
+});
+
+const configDirty = () => JSON.stringify(cfg) !== saved;
+const keyboardDirty = () => kb !== null && JSON.stringify(kb) !== kbSaved;
+
+// After any edit: the derived labels and the buttons.
+function changed() {
+  if (!cfg) return;
+  $("strength_value").textContent = Number(cfg.learning.strength).toFixed(1);
+  $("similarity_threshold_value").textContent = Number(cfg.learning.similarity_threshold).toFixed(2);
+  const threshold = cfg.engine.corrector_threshold;
+  $("corrector_threshold_value").textContent = threshold == null ? "既定" : Number(threshold).toFixed(1);
+  $("corrector_threshold_reset").disabled = threshold == null;
+  for (const row of document.querySelectorAll("[data-learning]")) {
+    row.classList.toggle("disabled", !cfg.learning.enabled);
+  }
+  const dirty = configDirty() || keyboardDirty();
+  $("save").disabled = !(dirty && canSave);
+  $("revert").disabled = !dirty;
+}
+
+$("punctuation").addEventListener("change", (e) => { cfg.frontend.punctuation = e.target.value; changed(); });
+$("strength").addEventListener("input", (e) => { cfg.learning.strength = Number(e.target.value); changed(); });
+$("similarity_threshold").addEventListener("input", (e) => {
+  cfg.learning.similarity_threshold = Number(e.target.value); changed();
+});
+$("corrector_threshold").addEventListener("input", (e) => {
+  cfg.engine.corrector_threshold = Number(e.target.value); changed();
+});
+// Unset again: the key leaves the config, and saving takes its line out of config.toml.
+$("corrector_threshold_reset").addEventListener("click", () => {
+  delete cfg.engine.corrector_threshold;
+  $("corrector_threshold").value = $("corrector_threshold").dataset.default;
+  changed();
+});
+$("add_rep").addEventListener("click", () => {
+  cfg.frontend.replacements.push({ from: "", to: "", enabled: true });
+  renderReplacements();
+  changed();
+  const inputs = $("reps").querySelectorAll("input[type=text]");
+  inputs[inputs.length - 2]?.focus();
+});
+// ---- rewriter ---------------------------------------------------------------
+
+// OpenAI's ChatGPT logo for the sign-in button
+// (developers.openai.com/assets/siwc/sign-in-buttons/chatgpt-logo-white.svg,
+// -black.svg): the button's text color, white on dark and black on light.
+const CHATGPT_LOGO =
+  '<svg viewBox="0 0 21 21" aria-hidden="true"><path fill="currentColor" d="M11.8102 19.1625C11.2327 19.1625 10.6841 19.0528 10.1643 18.8334C9.64459 18.6139 9.18259 18.3078 8.77834 17.9151C8.33944 18.0653 7.88322 18.1404 7.40967 18.1404C6.63582 18.1404 5.91972 17.9498 5.26137 17.5686C4.60302 17.1875 4.07172 16.6677 3.66747 16.0094C3.27477 15.351 3.07842 14.6176 3.07842 13.8091C3.07842 13.4742 3.12462 13.1103 3.21702 12.7176C2.75502 12.2903 2.39697 11.7994 2.14287 11.245C1.88877 10.679 1.76172 10.09 1.76172 9.47785C1.76172 8.85415 1.89454 8.25355 2.16019 7.67605C2.42584 7.09855 2.79544 6.6019 3.26899 6.1861C3.75409 5.75875 4.31427 5.46422 4.94952 5.30252C5.07657 4.64417 5.34222 4.05512 5.74647 3.53537C6.16227 3.00407 6.67047 2.58827 7.27107 2.28797C7.87167 1.98767 8.51269 1.83752 9.19414 1.83752C9.77164 1.83752 10.3203 1.94725 10.84 2.1667C11.3598 2.38615 11.8218 2.69222 12.226 3.08492C12.6649 2.93477 13.1211 2.8597 13.5947 2.8597C14.3685 2.8597 15.0846 3.05027 15.743 3.43142C16.4013 3.81257 16.9269 4.33232 17.3196 4.99067C17.7238 5.64902 17.9259 6.38245 17.9259 7.19095C17.9259 7.5259 17.8797 7.88973 17.7873 8.28242C18.2493 8.70977 18.6074 9.20643 18.8615 9.77238C19.1156 10.3268 19.2426 10.91 19.2426 11.5222C19.2426 12.1459 19.1098 12.7465 18.8442 13.324C18.5785 13.9015 18.2031 14.4039 17.718 14.8313C17.2445 15.2471 16.6901 15.5358 16.0548 15.6975C15.9278 16.3559 15.6564 16.9449 15.2406 17.4647C14.8363 17.996 14.3339 18.4118 13.7333 18.7121C13.1327 19.0124 12.4917 19.1625 11.8102 19.1625ZM7.53094 16.9969C8.10844 16.9969 8.61087 16.8756 9.03822 16.6331L12.2953 14.762C12.4108 14.6811 12.4686 14.5714 12.4686 14.4328V12.9429L8.27592 15.351C8.02182 15.5012 7.76772 15.5012 7.51362 15.351L4.23919 13.4626C4.23919 13.4973 4.23342 13.5377 4.22187 13.5839C4.22187 13.6301 4.22187 13.6994 4.22187 13.7918C4.22187 14.3808 4.36047 14.9237 4.63767 15.4203C4.92642 15.9054 5.32489 16.2866 5.83309 16.5638C6.34129 16.8525 6.90724 16.9969 7.53094 16.9969ZM7.70419 14.1729C7.77349 14.2076 7.83702 14.2249 7.89477 14.2249C7.95252 14.2249 8.01027 14.2076 8.06802 14.1729L9.36739 13.4279L5.19207 11.0024C4.93797 10.8523 4.81092 10.6271 4.81092 10.3268V6.56725C4.23342 6.82135 3.77142 7.21405 3.42492 7.74535C3.07842 8.2651 2.90517 8.8426 2.90517 9.47785C2.90517 10.0438 3.04954 10.5866 3.33829 11.1064C3.62704 11.6261 4.00242 12.0189 4.46442 12.2845L7.70419 14.1729ZM11.8102 18.0191C12.4224 18.0191 12.9768 17.8805 13.4734 17.6033C13.9701 17.3261 14.3628 16.9449 14.6515 16.4598C14.9403 15.9747 15.0846 15.4319 15.0846 14.8313V11.0891C15.0846 10.9505 15.0269 10.8465 14.9114 10.7772L13.5947 10.0149V14.8486C13.5947 15.1489 13.4676 15.3741 13.2135 15.5243L9.93912 17.4127C10.5051 17.817 11.1288 18.0191 11.8102 18.0191ZM12.4686 11.6781V9.32192L10.5108 8.21312L8.53579 9.32192V11.6781L10.5108 12.7869L12.4686 11.6781ZM7.40967 6.15145C7.40967 5.85115 7.53672 5.62592 7.79082 5.47577L11.0652 3.58735C10.4993 3.1831 9.87559 2.98097 9.19414 2.98097C8.58199 2.98097 8.02759 3.11957 7.53094 3.39677C7.03429 3.67397 6.64159 4.05512 6.35284 4.54022C6.07564 5.02532 5.93704 5.56817 5.93704 6.16878V9.89365C5.93704 10.0323 5.99479 10.142 6.11029 10.2228L7.40967 10.9851V6.15145ZM16.2108 14.4328C16.7883 14.1787 17.2445 13.786 17.5794 13.2547C17.9259 12.7234 18.0992 12.1459 18.0992 11.5222C18.0992 10.9562 17.9548 10.4134 17.6661 9.89365C17.3773 9.3739 17.0019 8.9812 16.5399 8.71555L13.3002 6.84445C13.2309 6.79825 13.1673 6.78092 13.1096 6.79248C13.0518 6.79248 12.9941 6.8098 12.9363 6.84445L11.637 7.5721L15.8296 10.0149C15.9567 10.0842 16.0491 10.1766 16.1068 10.2921C16.1761 10.3961 16.2108 10.5231 16.2108 10.6733V14.4328ZM12.7284 5.6317C12.9825 5.47 13.2366 5.47 13.4907 5.6317L16.7825 7.55477C16.7825 7.47393 16.7825 7.36997 16.7825 7.24292C16.7825 6.68852 16.6439 6.163 16.3667 5.66635C16.101 5.15815 15.7141 4.7539 15.2059 4.4536C14.7093 4.1533 14.1318 4.00315 13.4734 4.00315C12.8959 4.00315 12.3935 4.12442 11.9661 4.36697L8.70904 6.23808C8.59354 6.31892 8.53579 6.42865 8.53579 6.56725V8.0572L12.7284 5.6317Z"/></svg>';
+
+const PROVIDERS = [
+  ["chatgpt", "ChatGPT プラン（サインイン）"],
+  ["openai", "OpenAI API キー"],
+  ["compatible", "OpenAI 互換 API"],
+];
+const PROVIDER_DESC = {
+  chatgpt: "ChatGPT アカウントにサインインし、ChatGPT プランの利用枠で書き直します。",
+  openai: "OpenAI の API キーを使用して書き直します（API の従量課金が発生します）。",
+  compatible: "OpenAI 互換 API を提供するサーバー（ローカル LLM など）を使用して書き直します。",
+};
+const APIS = [["chat_completions", "Chat Completions"], ["responses", "Responses"]];
+const EFFORTS = [["", "モデルの既定値"], ["minimal", "minimal"], ["low", "low"], ["medium", "medium"], ["high", "high"]];
+
+let rw = { account: null, api_key_set: false, signing_in: false };
+
+// An optional key: absent when empty, as the config writes it.
+function setOpt(obj, key, value) {
+  if (value) obj[key] = value; else delete obj[key];
+}
+
+function endpoint(type, extra = {}) {
+  const r = cfg.rewriter;
+  return { type, provider: r.provider, base_url: r.base_url ?? null, api: r.api ?? null, ...extra };
+}
+
+function effectiveApi() {
+  const r = cfg.rewriter;
+  if (r.provider === "chatgpt") return "responses";
+  return r.api ?? (r.provider === "openai" ? "responses" : "chat_completions");
+}
+
+function options(select, list, value) {
+  select.replaceChildren(...list.map(([v, label]) =>
+    el("option", { value: v, textContent: label, selected: (value ?? "") === v })));
+}
+
+function renderRewriter() {
+  const r = cfg.rewriter;
+  options($("provider"), PROVIDERS, r.provider);
+  options($("api"), APIS, effectiveApi());
+  options($("reasoning_effort"), EFFORTS, r.reasoning_effort);
+  $("base_url").value = r.base_url ?? "";
+  $("model").value = r.model ?? "";
+  $("instructions").value = r.instructions ?? "";
+  layoutRewriter();
+  renderAccount();
+}
+
+// Rows for the chosen provider and API only.
+function layoutRewriter() {
+  const r = cfg.rewriter;
+  $("provider_desc").textContent = PROVIDER_DESC[r.provider] ?? "";
+  for (const row of document.querySelectorAll("[data-provider]")) {
+    row.hidden = !row.dataset.provider.split(" ").includes(r.provider);
+  }
+  for (const row of document.querySelectorAll("[data-api]")) {
+    row.hidden = effectiveApi() !== row.dataset.api;
+  }
+}
+
+function openButton(label, url, className = "link") {
+  const b = el("button", { textContent: label, className });
+  b.addEventListener("click", () => send({ type: "open_url", url }));
+  return b;
+}
+
+function renderAccount() {
+  const a = rw.account;
+  const desc = $("account_desc");
+  const box = $("account_controls");
+  $("plan_pill").hidden = !(a && a.signed_in && a.plan_usage);
+  if (rw.signing_in) {
+    desc.textContent = "ブラウザでのサインイン完了を待っています…";
+    const cancel = el("button", { textContent: "キャンセル" });
+    cancel.addEventListener("click", () => send(endpoint("cancel_sign_in")));
+    box.replaceChildren(cancel);
+  } else if (a && a.signed_in) {
+    desc.replaceChildren(
+      `${a.label} ・ `,
+      a.plan_usage ? "ChatGPT プランの利用枠で書き直します。 " : "このアカウントでは ChatGPT プランの利用が許可されていません。 ",
+      openButton("Manage usage", "https://chatgpt.com/settings/usage"));
+    const out = el("button", { textContent: "サインアウト" });
+    out.addEventListener("click", () => send(endpoint("sign_out")));
+    const other = el("button", { textContent: "アカウントを切り替え" });
+    other.addEventListener("click", () => send(endpoint("sign_in", { new_account: true })));
+    box.replaceChildren(other, out);
+  } else {
+    desc.textContent = a ? `${a.label}（サインアウト済み）` : "未サインイン";
+    const go = el("button", { className: "chatgpt" });
+    go.innerHTML = CHATGPT_LOGO + "<span>Continue with ChatGPT</span>";
+    go.addEventListener("click", () => send(endpoint("sign_in")));
+    const buttons = [go];
+    if (a) {
+      const other = el("button", { textContent: "アカウントを切り替え" });
+      other.addEventListener("click", () => send(endpoint("sign_in", { new_account: true })));
+      buttons.unshift(other);
+    }
+    box.replaceChildren(...buttons);
+  }
+  const optional = cfg.rewriter.provider === "compatible" ? "（認証不要のサーバーでは空欄のままで構いません）" : "";
+  $("key_desc").textContent =
+    (rw.api_key_set ? "保存済み（この端末の現在のユーザーのみ参照可能な形式で保護されています）" : "未設定") + optional;
+  $("delete_key").disabled = !rw.api_key_set;
+}
+
+$("provider").addEventListener("change", (e) => {
+  cfg.rewriter.provider = e.target.value;
+  $("model_list").replaceChildren();
+  options($("api"), APIS, effectiveApi());
+  layoutRewriter();
+  changed();
+  send(endpoint("rewriter_state"));
+});
+$("base_url").addEventListener("input", (e) => { setOpt(cfg.rewriter, "base_url", e.target.value.trim()); changed(); });
+$("base_url").addEventListener("change", () => send(endpoint("rewriter_state")));
+$("api").addEventListener("change", (e) => {
+  setOpt(cfg.rewriter, "api", e.target.value);
+  layoutRewriter();
+  changed();
+});
+$("model").addEventListener("input", (e) => { cfg.rewriter.model = e.target.value.trim(); changed(); });
+$("reasoning_effort").addEventListener("change", (e) => {
+  setOpt(cfg.rewriter, "reasoning_effort", e.target.value);
+  changed();
+});
+$("instructions").addEventListener("input", (e) => {
+  setOpt(cfg.rewriter, "instructions", e.target.value.trim() ? e.target.value : "");
+  changed();
+});
+$("save_key").addEventListener("click", () => {
+  const key = $("api_key").value.trim();
+  if (!key) return;
+  send(endpoint("set_api_key", { key }));
+  $("api_key").value = "";
+});
+$("delete_key").addEventListener("click", () => send(endpoint("set_api_key", { key: "" })));
+$("list_models").addEventListener("click", () => {
+  $("models_desc").textContent = "モデル一覧を取得しています…";
+  send(endpoint("list_models"));
+});
+// rittoku: 「この IME について」の LICENSE と許諾の一覧（exe の隣のファイルをメモ帳で開く）
+$("about_license").addEventListener("click", () => send({ type: "about_open", file: "license" }));
+$("about_notices").addEventListener("click", () => send({ type: "about_open", file: "notices" }));
+for (const b of document.querySelectorAll("[data-open]")) {
+  b.addEventListener("click", () => send({ type: "open_url", url: b.dataset.open }));
+}
+$("plan_ok").addEventListener("click", () => {
+  $("plan_notice").hidden = true;
+  send({ type: "ack_plan_notice" });
+});
+
+$("save").addEventListener("click", () => {
+  if (configDirty()) send({ type: "save", config: cfg });
+  if (keyboardDirty()) send({ type: "keyboard_save", keyboard: kb });
+});
+$("revert").addEventListener("click", () => {
+  cfg = JSON.parse(saved);
+  if (kb) kb = JSON.parse(kbSaved);
+  render();
+  $("status").textContent = "";
+});
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "s") {
+    e.preventDefault();
+    if (!$("save").disabled) $("save").click();
+  }
+});
+
+// The Android app's own state (its first section): whether Setsuna is on and
+// the current input method, the model and the dictionaries in it, and what
+// each download would get; sent again as a download goes and on coming back.
+function renderApp(a) {
+  $("app_ime").textContent = !a.enabled
+    ? "Setsuna が無効になっています。「入力方法の設定」から有効にしてください。"
+    : a.current
+      ? "有効です（現在のキーボードとして使用中）。"
+      : "有効ですが、現在は別のキーボードが選択されています。「切り替え」から Setsuna を選べます。";
+  const get = (g) => g ? `\nダウンロード対象: ${g.label}（約 ${g.mb} MB）` : "";
+  $("app_model").textContent = (a.model
+    ? `${a.model}\n読み補正モデル: ${a.corrector ?? "なし"}`
+    : "未ダウンロードです。「ダウンロード」を押して取得してください。") + get(a.get_model);
+  $("app_dicts").textContent = `読み辞書: ${a.lexicon ?? "なし"}\n形態素解析器: ${a.analyzer ?? "なし"}` + get(a.get_dicts);
+  // one download at a time; nothing to get when all of it is in place
+  for (const [id, g] of [["app_get_model", a.get_model], ["app_get_dicts", a.get_dicts]]) {
+    $(id).disabled = a.running || !g;
+    $(id).textContent = g ? "ダウンロード" : "ダウンロード済み";
+  }
+  $("app_download").hidden = !a.download;
+  $("app_download").textContent = a.download;
+}
+$("app_open_ime").addEventListener("click", () => send({ type: "app_open_ime" }));
+$("app_pick_ime").addEventListener("click", () => send({ type: "app_pick_ime" }));
+// both buttons off at once, before the app's answer comes back
+function startDownload(what) {
+  $("app_get_model").disabled = $("app_get_dicts").disabled = true;
+  send({ type: "app_download", what });
+}
+$("app_get_model").addEventListener("click", () => startDownload("model"));
+$("app_get_dicts").addEventListener("click", () => startDownload("dictionaries"));
+
+window.setsuna = {
+  receive(msg) {
+    if (msg.type === "works") {
+      const show = !!msg.available;
+      $("works_head").hidden = !show;
+      $("works_card").hidden = !show;
+      if (show) {
+        works = { apps: msg.apps ?? [], works: msg.works ?? [], rules: msg.rules ?? [], default: msg.default ?? "app" };
+        renderWorks();
+        renderTextTarget();
+      }
+      if (msg.status) $("status").textContent = msg.status;
+      return;
+    }
+    if (msg.type === "update") {
+      const show = msg.available !== false;
+      $("update_head").hidden = !show;
+      $("update_card").hidden = !show;
+      if (show) {
+        $("update_installed").textContent = "いまの版 " + (msg.installed ?? "");
+        // rittoku: いちばん上の版の行にも Rittoku IME の版を（元の版の数 0.3.0 だけだと、入れ替わったか分からない。2026-11-21 作者「設定画面は0.33.0のままですね」）
+        rittokuVersion = msg.installed ?? "";
+        showVersion();
+        $("update_switch").replaceChildren(toggle(!!msg.enabled, (v) => send({ type: "update_save", enabled: v })));
+        $("update_check").disabled = !msg.repository;
+        const f = msg.found;
+        $("update_found").hidden = !f;
+        if (f) {
+          $("update_found_title").textContent = "新しい版 " + f.version + (f.date ? "（" + f.date + "）" : "");
+          $("update_found_summary").replaceChildren(...(f.summary ?? []).map((t) => { const d = document.createElement("div"); d.textContent = t; return d; }));
+        }
+      }
+      if (msg.status) $("status").textContent = msg.status;
+      return;
+    }
+    if (msg.type === "saki") {
+      const show = msg.available !== false;
+      $("saki_head").hidden = !show;
+      $("saki_card").hidden = !show;
+      if (show) {
+        saki = { enabled: !!msg.enabled };
+        $("saki_switch").replaceChildren(toggle(saki.enabled, (v) => { saki.enabled = v; }));
+        $("saki_model").value = msg.model ?? "";
+        $("saki_lines").value = String(msg.lines ?? 3);
+        $("saki_mode").value = msg.mode === "words" ? "words" : "lines";
+        $("saki_words").value = String(msg.words ?? 5);
+        sakiRows();
+        $("saki_wait").value = ((msg.wait_ms ?? 1200) / 1000).toFixed(1);
+      }
+      if (msg.status) $("status").textContent = msg.status;
+      return;
+    }
+    if (msg.type === "links") {
+      links = msg.apps ?? [];
+      const show = !!msg.available && links.length > 0;
+      $("links_head").hidden = !show;
+      $("links_card").hidden = !show;
+      if (show) renderLinks();
+      if (msg.status) $("status").textContent = msg.status;
+      return;
+    }
+    if (msg.type === "tune") {
+      const show = !!msg.available;
+      $("tune_head").hidden = !show;
+      $("tune_card").hidden = !show;
+      if (show) {
+        tune = { enabled: !!msg.enabled, register: msg.register, proposals: msg.proposals ?? [], backups: msg.backups ?? [] };
+        if (msg.measured) { tuneMeasured[msg.measured.id] = msg.measured.line; tuneMeasuring = null; }
+        renderTune();
+      }
+      if (msg.status) $("status").textContent = msg.status;
+      return;
+    }
+    if (msg.type === "text") {
+      const show = !!msg.available;
+      $("text_head").hidden = !show;
+      $("text_card").hidden = !show;
+      textSources = msg.sources ?? [];
+      if (msg.done) textBusy = false;
+      renderText();
+      if (msg.status) $("status").textContent = msg.status;
+      return;
+    }
+    if (msg.status !== undefined && msg.status !== null) $("status").textContent = msg.status;
+    if (msg.type === "rewriter") {
+      rw = msg;
+      if (cfg) renderAccount();
+      if (msg.show_plan_notice) $("plan_notice").hidden = false;
+      return;
+    }
+    if (msg.type === "models") {
+      const models = msg.models ?? [];
+      $("model_list").replaceChildren(...models.map((m) =>
+        el("option", { value: m.id, textContent: m.label === m.id ? "" : m.label })));
+      $("models_desc").textContent = msg.error
+        ?? (models.length ? `${models.length} 件のモデルから選択できます。` : "利用可能なモデルが見つかりませんでした。");
+      return;
+    }
+    if (msg.type === "app") {
+      renderApp(msg);
+      return;
+    }
+    if (msg.type === "keyboard") {
+      kb = msg.keyboard;
+      kbSaved = JSON.stringify(kb);
+      renderKeyboard();
+      changed();
+      return;
+    }
+    if (msg.type === "dict") {
+      if (msg.imported) {
+        const key = (e) => `${e.reading}\t${e.word}\t${e.pos}`;
+        const have = new Set(dict.map(key));
+        dict.push(...msg.imported.filter((e) => !have.has(key(e))));
+      } else if (msg.entries) {
+        dict = msg.entries;
+      }
+      renderDict();
+      return;
+    }
+    if (msg.type !== "state") return;
+    applyPlatform(msg.platform);
+    baseVersion = msg.version ?? "";
+    showVersion();
+    symbolKeys = msg.symbol_keys ?? [];
+    learned = msg.learned;
+    renderLearned();
+    hidden = msg.hidden ?? [];
+    renderHidden();
+    // Keep unsaved edits unless the file is (re)loaded or they were saved.
+    if (msg.action === "init" || (msg.action === "save" && msg.ok)) {
+      cfg = msg.config;
+      saved = JSON.stringify(cfg);
+      canSave = !msg.load_error && msg.path !== null;
+      $("path").textContent = msg.path ? `設定ファイル: ${msg.path}` : "";
+      const error = $("error");
+      error.hidden = !msg.load_error;
+      error.textContent = msg.load_error ? `設定ファイルを読み込めないため保存できません: ${msg.load_error}` : "";
+      $("instructions").placeholder = msg.default_instructions ?? "";
+      render();
+      if (msg.action === "init") {
+        if (!ANDROID) send(endpoint("rewriter_state"));
+        send({ type: "dict_load" });
+        send({ type: "works_load" });
+        send({ type: "links_load" });
+        send({ type: "saki_load" });
+        send({ type: "update_load" });
+        send({ type: "text_load", target: "" });
+        send({ type: "tune_load" });
+        if (ANDROID) send({ type: "keyboard_load" });
+      }
+    } else {
+      changed();
+    }
+  },
+};
+
+send({ type: "init" });
+if (ANDROID) send({ type: "app_load" });
+</script>
+</body>
+</html>

@@ -1,0 +1,157 @@
+// rittoku: Rittoku IME で足した試し（構造の整理 2.1 で元の tests から移した。中身は替えていない）
+use super::*;
+
+/// オリジナルIME：
+/// 設定の画面の「このIMEについて」に、元にした setsuna-ime と、外から取ったモデル・辞書の名前と許諾が出る
+#[test]
+fn the_about_card_names_where_the_parts_come_from() {
+    let i = INDEX.find("<h2>この IME について</h2>").expect("この IME について の欄");
+    let about = &INDEX[i..i + INDEX[i..].find("<div class=\"modal\"").unwrap_or(INDEX.len() - i)];
+    for want in [
+        "setsuna-ime（MIT）を元に、小説を書く人向けに作った IME",
+        "MIT、github.com/esehehelp/setsuna-ime",
+        // 公開の準備：いまの中身（0.3.1 の作り・Diphylleia・Nandina）に合わせ、作者の文章で学習した zenz の行は外した
+        "setsuna-ime 0.3.1",
+        "Diphylleia-v1.0-flash・Nandina-v1.0-tiny（Apache-2.0",
+        "setsuna-ime-dict（CC BY-SA 4.0",
+        "JMdict（EDRDG）から作った表。CC BY-SA 4.0",
+        "ONNX Runtime（MIT）",
+        "id=\"about_notices\"",
+        "id=\"about_license\"",
+        "<div class=\"title\">Rittoku IME</div>",
+    ] {
+        assert!(about.contains(want), "{want}");
+    }
+    for gone in ["Cymbidium", "Aster", "zenz", "0.2.1", "0.2.3"] {
+        assert!(!about.contains(gone), "{gone} は今の中身に無い");
+    }
+    // 設定の画面の題も
+    assert!(INDEX.contains("<title>Rittoku IME 設定</title>") && INDEX.contains("<h1>Rittoku IME 設定</h1>"));
+}
+
+#[test]
+fn works_reads_and_writes_the_rules() {
+    let d = std::env::temp_dir().join(format!("novel-ime-works-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    std::env::set_var("NOVEL_IME_STATE_DIR", &d);
+    std::fs::write(d.join("typed-apps.json"), r#"{"v":1,"apps":{"notepad.exe":"2026-11-15","Code.exe":"2026-11-15"}}"#).unwrap();
+    std::fs::write(d.join("integration-works.json"), r#"{"v":1,"sender":"novel-ai-assistant","works":[{"workUid":"u1","title":"作品A","workDir":"C:/x"}]}"#).unwrap();
+    let r = works("works_load", &json!({}));
+    assert_eq!(r["available"], true);
+    assert_eq!(r["apps"], json!(["Code.exe", "notepad.exe"]));
+    assert_eq!(r["works"], json!([{"workUid": "u1", "title": "作品A"}]));
+    assert_eq!(r["default"], "app");
+    let msg = json!({"default": "last", "rules": [
+        {"app": "notepad.exe", "use": "work", "workUid": "u1"},
+        {"app": " ", "use": "last"},
+        {"app": "chrome.exe", "title": "カクヨム", "use": "bad"}]});
+    let r = works("works_save", &msg);
+    assert_eq!(r["default"], "last");
+    assert_eq!(r["rules"], json!([{"app": "notepad.exe", "use": "work", "workUid": "u1"}]));
+    let saved: Value = serde_json::from_slice(&std::fs::read(d.join("app-dictionaries.json")).unwrap()).unwrap();
+    assert_eq!(saved["v"], 1);
+    std::fs::remove_dir_all(&d).unwrap();
+    std::env::set_var("NOVEL_IME_STATE_DIR", d.join("無い"));
+    assert_eq!(works("works_load", &json!({}))["available"], false);
+}
+
+/// 六徳 IME への改名：エンジンは新しい置き場（rittoku-ime）に
+/// typed-apps.json を書き、統合は移る間どちらにも書く。設定のアプリは、両方の置き場のうちあとに書かれた方を読み、
+/// 決まりは新しい置き場へ書く。新しい置き場が無い機械（古いエンジンのまま）では古い置き場だけで動く
+#[test]
+fn works_reads_the_newer_of_both_places_and_writes_to_the_new_one() {
+    let base = std::env::temp_dir().join(format!("rittoku-works-{}", std::process::id()));
+    let (new, old) = (base.join("rittoku-ime"), base.join("novel-ime"));
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("typed-apps.json"), r#"{"v":1,"apps":{"古い.exe":"2026-11-01"}}"#).unwrap();
+    assert_eq!(dirs_under(&base), vec![old.clone()], "新しい置き場が無ければ古い置き場だけ");
+    let r = works_in(&dirs_under(&base), "works_load", &json!({}));
+    assert_eq!(r["apps"], json!(["古い.exe"]));
+    std::fs::create_dir_all(&new).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::write(new.join("typed-apps.json"), r#"{"v":1,"apps":{"新しい.exe":"2026-11-18"}}"#).unwrap();
+    std::fs::write(new.join("integration-works.json"), r#"{"v":1,"works":[{"workUid":"新","title":"新"}]}"#).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::fs::write(old.join("integration-works.json"), r#"{"v":1,"works":[{"workUid":"古で新しい","title":"古"}]}"#).unwrap();
+    let dirs = dirs_under(&base);
+    assert_eq!(dirs, vec![new.clone(), old.clone()], "新しい置き場が先");
+    let r = works_in(&dirs, "works_load", &json!({}));
+    assert_eq!(r["apps"], json!(["新しい.exe"]), "あとに書かれた方");
+    assert_eq!(r["works"], json!([{"workUid": "古で新しい", "title": "古"}]), "あとに書かれた方");
+    works_in(&dirs, "works_save", &json!({"default": "last", "rules": []}));
+    assert!(new.join("app-dictionaries.json").is_file() && !old.join("app-dictionaries.json").exists(), "決まりは新しい置き場へ");
+    assert_eq!(works_in(&dirs, "works_load", &json!({}))["default"], "last");
+    std::fs::remove_dir_all(&base).unwrap();
+    assert!(dirs_under(&base).is_empty());
+    assert_eq!(works_in(&[], "works_load", &json!({}))["available"], false);
+}
+
+/// アプリ連動の口の段2：名乗った口のアプリ（`連携\<アプリID>pp.json`）を並べ、
+/// 作者が「確定した字を送る」を入れた口だけを `連携\許す.json` に書く。ほかの口の、ほかの種類の許しは消さない
+#[test]
+fn links_lists_the_named_apps_and_writes_only_the_grants() {
+    let base = std::env::temp_dir().join(format!("rittoku-links-{}", std::process::id()));
+    let new = base.join("rittoku-ime");
+    let link = new.join("連携");
+    let app = |id: &str, body: Value| {
+        std::fs::create_dir_all(link.join(id)).unwrap();
+        std::fs::write(link.join(id).join("app.json"), body.to_string()).unwrap();
+    };
+    std::fs::create_dir_all(&new).unwrap();
+    let dirs = dirs_under(&base);
+    assert_eq!(links_in(&dirs, "links_load", &json!({}))["apps"], json!([]), "名乗った口が無ければ空");
+    app("com.example.editor", json!({"v": 1, "appId": "com.example.editor", "name": "エディター", "processes": ["Editor.exe"]}));
+    app("com.example.bad", json!({"v": 1, "appId": "com.example.other", "processes": ["X.exe"]}));
+    app("Bad ID", json!({"v": 1, "appId": "Bad ID", "processes": ["Y.exe"]}));
+    std::fs::write(new.join("integration-current-work.json"), r#"{"v":1}"#).unwrap();
+    let r = links_in(&dirs, "links_load", &json!({}));
+    assert_eq!(
+        r["apps"],
+        json!([
+            {"appId": "com.example.editor", "name": "エディター", "commit": false},
+            {"appId": "novel-ai-assistant", "name": "統合小説執筆環境", "commit": false}
+        ]),
+        "名乗りが合う口と、前の形の知らせの統合だけ"
+    );
+    std::fs::write(link.join("許す.json"), r#"{"v":1,"grants":{"com.example.gone":["context"],"novel-ai-assistant":["commit","context"]}}"#).unwrap();
+    assert_eq!(links_in(&dirs, "links_load", &json!({}))["apps"][1]["commit"], true);
+    let r = links_in(&dirs, "links_save", &json!({"grants": {"com.example.editor": true, "novel-ai-assistant": false, "com.example.bad": true}}));
+    assert_eq!(r["apps"][0]["commit"], true);
+    let saved: Value = serde_json::from_slice(&std::fs::read(link.join("許す.json")).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        json!({"v": 1, "grants": {"com.example.editor": ["commit"], "com.example.gone": ["context"], "novel-ai-assistant": ["context"]}}),
+        "名乗りの無い口へは許しを足さず、ほかの種類は残す"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(links_in(&[], "links_load", &json!({}))["available"], false);
+}
+
+/// 先読み：設定のアプリは `先読み.json` の入れる／切る・モデル・本数・待つ間を読み書きする。
+/// 既定は切。本数は 2〜3、待つ間は 0.3〜5秒に収め、ほかの欄（host など）は残す
+#[test]
+fn lookahead_settings_round_trip_and_default_off() {
+    let d = std::env::temp_dir().join(format!("rittoku-saki-settings-{}", std::process::id()));
+    let p = d.join("先読み.json");
+    let r = saki_in(&p, "saki_load", &json!({}));
+    assert_eq!(r, json!({"type": "saki", "enabled": false, "model": "gemma4:e4b", "lines": 3, "wait_ms": 1200, "mode": "lines", "words": 5, "status": null}), "無ければ既定（切・文の形）");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(&p, r#"{"enabled":false,"host":"localhost","model":"x"}"#).unwrap();
+    let r = saki_in(&p, "saki_save", &json!({"enabled": true, "model": " qwen3:8b ", "lines": 9, "wait_ms": 10}));
+    assert_eq!((r["enabled"].clone(), r["model"].clone(), r["lines"].clone(), r["wait_ms"].clone()), (json!(true), json!("qwen3:8b"), json!(3), json!(300)));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    assert_eq!(saved["host"], "localhost", "ほかの欄は残す");
+    assert_eq!(saved["wait_ms"], 300);
+    let r = saki_in(&p, "saki_save", &json!({"enabled": false, "model": "", "lines": 2, "wait_ms": 99999}));
+    assert_eq!((r["model"].clone(), r["lines"].clone(), r["wait_ms"].clone()), (json!("gemma4:e4b"), json!(2), json!(5000)));
+    // 予測の形（次の語を確率で出す形を足して、設定で選ぶ）。句の数は 3〜5、知らない形は文の形
+    let r = saki_in(&p, "saki_save", &json!({"enabled": true, "model": "x", "lines": 2, "wait_ms": 800, "mode": "words", "words": 9}));
+    assert_eq!((r["mode"].clone(), r["words"].clone(), r["lines"].clone()), (json!("words"), json!(5), json!(2)));
+    let r = saki_in(&p, "saki_save", &json!({"enabled": true, "model": "x", "lines": 2, "wait_ms": 800, "mode": "words", "words": 1}));
+    assert_eq!(r["words"], 3);
+    let r = saki_in(&p, "saki_save", &json!({"enabled": true, "model": "x", "lines": 2, "wait_ms": 800, "mode": "??"}));
+    assert_eq!(r["mode"], "lines");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    assert_eq!((saved["mode"].clone(), saved["host"].clone()), (json!("lines"), json!("localhost")));
+    let _ = std::fs::remove_dir_all(&d);
+}

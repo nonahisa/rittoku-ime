@@ -1,0 +1,847 @@
+//! 読み込むもの：作品辞書・台詞の語・登録した語・ジャンル・方言・同音語の組・カタカナ英語・学習。
+//! どれも試しの画面の server.py と同じファイルを同じ形で読み書きする（試しの画面と学習を分け合える）。
+
+use crate::text::{all_hira, clen, has_kanji_or_kata, is_hira, is_kata};
+use crate::{hira, paths};
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// 作った順を保つ（表記, 読み）の並び。Python の dict と同じく、同じ表記を入れ直すと場所はそのままで読みだけ替わる。
+pub type Terms = Vec<(String, String)>;
+
+pub fn put(t: &mut Terms, k: &str, v: &str) {
+    match t.iter_mut().find(|(a, _)| a == k) {
+        Some(e) => e.1 = v.to_string(),
+        None => t.push((k.to_string(), v.to_string())),
+    }
+}
+fn set_default(t: &mut Terms, k: &str, v: &str) {
+    if !t.iter().any(|(a, _)| a == k) {
+        t.push((k.to_string(), v.to_string()));
+    }
+}
+
+fn read_json(p: &Path) -> Option<Value> {
+    serde_json::from_str(&fs::read_to_string(p).ok()?).ok()
+}
+/// フォルダーの *.json（OS が返す順。Python の glob と同じ）
+fn jsons(dir: &Path) -> Vec<PathBuf> {
+    let mut v = vec![];
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "json") {
+                v.push(p);
+            }
+        }
+    }
+    v
+}
+fn is_mob(j: &Value) -> bool {
+    j.get("isMob").is_some_and(|v| v.as_bool().unwrap_or(false) || v.as_i64().unwrap_or(0) != 0)
+}
+pub fn safe_name(work: &str) -> String {
+    let w = if work.is_empty() { "共通" } else { work };
+    w.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect()
+}
+
+/// 作品の一覧（設定のフォルダーがあるもの。テスト・実験は外す）
+pub fn works() -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(paths::novel())
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().join("設定").is_dir())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|w| !w.contains("テスト") && !w.contains("実験"))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// 作品辞書：設定資料の名前と読み（2字以上・読みがかな）
+pub fn work_terms(work: &str) -> Terms {
+    work_terms_in(&paths::novel().join(work))
+}
+
+/// 作品辞書：作品のフォルダー（`dir`）の設定資料から
+pub fn work_terms_in(dir: &Path) -> Terms {
+    let mut t = Terms::new();
+    let base = dir.join("設定");
+    for kind in ["characters", "locations", "organizations", "abilities", "world"] {
+        for f in jsons(&base.join(kind)) {
+            let Some(j) = read_json(&f) else { continue };
+            if is_mob(&j) {
+                continue;
+            }
+            if let (Some(name), Some(rd)) = (j.get("name").and_then(Value::as_str), j.get("reading").and_then(Value::as_str)) {
+                let rd = hira(rd.trim());
+                if clen(name) >= 2 && all_hira(&rd) {
+                    put(&mut t, name, &rd);
+                }
+            }
+        }
+    }
+    t
+}
+
+fn kana_quote_ok(q: &str) -> bool {
+    // [ァ-ヶーぁ-ゖっッ！？]{2,}
+    clen(q) >= 2 && q.chars().all(|c| is_kata(c) || c == 'ー' || is_hira(c) || c == '！' || c == '？')
+}
+
+/// 核向けの辞書の1行目（六徳 IME への改名のあとの名前も読む）
+pub fn dict_head(h: &str) -> bool {
+    let h = h.trim_start_matches('\u{feff}').trim_end();
+    h.starts_with("#novel-ime-dictionary v1") || h.starts_with("#rittoku-dictionary v1")
+}
+
+/// 統合が書き出す核向けの辞書（`.aiwriter/exports/ime/novel-ime.tsv`。計画 3.5）。1行目の印が無い・読めないときは None。
+/// 列は 表記・読み・種類・本体の名前。表記2字以上・読みがかな・どちらも64字までの行だけを使い、ほかは数えて捨てる
+pub fn dict_terms(p: &Path) -> Option<(Terms, usize)> {
+    let b = fs::read(p).ok()?;
+    let s = String::from_utf8(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b).to_vec()).ok()?;
+    let mut lines = s.lines();
+    if !dict_head(lines.next()?) {
+        return None;
+    }
+    let (mut t, mut bad) = (Terms::new(), 0usize);
+    for l in lines {
+        if l.trim().is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let f: Vec<&str> = l.trim_end_matches('\r').split('\t').collect();
+        // 本文でよく使う語（種類 frequent）は設定資料の語に混ぜない（`dict_frequent` で弱く使う）
+        if f.get(2).is_some_and(|k| k.trim() == FREQUENT) {
+            continue;
+        }
+        let (name, rd) = (f.first().copied().unwrap_or("").trim(), hira(f.get(1).copied().unwrap_or("").trim()));
+        if clen(name) >= 2 && clen(name) <= 64 && clen(&rd) <= 64 && all_hira(&rd) {
+            put(&mut t, name, &rd);
+        } else {
+            bad += 1;
+        }
+    }
+    Some((t, bad))
+}
+
+/// 統合が足す「本文でよく使う語」の種類（欄の名前は統合と合わせる）
+pub const FREQUENT: &str = "frequent";
+
+/// 同じ辞書の「本文でよく使う語」（種類 `FREQUENT`。5列目は回数、無くてもよい）。同じ読みに表記が2つ以上あるときは、
+/// 回数が6割以上の表記だけ（回数が無い・並ぶときは、その読みは使わない。作者が両方書く語を片方へ寄せない）
+pub fn dict_frequent(p: &Path) -> Terms {
+    let Ok(b) = fs::read(p) else { return vec![] };
+    let Ok(s) = String::from_utf8(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b).to_vec()) else { return vec![] };
+    let mut lines = s.lines();
+    if !lines.next().is_some_and(dict_head) {
+        return vec![];
+    }
+    let mut by: Vec<(String, Vec<(String, f64)>)> = vec![];
+    for l in lines {
+        let f: Vec<&str> = l.trim_end_matches('\r').split('\t').collect();
+        if f.get(2).map(|k| k.trim()) != Some(FREQUENT) {
+            continue;
+        }
+        let (name, rd) = (f[0].trim().to_string(), hira(f.get(1).copied().unwrap_or("").trim()));
+        if !(clen(&name) >= 2 && clen(&name) <= 64 && clen(&rd) <= 64 && all_hira(&rd)) || name == rd {
+            continue;
+        }
+        let n = f.get(4).and_then(|x| x.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        match by.iter_mut().find(|(r, _)| *r == rd) {
+            Some((_, v)) => v.push((name, n)),
+            None => by.push((rd, vec![(name, n)])),
+        }
+    }
+    let mut out = Terms::new();
+    for (rd, v) in by {
+        let tot: f64 = v.iter().map(|x| x.1).sum();
+        let pick = if v.len() == 1 { Some(&v[0]) } else { v.iter().find(|x| tot > 0.0 && x.1 / tot >= 0.6) };
+        if let Some((name, _)) = pick {
+            put(&mut out, name, &rd);
+        }
+    }
+    out
+}
+
+/// 台詞の語：一人称（カタカナを含むかな書き）と、話し方の欄の「」の中のかなだけの言い回し
+pub fn speech_terms(work: &str) -> Terms {
+    speech_terms_in(&paths::novel().join(work))
+}
+
+/// 台詞の語：作品のフォルダー（`dir`）の設定資料から
+pub fn speech_terms_in(dir: &Path) -> Terms {
+    let mut t = Terms::new();
+    for f in jsons(&dir.join("設定").join("characters")) {
+        let Some(j) = read_json(&f) else { continue };
+        if is_mob(&j) {
+            continue;
+        }
+        let fp = j.get("firstPerson");
+        let mut fps: Vec<Value> = vec![];
+        match fp {
+            Some(Value::String(_)) => fps.push(fp.unwrap().clone()),
+            Some(Value::Object(o)) => {
+                fps.push(o.get("default").cloned().unwrap_or(Value::Null));
+                if let Some(Value::Array(a)) = o.get("variants") {
+                    fps.extend(a.iter().cloned());
+                }
+            }
+            _ => {}
+        }
+        for x in fps {
+            let s = match &x {
+                Value::String(s) => Some(s.clone()),
+                Value::Object(o) => o.get("value").or_else(|| o.get("text")).and_then(Value::as_str).map(String::from),
+                _ => None,
+            };
+            if let Some(s) = s {
+                let ok = clen(&s) >= 2 && s.chars().all(|c| is_kata(c) || c == 'ー' || is_hira(c)) && s.chars().any(is_kata);
+                if ok {
+                    set_default(&mut t, &s, &hira(&s));
+                }
+            }
+        }
+        let ss = j.get("speechStyle").and_then(Value::as_str).unwrap_or("");
+        // 「([^「」]{2,12})」
+        let cs: Vec<char> = ss.chars().collect();
+        let mut i = 0;
+        while i < cs.len() {
+            if cs[i] == '「' {
+                if let Some(k) = cs[i + 1..].iter().position(|&c| c == '「' || c == '」') {
+                    let end = i + 1 + k;
+                    if cs[end] == '」' && (2..=12).contains(&k) {
+                        let q: String = cs[i + 1..end].iter().collect::<String>().replace(['〜', '～', '…'], "");
+                        if kana_quote_ok(&q) && clen(&hira(&q)) >= 2 {
+                            set_default(&mut t, &q, &hira(&q).replace(['！', '？'], ""));
+                        }
+                        i = end + 1;
+                        continue;
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    t
+}
+
+pub fn words_path(work: &str) -> PathBuf {
+    paths::words_dir().join(format!("{}.json", safe_name(work)))
+}
+/// その場で登録した語
+/// 自分の機械のファイルに、ほかの機械で登録した・外した語を当てる（同じ語は、いちばん新しい出来事が勝つ。新しいのが自分の出来事ならファイルのまま）
+pub fn user_words(work: &str) -> Terms {
+    let mut t: Terms = match read_json(&words_path(work)) {
+        Some(Value::Object(m)) => m.into_iter().filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string()))).collect(),
+        _ => vec![],
+    };
+    let evs = crate::record::word_events(work);
+    if evs.is_empty() {
+        return t;
+    }
+    let me = crate::record::machine_id();
+    let mut last: Vec<(String, &Value)> = vec![];
+    for v in &evs {
+        let k = v["書き方"].as_str().unwrap_or("").to_string();
+        match last.iter_mut().find(|(a, _)| *a == k) {
+            Some(e) => e.1 = v,
+            None => last.push((k, v)),
+        }
+    }
+    for (k, v) in last {
+        if v["dev"] == me.as_str() {
+            continue;
+        }
+        let r = v["読み"].as_str().unwrap_or("");
+        if v["op"] == "登録" {
+            put(&mut t, &k, r);
+        } else {
+            t.retain(|(a, b)| !(*a == k && b == r));
+        }
+    }
+    t
+}
+/// 登録する。同じ語をもう一度送ると外す。戻りは足したか
+pub fn toggle_word(work: &str, text: &str, reading: &str) -> anyhow::Result<bool> {
+    let reading = hira(reading);
+    anyhow::ensure!(!text.is_empty() && all_hira(&reading), "読みはかなで");
+    let mut d = match read_json(&words_path(work)) {
+        Some(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    // ほかの機械で登録した語（ファイルには無い）を外すときも、外したと記録する
+    let shown = user_words(work).iter().any(|(w, r)| w == text && *r == reading);
+    let added = if d.get(text).and_then(Value::as_str) == Some(reading.as_str()) || shown {
+        d.shift_remove(text);
+        false
+    } else {
+        d.insert(text.to_string(), Value::String(reading.clone()));
+        true
+    };
+    write_atomic(&words_path(work), &serde_json::to_string_pretty(&Value::Object(d))?)?;
+    crate::record::append(if added { "登録" } else { "外した" }, work, &reading, text, None);
+    Ok(added)
+}
+
+fn write_atomic(p: &Path, s: &str) -> anyhow::Result<()> {
+    if let Some(d) = p.parent() {
+        fs::create_dir_all(d)?;
+    }
+    let tmp = p.with_extension("json.tmp");
+    fs::write(&tmp, s)?;
+    fs::rename(&tmp, p)?;
+    Ok(())
+}
+
+fn tsv_rows(p: &Path) -> Vec<Vec<String>> {
+    fs::read_to_string(p)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| l.trim_end_matches('\r').split('\t').map(String::from).collect())
+        .collect()
+}
+fn names_in(dir: &Path, ext: &str) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| e.file_name().to_string_lossy().strip_suffix(ext).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+pub fn genres() -> Vec<String> {
+    names_in(&paths::genre_dir(), ".tsv")
+}
+pub fn dialects() -> Vec<String> {
+    names_in(&paths::dialect_dir(), ".tsv")
+}
+/// ジャンルの語（読み<TAB>表記）
+pub fn genre_terms(g: &str) -> Terms {
+    let mut t = Terms::new();
+    if g.is_empty() {
+        return t;
+    }
+    for p in tsv_rows(&paths::genre_dir().join(format!("{g}.tsv"))) {
+        if p.len() >= 2 {
+            put(&mut t, &p[1], &p[0]);
+        }
+    }
+    t
+}
+/// 方言：語と、語尾（長いものから）
+pub fn dialect_terms(name: &str) -> (Terms, Vec<(String, String)>) {
+    let (mut w, mut e) = (Terms::new(), vec![]);
+    if name.is_empty() {
+        return (w, e);
+    }
+    for q in tsv_rows(&paths::dialect_dir().join(format!("{name}.tsv"))) {
+        if q.len() >= 3 && q[2] == "語尾" {
+            e.push((q[0].clone(), q[1].clone()));
+        } else if q.len() >= 2 {
+            put(&mut w, &q[1], &q[0]);
+        }
+    }
+    e.sort_by_key(|x| std::cmp::Reverse(clen(&x.0)));
+    (w, e)
+}
+/// 同音語の組：組ごとに（語, 短い意味）
+pub fn homophones() -> Vec<Vec<(String, String)>> {
+    tsv_rows(&paths::homo_tsv())
+        .into_iter()
+        .map(|q| {
+            q[1..]
+                .iter()
+                .filter_map(|x| x.split_once(':').map(|(a, b)| (a.to_string(), b.to_string())))
+                .collect()
+        })
+        .collect()
+}
+/// カタカナ英語の表（カタカナ → 英語の綴りの並び）
+pub fn kata_en() -> HashMap<String, Vec<String>> {
+    let mut m = HashMap::new();
+    if let Some(Value::Object(o)) = read_json(&paths::kata_en()) {
+        for (k, v) in o {
+            let list = v
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.get("英語").and_then(Value::as_str).map(String::from)).collect())
+                .unwrap_or_default();
+            m.insert(k, list);
+        }
+    }
+    m
+}
+
+/// 学習（確定した書き方を数える。作品ごと。試しの画面と同じファイル）。
+/// `whole`・`words` は、自分の機械の分（ファイル）に、ほかの機械の「選んだ」（`record::foreign`）を足したもの。ファイルへ書くのは自分の分だけ
+pub struct Learn {
+    path: PathBuf,
+    work: String,
+    own_whole: Map<String, Value>,
+    own_words: Map<String, Value>,
+    pub whole: Map<String, Value>,
+    pub words: Map<String, Value>,
+    /// `words` から渡した文章の分を除いたもの（作者が選んだ分だけ。`words_dict` の元）
+    chosen_words: Map<String, Value>,
+    /// 渡した文章から覚えた分だけ（重みを掛けたもの。`text_dict` の元）
+    text_words: Map<String, Value>,
+    /// 渡した文章から覚えたファイル（`textlearn`）の、読んだときの印
+    pub text_stamp: u64,
+}
+
+fn first_max(g: &Map<String, Value>) -> Option<(&String, f64)> {
+    let mut best: Option<(&String, f64)> = None;
+    for (k, v) in g {
+        let n = v.as_f64().unwrap_or(0.0);
+        if best.is_none_or(|(_, b)| n > b) {
+            best = Some((k, n));
+        }
+    }
+    best
+}
+
+impl Learn {
+    pub fn load(work: &str) -> Self {
+        let path = paths::learn_dir().join(format!("{}.json", safe_name(work)));
+        let (mut whole, mut words) = (Map::new(), Map::new());
+        if let Some(Value::Object(mut o)) = read_json(&path) {
+            if let Some(Value::Object(w)) = o.remove("whole") {
+                whole = w;
+            }
+            if let Some(Value::Object(w)) = o.remove("words") {
+                words = w;
+            }
+        }
+        let (own_whole, own_words) = (whole.clone(), words.clone());
+        let chosen_words = words.clone();
+        let mut l = Self { path, work: work.to_string(), own_whole, own_words, whole, words, chosen_words, text_words: Map::new(), text_stamp: crate::textlearn::stamp(work) };
+        // 渡した文章から覚えた数を、重みを掛けて足す（見るほうだけ。ふだんの学習のファイルには書かない）
+        for (k, g) in crate::textlearn::merged(work) {
+            let Value::Object(g) = g else { continue };
+            let e = l.words.entry(k.clone()).or_insert_with(|| Value::Object(Map::new()));
+            if let Value::Object(e) = e {
+                for (s, n) in g.clone() {
+                    let cur = e.get(&s).and_then(Value::as_f64).unwrap_or(0.0);
+                    e.insert(s.clone(), Value::from(cur + n.as_f64().unwrap_or(0.0) * crate::textlearn::WEIGHT));
+                }
+            }
+            l.text_words.insert(k, Value::Object(g));
+        }
+        let al = uid_aliases();
+        for v in crate::record::foreign() {
+            if v["op"] == "選んだ" && same_work(&v["作品"], work, &al) {
+                let ws: Vec<(String, String)> = v["語"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|p| Some((p[0].as_str()?.to_string(), p[1].as_str()?.to_string()))).collect())
+                    .unwrap_or_default();
+                l.bump_view(v["読み"].as_str().unwrap_or(""), v["書き方"].as_str().unwrap_or(""), &ws);
+            }
+        }
+        l
+    }
+    fn save(&self) -> anyhow::Result<()> {
+        let mut o = Map::new();
+        o.insert("whole".into(), Value::Object(self.own_whole.clone()));
+        o.insert("words".into(), Value::Object(self.own_words.clone()));
+        write_atomic(&self.path, &serde_json::to_string(&Value::Object(o))?)
+    }
+    fn bump_view(&mut self, reading: &str, text: &str, ws: &[(String, String)]) {
+        Self::bump(&mut self.whole, reading, text);
+        let mut prev = String::new();
+        for (r, s) in ws {
+            Self::bump(&mut self.words, &format!("{prev}|{r}"), s);
+            Self::bump(&mut self.chosen_words, &format!("{prev}|{r}"), s);
+            prev = s.clone();
+        }
+    }
+    fn bump(m: &mut Map<String, Value>, k: &str, s: &str) {
+        let g = m.entry(k.to_string()).or_insert_with(|| Value::Object(Map::new()));
+        if let Value::Object(g) = g {
+            // 見るほうには文章から覚えた数（重みで端数）も入るので、f64 で足す（端数が無ければ整数のまま書く）
+            let n = g.get(s).and_then(Value::as_f64).unwrap_or(0.0) + 1.0;
+            g.insert(s.to_string(), if n.fract() == 0.0 { Value::from(n as i64) } else { Value::from(n) });
+        }
+    }
+    pub fn add(&mut self, reading: &str, text: &str, words: &[crate::Word]) -> anyhow::Result<()> {
+        let ws: Vec<(String, String)> = words.iter().map(|x| (x.r.clone(), x.s.clone())).collect();
+        Self::bump(&mut self.own_whole, reading, text);
+        let mut prev = String::new();
+        for (r, s) in &ws {
+            Self::bump(&mut self.own_words, &format!("{prev}|{r}"), s);
+            prev = s.clone();
+        }
+        self.bump_view(reading, text, &ws);
+        self.save()?;
+        crate::record::append("選んだ", &self.work, reading, text, Some(&ws));
+        Ok(())
+    }
+    /// 2回以上・6割以上同じ書き方で確定した語（読み2字以上・漢字かカタカナを含む・かな書きと違う）
+    /// 作者が選んだ分だけ（渡した文章の分は `text_dict`。文章の分もここに入れると、短い読みの語がカタカナの名前や
+    /// かなの副詞の中まで差し替わり、別の話の1位が下がった〔直った 63・壊れた 95〕）
+    pub fn words_dict(&self) -> Terms {
+        Self::dict_of(&self.chosen_words)
+    }
+    /// 渡した文章から覚えた語（同じ形の決まり）。1位は動かさず候補に足す（エンジンが2番目へ）
+    pub fn text_dict(&self) -> Terms {
+        let ruby = self.ruby_dict();
+        Self::dict_of(&self.text_words).into_iter().filter(|(s, _)| !ruby.iter().any(|(a, _)| a == s)).collect()
+    }
+    /// 渡した文章でルビを付けた語（作者が読みを示した語）。作者が選んだ学習と同じく先頭へ
+    pub fn ruby_dict(&self) -> Terms {
+        crate::textlearn::ruby_terms(&self.work).into_iter().filter(|(s, r)| clen(r) >= 1 && s != r).collect()
+    }
+    fn dict_of(words: &Map<String, Value>) -> Terms {
+        let mut agg: Vec<(String, Map<String, Value>)> = vec![];
+        for (k, g) in words {
+            let r = k.split_once('|').map(|x| x.1).unwrap_or("").to_string();
+            let idx = match agg.iter().position(|(a, _)| *a == r) {
+                Some(i) => i,
+                None => {
+                    agg.push((r, Map::new()));
+                    agg.len() - 1
+                }
+            };
+            if let Value::Object(g) = g {
+                for (s, n) in g {
+                    let cur = agg[idx].1.get(s).and_then(Value::as_f64).unwrap_or(0.0);
+                    agg[idx].1.insert(s.clone(), Value::from(cur + n.as_f64().unwrap_or(0.0)));
+                }
+            }
+        }
+        let mut out = Terms::new();
+        for (r, g) in &agg {
+            let Some((s, n)) = first_max(g) else { continue };
+            let tot: f64 = g.values().filter_map(Value::as_f64).sum();
+            if clen(r) >= 2 && n >= 2.0 && n / tot >= 0.6 && s != r && has_kanji_or_kata(s) {
+                put(&mut out, s, r);
+            }
+        }
+        out
+    }
+    /// 同じ読みでいちばん多く確定した書き方と、その数
+    pub fn whole_of(&self, reading: &str) -> Option<(String, i64)> {
+        match self.whole.get(reading) {
+            Some(Value::Object(g)) => first_max(g).map(|(k, n)| (k.clone(), n as i64)),
+            _ => None,
+        }
+    }
+    /// 1位と候補で、直前の語と読みが同じで書き方だけ違う語を比べる（CTX=2 の形）
+    pub fn delta(&self, top: &[crate::Word], cand: &[crate::Word]) -> f64 {
+        fn keyed(ws: &[crate::Word]) -> Vec<((String, String), String)> {
+            let mut out: Vec<((String, String), String)> = vec![];
+            let mut prev = String::new();
+            for x in ws {
+                let k = (prev.clone(), x.r.clone());
+                match out.iter_mut().find(|(a, _)| *a == k) {
+                    Some(e) => e.1 = x.s.clone(),
+                    None => out.push((k, x.s.clone())),
+                }
+                prev = x.s.clone();
+            }
+            out
+        }
+        let (a, b) = (keyed(top), keyed(cand));
+        let mut d = 0.0;
+        for (k, s) in &b {
+            if let Some((_, sa)) = a.iter().find(|(ka, _)| ka == k) {
+                if sa != s {
+                    if let Some(Value::Object(g)) = self.words.get(&format!("{}|{}", k.0, k.1)) {
+                        let tot: f64 = g.values().filter_map(Value::as_f64).sum();
+                        let gs = g.get(s).and_then(Value::as_f64).unwrap_or(0.0);
+                        let ga = g.get(sa).and_then(Value::as_f64).unwrap_or(0.0);
+                        d += (gs - ga) / tot;
+                    }
+                }
+            }
+        }
+        d
+    }
+    /// 再変換：この書き方でいちばん多く確定した読み
+    pub fn reading_of(&self, text: &str) -> Option<String> {
+        let mut best: Option<(&String, f64)> = None;
+        for (r, g) in &self.whole {
+            if let Some(n) = g.get(text).and_then(Value::as_f64) {
+                if best.is_none_or(|(_, b)| n > b) {
+                    best = Some((r, n));
+                }
+            }
+        }
+        best.map(|(r, _)| r.clone())
+    }
+}
+
+/// いまの作品・ジャンル・方言（`paths::state()` の JSON。無ければ空）
+#[derive(Default, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct State {
+    pub work: String,
+    pub genre: String,
+    pub dialect: String,
+    /// 作者が手で作品を選んだ時刻（RFC 3339。`set-work` が書く）。統合の知らせより新しい間は、作者の手が勝つ（計画 4.2）
+    pub work_at: String,
+    /// 打っている途中（ライブ変換の打鍵ごと）にも zenz で並べ替えるか（既定は使わない。遅くなるため）
+    pub zenz_live: bool,
+}
+pub fn state() -> State {
+    read_json(&paths::state()).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+}
+pub fn save_state(s: &State) -> anyhow::Result<()> {
+    write_atomic(&paths::state(), &serde_json::to_string_pretty(s)?)
+}
+
+/// 殻の learning.jsonl の大きさ（どの置き場の分も足す。無ければ 0）。変わったときだけ `shell_choices` を読む
+pub fn shell_learning_len() -> u64 {
+    paths::shell_learnings_keyed().iter().filter_map(|(p, _)| fs::metadata(p).ok()).map(|m| m.len()).sum()
+}
+
+/// 殻の learning.jsonl のうち、まだ取り込んでいない行の（読み, 選んだ書き方）。
+/// 置き場は `paths::shell_learnings`（本物の %APPDATA% と、Store 版のアプリの仮の置き場）。
+/// どこまで読んだかは学習のフォルダーの `殻の取り込み.json` に置く（核を起こし直しても同じ行を2回足さない）。
+/// `{"bytes": 本物の置き場の位置, "others": {仮の置き場の道: 位置}}`。ファイルが前より小さくなったら（消した・作り直した）、頭から読む。
+/// 3つ目は、作品・アプリごとのファイル（`paths::shell_learnings_keyed`）から読んだ行の鍵（共通のファイルの行は None）
+pub fn shell_choices() -> Vec<(String, String, Option<String>)> {
+    let mark = paths::learn_dir().join("殻の取り込み.json");
+    let old = read_json(&mark).unwrap_or(Value::Null);
+    let main = paths::shell_learning();
+    let mut others = Map::new();
+    let mut main_at = old.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+    let mut out = vec![];
+    for (p, learn_key) in paths::shell_learnings_keyed() {
+        let is_main = p == main;
+        let key = p.to_string_lossy().to_string();
+        let from = if is_main { main_at } else { old.get("others").and_then(|o| o.get(&key)).and_then(Value::as_u64).unwrap_or(0) };
+        let mut got = vec![];
+        let end = read_choices(&p, from as usize, &mut got) as u64;
+        out.extend(got.into_iter().map(|(r, c)| (r, c, learn_key.clone())));
+        if is_main {
+            main_at = end;
+        } else {
+            others.insert(key, Value::from(end));
+        }
+    }
+    let _ = write_atomic(&mark, &serde_json::json!({"bytes": main_at, "others": others}).to_string());
+    out
+}
+
+/// 1つの learning.jsonl の `from` バイトから、最後の改行までを読む。戻りは読み終えた位置
+fn read_choices(p: &Path, from: usize, out: &mut Vec<(String, String)>) -> usize {
+    let Ok(bytes) = fs::read(p) else { return from };
+    let from = if from > bytes.len() { 0 } else { from };
+    // 書きかけの行は次に回す（最後の改行まで）
+    let Some(end) = bytes[from..].iter().rposition(|&b| b == b'\n').map(|i| from + i + 1) else { return from };
+    for line in String::from_utf8_lossy(&bytes[from..end]).lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if let (Some(r), Some(c)) = (v.get("reading").and_then(Value::as_str), v.get("chosen").and_then(Value::as_str)) {
+            if !r.is_empty() && !c.is_empty() {
+                out.push((r.to_string(), c.to_string()));
+            }
+        }
+    }
+    end
+}
+
+/// 「もしかして」（打ち間違いを直した読みの候補）を、作者が元の読みのまま確定した回数。読みごと。
+/// 置き場は学習のフォルダーの `もしかして_断り.json`（{"おもしいろ": 2}）。2回で、その読みでは出さない
+fn typo_refusal_path() -> PathBuf {
+    paths::learn_dir().join("もしかして_断り.json")
+}
+pub fn typo_refusals(reading: &str) -> i64 {
+    read_json(&typo_refusal_path()).and_then(|v| v.get(reading).and_then(Value::as_i64)).unwrap_or(0)
+}
+pub fn bump_typo_refusal(reading: &str) -> anyhow::Result<()> {
+    let p = typo_refusal_path();
+    let mut o = match read_json(&p) {
+        Some(Value::Object(o)) => o,
+        _ => Map::new(),
+    };
+    let n = o.get(reading).and_then(Value::as_i64).unwrap_or(0) + 1;
+    o.insert(reading.to_string(), Value::from(n));
+    write_atomic(&p, &serde_json::to_string(&Value::Object(o))?)
+}
+
+/// 作品の名前（フォルダーの名前）→ 作品の番号（workUid）の組（`学習\作品の番号.json`）。記録の古い出来事（作品の欄が名前）を読み替える
+pub fn uid_aliases() -> HashMap<String, String> {
+    match read_json(&paths::learn_dir().join("作品の番号.json")) {
+        Some(Value::Object(m)) => m.into_iter().filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string()))).collect(),
+        _ => HashMap::new(),
+    }
+}
+
+/// 記録の出来事の作品の欄が、この鍵の作品か（名前で書いた古い出来事も、組で読み替える）
+pub fn same_work(field: &Value, key: &str, aliases: &HashMap<String, String>) -> bool {
+    match field.as_str() {
+        Some(f) => f == key || aliases.get(f).is_some_and(|u| u == key),
+        None => false,
+    }
+}
+
+/// 作品の名前と番号の組を初めて知ったとき：`学習\<名前>.json`・`単語\<名前>.json` を番号の名前へ移す（移す前の控えを `学習\移す前\` に残す）。
+/// 番号の名前のファイルがもうあれば移さない（組だけを書く）。戻りは移したファイルの数
+pub fn adopt_uid(name: &str, uid: &str) -> usize {
+    if name.is_empty() || uid.is_empty() || name == uid {
+        return 0;
+    }
+    let mut al = uid_aliases();
+    if al.get(name).map(String::as_str) == Some(uid) {
+        return 0;
+    }
+    let mut moved = 0;
+    let keep = paths::learn_dir().join("移す前");
+    for (dir, tag) in [(paths::learn_dir(), "学習"), (paths::words_dir(), "単語"), (crate::textlearn::dir(), "文章")] {
+        let from = dir.join(format!("{}.json", safe_name(name)));
+        let to = dir.join(format!("{}.json", safe_name(uid)));
+        if from.exists() && !to.exists() {
+            let _ = fs::create_dir_all(&keep);
+            let _ = fs::copy(&from, keep.join(format!("{tag}_{}.json", safe_name(name))));
+            if fs::rename(&from, &to).is_ok() {
+                moved += 1;
+            }
+        }
+    }
+    al.insert(name.to_string(), uid.to_string());
+    let m: Map<String, Value> = al.into_iter().map(|(k, v)| (k, Value::from(v))).collect();
+    let _ = write_atomic(&paths::learn_dir().join("作品の番号.json"), &Value::Object(m).to_string());
+    moved
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn both_dictionary_heads_are_read() {
+        assert!(super::dict_head("#novel-ime-dictionary v1"));
+        assert!(super::dict_head("#rittoku-dictionary v1\r"));
+        assert!(!super::dict_head("#other v1"));
+    }
+
+    use super::*;
+
+    /// 統合が「本文でよく使う語」（種類 frequent）を同じ辞書に足しても、設定資料の語には混ぜず、
+    /// 弱い語として別に読む。同じ読みで別の表記が並ぶときは、回数（5列目）が6割以上の表記だけ。回数が無ければ、ほかと重ならない読みだけ
+    #[test]
+    fn frequent_words_are_kept_apart_from_the_setting_terms() {
+        let p = std::env::temp_dir().join(format!("novel-ime-dict-{}.tsv", std::process::id()));
+        fs::write(
+            &p,
+            "#novel-ime-dictionary v1\n柚葵\tゆずき\tcharacter\t\n思い\tおもい\tfrequent\t\t30\n重い\tおもい\tfrequent\t\t5\n見遣る\tみやる\tfrequent\t\t\n言う\tいう\tfrequent\t\t4\n云う\tいう\tfrequent\t\t4\n刹那\tせつな\tfrequent\t\n",
+        )
+        .unwrap();
+        let (t, bad) = dict_terms(&p).unwrap();
+        assert_eq!(t, vec![("柚葵".to_string(), "ゆずき".to_string())], "設定資料の語だけ");
+        assert_eq!(bad, 0);
+        let mut f = dict_frequent(&p);
+        f.sort();
+        assert_eq!(f, vec![("刹那".to_string(), "せつな".to_string()), ("思い".to_string(), "おもい".to_string()), ("見遣る".to_string(), "みやる".to_string())]);
+        let _ = fs::remove_file(&p);
+    }
+}
+
+/// フロントエンドの共通の学習（`learning.jsonl`）の行を、エンジンの学習と突き合わせて作品・アプリごとのファイル（`learning\<鍵>.jsonl`）へ振り分ける
+/// エンジンはフロントエンドで選んだものを、そのとき打っていた作品・アプリの学習に足してきたので、読みと選んだ字がそこにあれば、そこで覚えたものと見る。
+/// 2つ以上の所にあれば、回数がいちばん多い所（並ぶときは振り分けない）。読み・選んだ字の無い行（語の行・まとめた印）と、忘れた印のある選び方は共通に残す。
+/// `dry`：数えるだけ。書くときは、前に `learning.jsonl.before-split-<時刻>` の控えを置き、エンジンの取り込みの印（殻の取り込み.json）を書き直した大きさへ合わせる
+/// （合わせないと、短くなった共通のファイルを頭から読み直し、振り分けたファイルも初めから読んで、同じ選びを2回足す）
+pub fn split_shell_learning(dry: bool) -> anyhow::Result<Value> {
+    let common = paths::shell_learning();
+    let text = match fs::read_to_string(&common) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(serde_json::json!({"lines": 0, "moved": 0, "kept": 0, "to": {}})),
+        Err(e) => return Err(e.into()),
+    };
+    // 鍵 → 読み → {字: 回数}（自分の機械の学習のファイル）
+    let mut learned: Vec<(String, Map<String, Value>)> = vec![];
+    for e in fs::read_dir(paths::learn_dir()).into_iter().flatten().flatten() {
+        let p = e.path();
+        let Some(stem) = p.file_stem().map(|s| s.to_string_lossy().to_string()) else { continue };
+        if p.extension().is_none_or(|x| x != "json") || matches!(stem.as_str(), "もしかして_断り" | "作品の番号" | "殻の取り込み" | "文章から覚えた") {
+            continue;
+        }
+        if let Some(Value::Object(mut o)) = read_json(&p) {
+            if let Some(Value::Object(w)) = o.remove("whole") {
+                learned.push((stem, w));
+            }
+        }
+    }
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let parsed: Vec<Option<Value>> = lines.iter().map(|l| serde_json::from_str::<Value>(l).ok()).collect();
+    let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let forgotten: std::collections::HashSet<(String, String)> =
+        parsed.iter().flatten().filter(|v| v.get("forget").and_then(Value::as_bool) == Some(true)).map(|v| (s(v, "reading"), s(v, "chosen"))).collect();
+    let mut keep: Vec<&str> = vec![];
+    let mut to: std::collections::BTreeMap<String, Vec<&str>> = Default::default();
+    for (l, v) in lines.iter().zip(&parsed) {
+        let Some(v) = v else {
+            keep.push(l);
+            continue;
+        };
+        let (r, c) = (s(v, "reading"), s(v, "chosen"));
+        if r.is_empty() || c.is_empty() || v.get("forget").and_then(Value::as_bool) == Some(true) || forgotten.contains(&(r.clone(), c.clone())) {
+            keep.push(l);
+            continue;
+        }
+        let mut hits: Vec<(&String, f64)> = learned.iter().filter_map(|(k, w)| w.get(&r).and_then(|g| g.get(&c)).and_then(Value::as_f64).map(|n| (k, n))).collect();
+        hits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let key = match hits.as_slice() {
+            [] => None,
+            [one] => Some(one.0),
+            [a, b, ..] if a.1 > b.1 => Some(a.0),
+            _ => None,
+        };
+        match key.filter(|k| k.as_str() != safe_name("")) {
+            Some(k) => to.entry(k.clone()).or_default().push(l),
+            None => keep.push(l),
+        }
+    }
+    let moved: usize = to.values().map(Vec::len).sum();
+    let summary = serde_json::json!({"lines": lines.len(), "moved": moved, "kept": keep.len(), "to": to.iter().map(|(k, v)| (k.clone(), Value::from(v.len()))).collect::<Map<String, Value>>()});
+    if dry || moved == 0 {
+        return Ok(summary);
+    }
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let backup = common.with_file_name(format!("learning.jsonl.before-split-{stamp}"));
+    fs::copy(&common, &backup)?;
+    let dir = common.with_file_name("learning");
+    fs::create_dir_all(&dir)?;
+    let mark = paths::learn_dir().join("殻の取り込み.json");
+    let mut m = read_json(&mark).unwrap_or(serde_json::json!({}));
+    if !m["others"].is_object() {
+        m["others"] = serde_json::json!({});
+    }
+    for (k, ls) in &to {
+        let p = dir.join(format!("{k}.jsonl"));
+        let mut body = fs::read_to_string(&p).unwrap_or_default();
+        let was = body.len() as u64;
+        // エンジンがまだ読んでいない行（前からあった分）は、読んでいない印のまま
+        let read_before = m["others"].get(p.to_string_lossy().as_ref()).and_then(Value::as_u64).unwrap_or(0);
+        for l in ls {
+            body.push_str(l);
+            body.push('\n');
+        }
+        let tmp = p.with_extension("jsonl.tmp");
+        fs::write(&tmp, &body)?;
+        fs::rename(&tmp, &p)?;
+        // 振り分けた行はもう取り込んだもの（エンジンの学習にある）。前からあって読んでいない分だけ残す
+        let at = if read_before >= was { body.len() as u64 } else { read_before };
+        m["others"][p.to_string_lossy().as_ref()] = Value::from(at);
+    }
+    let mut rest = String::new();
+    for l in &keep {
+        rest.push_str(l);
+        rest.push('\n');
+    }
+    let tmp = common.with_extension("jsonl.tmp");
+    fs::write(&tmp, &rest)?;
+    fs::rename(&tmp, &common)?;
+    m["bytes"] = Value::from(rest.len() as u64);
+    write_atomic(&mark, &m.to_string())?;
+    let mut out = summary;
+    out["backup"] = Value::from(backup.to_string_lossy().to_string());
+    Ok(out)
+}

@@ -1,0 +1,179 @@
+//! オリジナルIME：文章から覚える。
+//! 面が渡した文章（ファイル・フォルダーの中身・貼り付けた文章）を、オリジナルIME のエンジン
+//! （`<置き場>\novel-ime-core.exe learn-text --work <先> --name <名前> -`）へ標準入力で渡す。文章はこの機械の中だけで扱い、
+//! どこにも書かない（エンジンが覚えるのは語と読みと直前の語の数だけ）。一覧（text-sources）と消す（forget-text）も同じエンジンで。
+//! 覚えるのは時間がかかる（解析器を読む）ので、別のスレッドで動かし、終わったら `UserEvent::Reply` で返す
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::{json, Value};
+use tao::event_loop::EventLoopProxy;
+
+use crate::UserEvent;
+
+#[cfg(windows)]
+const NO_WINDOW: u32 = 0x0800_0000;
+
+/// 置き場（新しい置き場が先）のうち、エンジンの exe がある所。名前は新しい名前（rittoku-ime-core）を先に、前の名前（rittoku-core・novel-ime-core）
+pub(crate) fn find_engine(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    dirs.iter()
+        .flat_map(|d| ["rittoku-ime-core", "rittoku-core", "novel-ime-core"].map(|n| d.join(format!("{n}{ext}"))))
+        .find(|p| p.is_file())
+}
+
+fn command(exe: &Path) -> Command {
+    let mut c = Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(NO_WINDOW);
+    }
+    c
+}
+
+/// `--work` の引数（空ならいまの作品）
+fn work_args(target: &str) -> Vec<String> {
+    if target.is_empty() { vec![] } else { vec!["--work".into(), target.into()] }
+}
+
+pub(crate) fn run_json(exe: &Path, args: &[String], stdin: Option<&str>) -> Result<Value, String> {
+    let mut c = command(exe);
+    c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = c.spawn().map_err(|e| format!("エンジンを起こせません: {e}"))?;
+    if let Some(mut si) = child.stdin.take() {
+        if let Some(t) = stdin {
+            si.write_all(t.as_bytes()).map_err(|e| format!("文章を渡せません: {e}"))?;
+        }
+    }
+    let out = child.wait_with_output().map_err(|e| format!("エンジンが答えません: {e}"))?;
+    serde_json::from_slice(&out.stdout).map_err(|_| "エンジンが古いようです（文章から覚える口がありません）".to_string())
+}
+
+fn sources(exe: &Path, target: &str) -> Value {
+    let mut a = vec!["text-sources".to_string()];
+    a.extend(work_args(target));
+    run_json(exe, &a, None).map(|v| v["sources"].clone()).unwrap_or(json!([]))
+}
+
+/// 文章を1つずつエンジンへ渡して覚えさせ、面への答え（一覧と状態）を作る
+fn learn_items(exe: &Path, target: &str, items: &[(String, String)]) -> Value {
+    let (mut ok, mut chars, mut err) = (0usize, 0u64, None);
+    for (name, text) in items {
+        let mut a = vec!["learn-text".to_string()];
+        a.extend(work_args(target));
+        a.extend(["--name".to_string(), name.clone(), "-".to_string()]);
+        match run_json(exe, &a, Some(text)) {
+            Ok(v) if v["learned"].is_array() => {
+                ok += 1;
+                chars += v["learned"][0]["chars"].as_u64().unwrap_or(0);
+            }
+            Ok(_) => err = Some("覚えられませんでした".to_string()),
+            Err(e) => err = Some(e),
+        }
+    }
+    let status = match err {
+        Some(e) if ok == 0 => e,
+        Some(e) => format!("{ok} 件を覚えました（{chars} 字）。覚えられなかったものがあります: {e}"),
+        None => format!("{ok} 件を覚えました（{chars} 字）。次に打つときから効きます。"),
+    };
+    json!({"type": "text", "available": true, "sources": sources(exe, target), "status": status, "done": true})
+}
+
+/// `text_load`・`text_forget` はその場で、`text_learn` は別のスレッドで答える（None を返し、終わったら proxy へ）
+pub fn handle(dirs: &[PathBuf], action: &str, message: &Value, proxy: &EventLoopProxy<UserEvent>) -> Option<Value> {
+    let Some(exe) = find_engine(dirs) else {
+        return Some(json!({"type": "text", "available": false}));
+    };
+    let target = message["target"].as_str().unwrap_or_default().to_string();
+    match action {
+        "text_learn" => {
+            let items: Vec<(String, String)> = message["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|i| Some((i["name"].as_str()?.to_string(), i["text"].as_str()?.to_string())))
+                .filter(|(_, t)| !t.trim().is_empty())
+                .collect();
+            let proxy = proxy.clone();
+            std::thread::spawn(move || {
+                let _ = proxy.send_event(UserEvent::Reply(learn_items(&exe, &target, &items)));
+            });
+            None
+        }
+        "text_forget" => {
+            let mut a = vec!["forget-text".to_string()];
+            a.extend(work_args(&target));
+            a.push(message["tag"].as_str().unwrap_or_default().to_string());
+            let status = match run_json(&exe, &a, None) {
+                Ok(v) if v["forgot"] == true => "消しました。次に打つときから効きます。".to_string(),
+                Ok(_) => "消せませんでした".to_string(),
+                Err(e) => e,
+            };
+            Some(json!({"type": "text", "available": true, "sources": sources(&exe, &target), "status": status}))
+        }
+        _ => Some(json!({"type": "text", "available": true, "sources": sources(&exe, &target)})),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 本物のエンジン（NOVEL_IME_CORE の exe）で、覚える・一覧・消すを通す。学習は一時のフォルダーへ向ける
+    /// `NOVEL_IME_CORE=<exe> cargo test -p setsuna-settings --release -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn learn_list_forget_through_the_real_engine() {
+        let exe = PathBuf::from(std::env::var_os("NOVEL_IME_CORE").expect("NOVEL_IME_CORE"));
+        let tmp = std::env::temp_dir().join(format!("setsuna-textlearn-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("NOVEL_IME_LEARN", tmp.join("学習"));
+        std::env::set_var("NOVEL_IME_STATE", tmp.join("state.json"));
+        let items = vec![
+            ("フォルダー/a.txt".to_string(), "｜柚葵《ゆずき》は来た。\n柚葵は笑った。\n".to_string()),
+            ("貼り付けた文章".to_string(), "今日は晴れ。".to_string()),
+        ];
+        let r = learn_items(&exe, "試しの作品", &items);
+        println!("{r}");
+        assert_eq!(r["done"], true);
+        assert!(r["status"].as_str().unwrap().starts_with("2 件を覚えました"), "{r}");
+        let s = r["sources"].as_array().unwrap();
+        assert_eq!(s.len(), 2);
+        assert!(!r.to_string().contains("柚葵"), "答えに本文が出ない");
+        let tag = s.iter().find(|x| x["name"] == "フォルダー/a.txt").unwrap()["tag"].as_str().unwrap().to_string();
+        let mut a = vec!["forget-text".to_string()];
+        a.extend(work_args("試しの作品"));
+        a.push(tag);
+        assert_eq!(run_json(&exe, &a, None).unwrap()["forgot"], true);
+        assert_eq!(sources(&exe, "試しの作品").as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 六徳 IME への改名：エンジンの exe は、新しい置き場・古い置き場のどちらに、新しい名前・古い名前のどちらであっても見つける
+    #[test]
+    fn the_engine_is_found_in_either_place_under_either_name() {
+        let base = std::env::temp_dir().join(format!("rittoku-textlearn-{}", std::process::id()));
+        let (new, old) = (base.join("rittoku-ime"), base.join("novel-ime"));
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        let dirs = vec![new.clone(), old.clone()];
+        assert_eq!(find_engine(&dirs), None);
+        let ext = if cfg!(windows) { ".exe" } else { "" };
+        std::fs::write(old.join(format!("novel-ime-core{ext}")), "").unwrap();
+        assert_eq!(find_engine(&dirs), Some(old.join(format!("novel-ime-core{ext}"))), "古い置き場の古い名前");
+        std::fs::write(new.join(format!("rittoku-core{ext}")), "").unwrap();
+        assert_eq!(find_engine(&dirs), Some(new.join(format!("rittoku-core{ext}"))), "新しい置き場の新しい名前が先");
+        std::fs::write(new.join(format!("rittoku-ime-core{ext}")), "").unwrap();
+        assert_eq!(find_engine(&dirs), Some(new.join(format!("rittoku-ime-core{ext}"))), "rittoku-ime-core（2026-11-18 の名前）がいちばん先");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn work_args_are_empty_for_the_current_work() {
+        assert!(work_args("").is_empty());
+        assert_eq!(work_args("app-notepad.exe"), ["--work", "app-notepad.exe"]);
+    }
+}

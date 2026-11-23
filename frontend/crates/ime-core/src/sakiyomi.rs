@@ -1,0 +1,311 @@
+//! 六徳 IME：先読み。手が止まったら、手元の AI に続きの文を2〜3本頼み、
+//! 候補の窓の下に薄く出す。頼むのは先読みの係（`rittoku-sakiyomi.exe`）で、既定は切（係の設定で入れたときだけ）。
+//!
+//! ここはブリッジから見た口だけ。係とのやり取り（子のプロセス）は `SakiyomiChild`。
+
+use std::time::Duration;
+
+/// 係の答え：頼みの番号と、続きの文（2〜3本）
+#[derive(Clone, PartialEq, Eq)]
+pub struct SakiAnswer {
+    pub req_id: u64,
+    pub lines: Vec<String>,
+}
+
+impl std::fmt::Debug for SakiAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SakiAnswer({}, {} lines)", self.req_id, self.lines.len())
+    }
+}
+
+/// 先読みの続きの文。記録（tsf.log）に字を出さないよう、Debug では本数だけを書く
+#[derive(Clone, PartialEq, Eq)]
+pub struct Lookahead(pub Vec<String>);
+
+impl std::fmt::Debug for Lookahead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Lookahead({} lines)", self.0.len())
+    }
+}
+
+pub trait SakiyomiClient {
+    /// 手が止まってから頼むまでの間。None なら先読みは切（頼まない）
+    fn wait(&self) -> Option<Duration>;
+    /// 頼む（答えは待たない。`take_latest` で受ける）。`before` はアプリの前の字、`reading` はいまの読み
+    fn dispatch(&self, req_id: u64, before: &str, reading: &str);
+    /// 着いた答え（いちばん新しいもの1つ）
+    fn take_latest(&self) -> Option<SakiAnswer>;
+    /// モデルを先に温めておく（先読みを入れているとき、係を置いたときに1回）
+    fn warm(&self) {}
+}
+
+/// 係の exe の名前（エンジンと同じフォルダーに置く）
+pub const SAKIYOMI_EXE: &str = if cfg!(windows) { "rittoku-ime-sakiyomi.exe" } else { "rittoku-ime-sakiyomi" };
+/// 名前を替える前の係（rittoku-ime にそろえた。移る間は前の名前も探す）
+pub const SAKIYOMI_EXE_OLD: &str = if cfg!(windows) { "rittoku-sakiyomi.exe" } else { "rittoku-sakiyomi" };
+
+/// 係の設定の置き場：`RITTOKU_SAKIYOMI_CONFIG`、試しの窓の中（RITTOKU_TRIAL=1）なら `%TEMP%\rittoku-trial\先読み.json`、
+/// どちらでもなければ `%LOCALAPPDATA%\rittoku-ime\先読み.json`。試しのときに作者の設定を読まない。
+/// 係にはここで決めた道を `RITTOKU_SAKIYOMI_CONFIG` で渡すので、係とフロントエンドは同じファイルを読む
+pub fn settings_path() -> Option<std::path::PathBuf> {
+    settings_path_from(
+        std::env::var_os("RITTOKU_SAKIYOMI_CONFIG").map(Into::into),
+        crate::config::trial_dir(),
+        std::env::var_os("LOCALAPPDATA").map(Into::into),
+    )
+}
+
+fn settings_path_from(
+    explicit: Option<std::path::PathBuf>,
+    trial_dir: Option<std::path::PathBuf>,
+    local_app_data: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    explicit
+        .or_else(|| trial_dir.map(|d| d.join("先読み.json")))
+        .or_else(|| local_app_data.map(|l| l.join("rittoku-ime").join("先読み.json")))
+}
+
+/// 設定で入れてあれば、手が止まってから頼むまでの間（0.3秒より短くはしない）。無い・切・手元でない Ollama は None
+pub fn read_settings(p: &std::path::Path) -> Option<Duration> {
+    let s = std::fs::read_to_string(p).ok()?;
+    let v: serde_json::Value = serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()?;
+    if v["enabled"].as_bool() != Some(true) {
+        return None;
+    }
+    if !matches!(v["host"].as_str().unwrap_or("127.0.0.1"), "127.0.0.1" | "localhost") {
+        return None;
+    }
+    Some(Duration::from_millis(v["wait_ms"].as_u64().unwrap_or(1200).max(300)))
+}
+
+/// 係の答えの1行から、続きの文のある答え
+pub fn parse_answer(line: &str) -> Option<SakiAnswer> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let lines: Vec<String> = v.get("lines")?.as_array()?.iter().filter_map(|l| l.as_str()).map(str::to_string).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some(SakiAnswer { req_id: v.get("id")?.as_u64()?, lines })
+}
+
+/// 係（`rittoku-sakiyomi.exe`）を子のプロセスとして起こし、1行ごとの JSON でやり取りする
+pub struct SakiyomiChild {
+    child: std::sync::Mutex<std::process::Child>,
+    stdin: std::sync::Mutex<std::process::ChildStdin>,
+    latest: std::sync::Arc<std::sync::Mutex<Option<SakiAnswer>>>,
+    settings: std::path::PathBuf,
+    /// 設定を読んだ時と、そのときの待つ間（打つたびに読まないよう、5秒ごとに読み直す）
+    cached: std::sync::Mutex<Option<(std::time::Instant, Option<Duration>)>>,
+}
+
+impl SakiyomiChild {
+    pub fn spawn(exe: &std::path::Path, settings: std::path::PathBuf, notify: crate::engine_client::Notify) -> std::io::Result<Self> {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+        let mut cmd = Command::new(exe);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        // 係が別の道（作者の設定）を読まないよう、フロントエンドが決めた設定の道を渡す
+        cmd.env("RITTOKU_SAKIYOMI_CONFIG", &settings);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd.spawn()?;
+        let stdin = child.stdin.take().ok_or_else(|| std::io::Error::other("係の stdin が無い"))?;
+        let stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("係の stdout が無い"))?;
+        let latest = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let l = latest.clone();
+        std::thread::Builder::new().name("rittoku-sakiyomi-reader".into()).spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                match parse_answer(&line) {
+                    Some(a) => {
+                        let id = a.req_id;
+                        crate::diagnostics::log(format!("sakiyomi answer id={id} lines={}", a.lines.len()));
+                        *l.lock().unwrap() = Some(a);
+                        notify(id);
+                    }
+                    None => crate::diagnostics::log("sakiyomi no lines"),
+                }
+            }
+        })?;
+        Ok(Self { child: std::sync::Mutex::new(child), stdin: std::sync::Mutex::new(stdin), latest, settings, cached: std::sync::Mutex::new(None) })
+    }
+}
+
+impl SakiyomiClient for SakiyomiChild {
+    fn wait(&self) -> Option<Duration> {
+        let mut c = self.cached.lock().unwrap();
+        match *c {
+            Some((at, w)) if at.elapsed() < Duration::from_secs(5) => w,
+            _ => {
+                let w = read_settings(&self.settings);
+                *c = Some((std::time::Instant::now(), w));
+                w
+            }
+        }
+    }
+
+    fn dispatch(&self, req_id: u64, before: &str, reading: &str) {
+        use std::io::Write;
+        let line = serde_json::json!({"id": req_id, "before": before, "reading": reading, "timeout_ms": 10000}).to_string();
+        let mut w = self.stdin.lock().unwrap();
+        if writeln!(w, "{line}").and_then(|_| w.flush()).is_err() {
+            crate::diagnostics::log("sakiyomi write failed");
+        }
+    }
+
+    fn take_latest(&self) -> Option<SakiAnswer> {
+        self.latest.lock().unwrap().take()
+    }
+
+    fn warm(&self) {
+        use std::io::Write;
+        let mut w = self.stdin.lock().unwrap();
+        if writeln!(w, "{}", serde_json::json!({"id": 0, "warm": true})).and_then(|_| w.flush()).is_err() {
+            crate::diagnostics::log("sakiyomi write failed");
+        }
+    }
+}
+
+impl Drop for SakiyomiChild {
+    fn drop(&mut self) {
+        if let Ok(mut c) = self.child.lock() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// 設定で先読みを入れてあり、エンジンの隣（か `module_dir`）に係の exe があれば、係を起こす。どれか欠ければ None（先読みなし）
+pub fn spawn_with_config(
+    engine_exe: Option<&std::path::Path>,
+    module_dir: Option<&std::path::Path>,
+    notify: crate::engine_client::Notify,
+) -> Option<Box<dyn SakiyomiClient>> {
+    let settings = settings_path()?;
+    read_settings(&settings)?;
+    let exe = engine_exe
+        .and_then(|e| e.parent())
+        .into_iter()
+        .chain(module_dir)
+        .flat_map(|d| [d.join(SAKIYOMI_EXE), d.join(SAKIYOMI_EXE_OLD)])
+        .find(|p| p.is_file());
+    let Some(exe) = exe else {
+        crate::diagnostics::log(format!("sakiyomi off: {SAKIYOMI_EXE} not found"));
+        return None;
+    };
+    match SakiyomiChild::spawn(&exe, settings, notify) {
+        Ok(c) => {
+            crate::diagnostics::log("sakiyomi on");
+            Some(Box::new(c))
+        }
+        Err(e) => {
+            crate::diagnostics::log(format!("sakiyomi spawn failed: {e}"));
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_lines_never_reach_the_log() {
+        let s = format!("{:?}", Lookahead(vec!["彼は扉を開けた。".into(), "雨が降った。".into()]));
+        assert_eq!(s, "Lookahead(2 lines)");
+    }
+
+    /// 設定の道：渡された道が先、試しの窓の中なら仮の置き場、それ以外は作者の置き場（試しで作者の設定を読まない）
+    #[test]
+    fn a_trial_reads_the_settings_in_the_trial_place() {
+        use std::path::PathBuf;
+        let la = || Some(PathBuf::from("L"));
+        let t = || Some(PathBuf::from("T"));
+        assert_eq!(settings_path_from(None, None, la()), Some(PathBuf::from("L").join("rittoku-ime").join("先読み.json")));
+        assert_eq!(settings_path_from(None, t(), la()), Some(PathBuf::from("T").join("先読み.json")));
+        assert_eq!(settings_path_from(Some(PathBuf::from("E.json")), t(), la()), Some(PathBuf::from("E.json")));
+        assert_eq!(settings_path_from(None, None, None), None);
+    }
+
+    /// 係の設定（`先読み.json`）：入れたときだけ待つ間を返す。無い・読めない・切・別の機械の Ollama は None（先読みなし）
+    #[test]
+    fn the_settings_turn_it_on_only_when_enabled_here() {
+        let d = std::env::temp_dir().join(format!("rittoku-saki-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("先読み.json");
+        assert_eq!(read_settings(&p), None, "無い");
+        std::fs::write(&p, r#"{"enabled":false,"wait_ms":800}"#).unwrap();
+        assert_eq!(read_settings(&p), None, "切");
+        std::fs::write(&p, "\u{feff}{\"enabled\":true}").unwrap();
+        assert_eq!(read_settings(&p), Some(Duration::from_millis(1200)), "既定の待つ間");
+        std::fs::write(&p, r#"{"enabled":true,"wait_ms":50}"#).unwrap();
+        assert_eq!(read_settings(&p), Some(Duration::from_millis(300)), "短すぎる間は 0.3秒に");
+        std::fs::write(&p, r#"{"enabled":true,"host":"192.168.1.5"}"#).unwrap();
+        assert_eq!(read_settings(&p), None, "手元でない Ollama");
+        std::fs::write(&p, "壊れた").unwrap();
+        assert_eq!(read_settings(&p), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 本物の係（novel-ime の rittoku-sakiyomi.exe）を、仮の Ollama・仮の札・仮の設定で起こし、頼みから答えまでを通す。
+    /// 本物の Ollama・作者の設定・共通の札には触らない。
+    /// `RITTOKU_SAKIYOMI_EXE=<exe> cargo test -p setsuna-core --release -- --ignored a_real_helper --nocapture`
+    #[test]
+    #[ignore]
+    fn a_real_helper_answers_through_the_child_client() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let exe = std::path::PathBuf::from(std::env::var_os("RITTOKU_SAKIYOMI_EXE").unwrap_or_else(|| "rittoku-ime-sakiyomi.exe".into()));
+        let d = std::env::temp_dir().join(format!("rittoku-saki-e2e-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = r.read_exact(&mut body);
+                let out = serde_json::json!({"response": "傘の下で待った。\n骨が一本折れた。\n雨が強くなった。", "done": true}).to_string();
+                let mut s = s;
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+            }
+        });
+        let settings = d.join("先読み.json");
+        std::fs::write(&settings, r#"{"enabled":true,"lines":3,"wait_ms":1200}"#).unwrap();
+        std::env::set_var("RITTOKU_SAKIYOMI_CONFIG", &settings);
+        std::env::set_var("RITTOKU_OLLAMA_PORT", port.to_string());
+        std::env::set_var("RITTOKU_OLLAMA_LOCK", d.join("lock"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = SakiyomiChild::spawn(&exe, settings, Box::new(move |id| { let _ = tx.send(id); })).expect("係を起こす");
+        assert_eq!(c.wait(), Some(Duration::from_millis(1200)));
+        c.dispatch(5, "雨の夜だった。", "かさの");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(15)).expect("答え"), 5);
+        let a = c.take_latest().expect("続きの文");
+        assert_eq!(a.lines.len(), 3, "{a:?}");
+        assert!(c.take_latest().is_none(), "1回だけ");
+        drop(c);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 係の答えの行：続きの文があれば (番号, 文)。飛ばした（off・busy・timeout など）・形が違うものは None
+    #[test]
+    fn answers_with_lines_are_kept_and_skips_are_not() {
+        assert_eq!(parse_answer(r#"{"id":7,"lines":["傘の下で。","骨が折れた。"]}"#), Some(SakiAnswer { req_id: 7, lines: vec!["傘の下で。".into(), "骨が折れた。".into()] }));
+        assert_eq!(parse_answer(r#"{"id":7,"skipped":"busy"}"#), None);
+        assert_eq!(parse_answer(r#"{"id":7,"lines":[]}"#), None);
+        assert_eq!(parse_answer(r#"{"id":8,"enabled":true,"lines":3,"wait_ms":1200}"#), None, "設定の問いの答え");
+        assert_eq!(parse_answer("壊れた"), None);
+    }
+}

@@ -1,0 +1,70 @@
+// rittoku: Rittoku IME で足した項目（構造の整理 2.1 で元のファイルから移した。親から見えるよう pub(crate) を付けたほかは替えていない）
+#[allow(unused_imports)]
+use super::*;
+
+/// オリジナルIME：確かめ直しの頼みの番号（最後の1つ）
+pub(crate) static RECHECK_REQ: AtomicU64 = AtomicU64::new(0);
+
+/// オリジナルIME：この番号の頼みを、確かめ直しの頼みとして送る
+pub fn mark_recheck(req_id: u64) {
+    RECHECK_REQ.store(req_id, Ordering::SeqCst);
+}
+
+/// オリジナルIME：最後に確かめ直しの頼みとした番号
+pub fn recheck_req() -> u64 {
+    RECHECK_REQ.load(Ordering::SeqCst)
+}
+
+/// オリジナルIME：SPACE で送った頼みの番号（最後の1つ）。0.3.0 で元が答えの間合い（pacing）をやめたので、
+/// 答えを待たせない役は無くなった。印は残す（ほかの見分けに使えるように）
+pub(crate) static SPACE_REQ: AtomicU64 = AtomicU64::new(0);
+
+/// オリジナルIME：この番号の頼みを、SPACE の頼みとして送る
+pub fn mark_space(req_id: u64) {
+    SPACE_REQ.store(req_id, Ordering::SeqCst);
+}
+
+/// オリジナルIME：並べ直しの頼みの番号（最後の1つ）
+pub(crate) static REORDER_REQ: AtomicU64 = AtomicU64::new(0);
+
+/// オリジナルIME：この番号の頼みを、並べ直しの頼みとして送る
+pub fn mark_reorder(req_id: u64) {
+    REORDER_REQ.store(req_id, Ordering::SeqCst);
+}
+
+/// オリジナルIME：最後に並べ直しの頼みとした番号
+pub fn reorder_req() -> u64 {
+    REORDER_REQ.load(Ordering::SeqCst)
+}
+
+/// オリジナルIME：いまのアプリの名前と窓の題名（キーを受けるたびに TSF の側が書き替える）
+pub(crate) static APP_HINT: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+
+/// 六徳 IME：溜めておく確定の知らせの数（エンジンが答えないあいだに増えた分は、古いものから捨てる）
+pub(crate) const NOTICES: usize = 16;
+
+/// 六徳 IME：確定の知らせの番号（変換・解析の番号と重ならない）
+pub(crate) const NOTICE_IDS: u64 = 1 << 61;
+
+impl Shared {
+    /// 六徳 IME：確定の知らせを溜める（答えは待たない）
+    pub(crate) fn notice(&self, text: &str, reading: &str) {
+        let id = self.next_notice.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.notices.len() >= NOTICES {
+                st.notices.pop_front();
+            }
+            st.notices.push_back(Pending {
+                req_id: id,
+                context: String::new(),
+                reading: String::new(),
+                continue_beam: 0,
+                analyze: Vec::new(),
+                dispatched_at: Instant::now(),
+                notice: Some((text.to_string(), reading.to_string())),
+            });
+        }
+        self.cv.notify_all();
+    }
+}

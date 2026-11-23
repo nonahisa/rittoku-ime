@@ -1,0 +1,84 @@
+// rittoku: Rittoku IME で足した試し（構造の整理 2.1 で元の tests から移した。中身は替えていない）
+use super::*;
+
+/// 六徳 IME：確定の知らせ（アプリ連動の口の段2）は、置いてある変換の頼みのあとに送り、答え（ok）は窓へ渡さない。
+/// エンジンが答えないあいだに溜まった知らせは、決まった数を超えたら古いものから捨てる（打つ側は待たない）
+#[test]
+fn commit_notices_go_after_the_conversion_and_their_answers_go_nowhere() {
+    let shared = Shared::new(&EngineCfg::default());
+    shared.notice("傘の", "かさの");
+    shared.state.lock().unwrap().pending = Some(Pending {
+        notice: None,
+        req_id: 7,
+        context: String::new(),
+        reading: "きょう".into(),
+        continue_beam: 0,
+        analyze: Vec::new(),
+        dispatched_at: Instant::now(),
+    });
+    let first = next_request(&shared).unwrap();
+    assert_eq!(first.req_id, 7, "変換の頼みが先");
+    assert!(take_response(&shared, r#"{"id":7,"candidates":["今日"]}"#).is_some());
+    let n = next_request(&shared).unwrap();
+    let line = request_line(&shared, &n).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(v["notice"]["commit"]["text"], "傘の");
+    assert_eq!(v["notice"]["commit"]["reading"], "かさの");
+    assert!(v.get("title").is_none() && v.get("reading").is_none(), "{line}");
+    assert!(n.req_id >= NOTICE_IDS);
+    assert!(take_response(&shared, &format!(r#"{{"id":{},"ok":true}}"#, n.req_id)).is_none(), "答えは窓へ渡さない");
+    assert!(shared.state.lock().unwrap().in_flight.is_none(), "次の頼みを送れる");
+    for i in 0..NOTICES + 5 {
+        shared.notice(&i.to_string(), "");
+    }
+    let st = shared.state.lock().unwrap();
+    assert_eq!(st.notices.len(), NOTICES);
+    assert_eq!(st.notices.front().and_then(|p| p.notice.as_ref()).map(|n| n.0.as_str()), Some("5"), "古いものから捨てる");
+}
+
+#[test]
+fn a_request_the_engine_never_answers_does_not_hold_up_typing() {
+    // IME-N-05：エンジンが答えないままでも、キーの側（頼みを置く・分析を待つ）は止まらない。
+    // 送り手は答えを待って止まったまま、新しい頼みは1つの枠に上書きされる。
+    let cfg = EngineCfg {
+        analyzer_manifest: Some(PathBuf::from("a.json")),
+        ..EngineCfg::default()
+    };
+    let shared = Arc::new(Shared::new(&cfg));
+    shared.ready.store(true, Ordering::SeqCst);
+    shared.state.lock().unwrap().in_flight = Some(InFlight {
+        notice: false,
+        req_id: 0,
+        reading: "か".into(),
+        context: String::new(),
+        dispatched_at: Instant::now(),
+        analyze: false,
+    });
+    let writer = {
+        let shared = shared.clone();
+        thread::spawn(move || next_request(&shared).map(|p| p.req_id))
+    };
+    let t = Instant::now();
+    for id in 1..=100u64 {
+        shared.state.lock().unwrap().pending = Some(Pending {
+            notice: None,
+            req_id: id,
+            context: String::new(),
+            reading: "かな".into(),
+            continue_beam: 0,
+            analyze: Vec::new(),
+            dispatched_at: Instant::now(),
+        });
+        shared.cv.notify_all();
+    }
+    assert!(shared
+        .analyze(&["今日".to_string()], Duration::from_millis(20))
+        .is_none());
+    assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+    assert!(!writer.is_finished(), "the writer waits for the answer");
+    assert_eq!(shared.state.lock().unwrap().pending.as_ref().map(|p| p.req_id), Some(100));
+    // the client dropped: the writer lets go
+    shared.alive.store(false, Ordering::SeqCst);
+    shared.cv.notify_all();
+    assert_eq!(writer.join().unwrap(), None);
+}

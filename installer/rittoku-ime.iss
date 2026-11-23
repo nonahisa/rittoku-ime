@@ -1,0 +1,284 @@
+﻿; Rittoku IME のインストーラー（Inno Setup 6。全製品共通の更新の決まりに合わせる）
+; 組み方：出す.ps1 が中身（部品・台本・mixed）を一つのフォルダーに集め、ISCC へ /DRVer=<版> /DPayload=<そのフォルダー> を渡す。
+; 版の名前は RVer（ISPP の名前は大文字と小文字を分けないので、Ver にすると ISPP の VER を上書きして組めない）。
+;
+; 作り：
+;   - 0.7.0 から：管理者として開く（［はい］は開くときの1回）。
+;     部品・モデル・core.txt・前の版・installed.toml は %ProgramFiles%\rittoku-ime（管理者だけが書ける。元の setsuna-ime の install.ps1 と同じ）。
+;     作者の学習・設定・控え・作品の知らせは %LOCALAPPDATA%\rittoku-ime・%APPDATA%\rittoku-ime のまま。前の置き場の部品とモデルは消さず、前の版として戻せる。
+;     利用者ごとに入れた前の版の「アプリと機能」の行（HKCU）は消す（二つ並ばないように）
+;   - 中身はいったん %ProgramFiles%\rittoku-ime\入れる途中\<版> に置き、
+;     入れ替え.ps1 が控えを取ってから部品を入れ替える（動いている DLL も、名前を変えて脇へよける）
+;   - IME の登録（regsvr32）が要るのは初めて入れるときだけ。そのときだけ管理者の確認を出す
+;   - モデルと辞書（初めては約260MB）はインストーラーに入れない。部品を取る.ps1 が版を固めた一覧から取り、SHA-256 を照らす。もうあれば取らない。
+;     部品より先に取り、取れなければ部品を替えない（0.5.0 から、版ごとにモデルが替わる）
+;   - 「アプリと機能」から外せる。外すときは登録を外し（管理者の確認）、部品と取ったモデルを消す。学習・設定・控えは残す
+;   - スタートメニューに「前の版へ戻す」を置く
+;   - 試し：/RITTOKUTRIAL=<置き場> を付けると、<置き場>\root・<置き場>\roaming へ入れる（下の [Code] の頭）
+#ifndef RVer
+  #define RVer "0.0.0"
+#endif
+#ifndef RFileVer
+  #define RFileVer RVer
+#endif
+#ifndef Payload
+  #define Payload "中身"
+#endif
+
+[Setup]
+AppId={{6B0B3C52-7F2E-4C21-9C2E-5E3D7A1F0B61}
+AppName=Rittoku IME
+AppVersion={#RVer}
+AppVerName=Rittoku IME {#RVer}
+AppPublisher=Rittoku IME
+; Windows のファイルの版は数字だけ（0.8.0-beta.1 は 0.8.0.1。出す.ps1 が RFileVer を渡す）
+VersionInfoVersion={#RFileVer}
+PrivilegesRequired=admin
+; 試し（/RITTOKUTRIAL）では /CURRENTUSER を付けて管理者なしで動かす
+PrivilegesRequiredOverridesAllowed=commandline
+; 64 ビットで動かす（{sys} を 64 ビットの System32 に、HKCR を 64 ビットの登録の見え方にする。IME の DLL は 64 ビット）
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+DefaultDirName={code:MachineDir}\入れる途中\{#RVer}
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+UsePreviousAppDir=no
+UninstallFilesDir={code:MachineDir}\更新\外し役
+Uninstallable=not IsTrial
+CreateUninstallRegKey=not IsTrial
+UninstallDisplayName=Rittoku IME
+UninstallDisplayIcon={commonpf64}\rittoku-ime\rittoku-ime-settings.exe
+OutputBaseFilename=Rittoku-IME-Setup-{#RVer}
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+CloseApplications=no
+RestartApplications=no
+
+[Languages]
+Name: "ja"; MessagesFile: "compiler:Languages\Japanese.isl"
+
+[Files]
+Source: "{#Payload}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
+
+[Icons]
+Name: "{userprograms}\Rittoku IME\Rittoku IME 設定"; Filename: "{commonpf64}\rittoku-ime\rittoku-ime-settings.exe"; Check: not IsTrial
+; 前の版へ戻すは Program Files に書くので、管理者として開く（［はい］が出る）
+Name: "{userprograms}\Rittoku IME\前の版へ戻す"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File ""{commonpf64}\rittoku-ime\前の版へ戻す.ps1""'"""; Check: not IsTrial
+
+[Code]
+// 試し：/RITTOKUTRIAL=<置き場> を付けて開くと、<置き場>\root と <置き場>\roaming へ入れる（台本に -Trial を付け、本物の置き場を断らせる）。
+// IME の登録・スタートメニュー・「アプリと機能」への書き込みはしない。登録が要るかどうかは <置き場>\インストーラーの記録.txt に書く。
+// モデルと辞書は <置き場>\一覧.json があればそれから、/RITTOKUBASEURL=<頭> があればそこから取る
+function TrialDir: String;
+begin
+  Result := ExpandConstant('{param:RITTOKUTRIAL|}');
+end;
+
+function IsTrial: Boolean;
+begin
+  Result := TrialDir <> '';
+end;
+
+function RootDir(Param: String): String;
+begin
+  if IsTrial then
+    Result := TrialDir + '\root'
+  else
+    Result := ExpandConstant('{localappdata}\rittoku-ime');
+end;
+
+// 部品・モデルの置き場（0.7.0 から Program Files。試しでは <置き場>\machine）
+function MachineDir(Param: String): String;
+begin
+  if IsTrial then
+    Result := TrialDir + '\machine'
+  else
+    Result := ExpandConstant('{commonpf64}\rittoku-ime');
+end;
+
+// 台本へ渡す置き場：-Root は部品の置き場、-UserRoot は作者の置き場
+function TrialArgs: String;
+begin
+  if IsTrial then
+    Result := ' -Root "' + MachineDir('') + '" -UserRoot "' + RootDir('') + '" -Roaming "' + TrialDir + '\roaming" -Trial'
+  else
+    Result := '';
+end;
+
+procedure TrialNote(const Line: String);
+begin
+  if IsTrial then
+    SaveStringToFile(TrialDir + '\インストーラーの記録.txt', Line + #13#10, True);
+end;
+
+function RunPs(const Script, Args: String; Show: Integer): Integer;
+var
+  Code: Integer;
+begin
+  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), '-NoProfile -ExecutionPolicy Bypass -File "' + Script + '" ' + Args, '', Show, ewWaitUntilTerminated, Code) then
+    Code := -1;
+  Result := Code;
+end;
+
+function RunElevated(const Exe, Args: String): Boolean;
+var
+  Code: Integer;
+begin
+  // Code は起こせなかったときの理由（起こしたものの終わりの値ではない）
+  Result := ShellExec('runas', Exe, Args, '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
+// IME の登録が指している DLL（無ければ空）
+function RegisteredDll: String;
+begin
+  if not RegQueryStringValue(HKCR, 'CLSID\{C3F4DFA2-6E28-4AA0-9DAA-407B575EF52D}\InprocServer32', '', Result) then
+    Result := '';
+end;
+
+// 入力の一覧の台本へ渡す試しの引数（-Roaming は取らない）
+function TrialArgsForList: String;
+begin
+  Result := ' -Root "' + RootDir('') + '" -Trial';
+end;
+
+// 入力の一覧に足した印（初めの1回だけ足すため。控えの下なので部品として扱われない）
+function ListMark: String;
+begin
+  Result := ExpandConstant('{localappdata}\rittoku-ime\控え\入力の一覧に足した.txt');
+end;
+
+// フロントエンドの学習を振り分けた印（初めの1回だけ）
+function SplitMark: String;
+begin
+  Result := ExpandConstant('{localappdata}\rittoku-ime\控え\学習を振り分けた.txt');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Root, Dll, Args: String;
+  CoreName: AnsiString;
+  Code, Show: Integer;
+begin
+  if CurStep <> ssPostInstall then Exit;
+  // 部品の置き場（0.7.0 から Program Files）。台本・エンジン・シムはここ
+  Root := MachineDir('');
+  // 0.6.0 から、登録するのはシム（開いているアプリにも更新が効く）。シムが無い版は本体の DLL
+  if FileExists(ExpandConstant('{app}\rittoku_ime_tsf_shim.dll')) then
+    Dll := Root + '\rittoku_ime_tsf_shim.dll'
+  else
+    Dll := Root + '\rittoku_ime_tsf.dll';
+  // 1. モデルと辞書を先に取る（版ごとにモデルが替わる。0.5.0 から v1.2。もうあれば取らない）。取れなければ部品を替えずに止める
+  //    （移したエンジンは前のモデルを読めず、前のエンジンは新しいモデルを読めないので、そろってから部品と設定を替える）
+  // 部品を取る.ps1 は -UserRoot を取らない。前の置き場のモデルは -CopyFrom（同じ SHA-256 なら取らずに写す）
+  if IsTrial then
+    Args := ' -Root "' + Root + '" -Roaming "' + TrialDir + '\roaming" -Trial -CopyFrom "' + RootDir('') + '\models"'
+  else
+    Args := '';
+  if IsTrial and FileExists(TrialDir + '\一覧.json') then
+    Args := Args + ' -List "' + TrialDir + '\一覧.json"';
+  if ExpandConstant('{param:RITTOKUBASEURL|}') <> '' then
+    Args := Args + ' -BaseUrl "' + ExpandConstant('{param:RITTOKUBASEURL|}') + '"';
+  // 進み具合を見せる（試しでは窓を出さない）
+  if IsTrial then Show := SW_HIDE else Show := SW_SHOWNORMAL;
+  Code := RunPs(ExpandConstant('{app}\部品を取る.ps1'), Args, Show);
+  TrialNote('モデルと辞書：' + IntToStr(Code));
+  if Code = 3 then begin
+    MsgBox('Store 版のアプリの中から開かれたため、入れられませんでした。インストーラーをエクスプローラーから開き直してください。', mbError, MB_OK);
+    Exit;
+  end;
+  if Code <> 0 then begin
+    MsgBox('モデルと辞書を取れませんでした。前の版のまま動きます。つながりを確かめてから、インストーラーをもう一度開いてください。', mbError, MB_OK);
+    Exit;
+  end;
+  // 2. 部品と設定のモデルの道を入れ替える
+  Code := RunPs(ExpandConstant('{app}\入れ替え.ps1'), '-From "' + ExpandConstant('{app}') + '" -Version "{#RVer}"' + TrialArgs, SW_HIDE);
+  TrialNote('入れ替え：' + IntToStr(Code));
+  if Code = 3 then begin
+    MsgBox('Store 版のアプリの中から開かれたため、入れられませんでした。インストーラーをエクスプローラーから開き直してください。', mbError, MB_OK);
+    Exit;
+  end;
+  if (Code <> 0) and (Code <> 2) then begin
+    MsgBox('部品を入れ替えられませんでした（' + IntToStr(Code) + '）。前の版のまま動きます。', mbError, MB_OK);
+    Exit;
+  end;
+  // 3. IME の登録（初めて入れるとき、または登録が別の DLL を指しているときだけ）
+  if (Code = 2) and IsTrial then
+    TrialNote('登録が要る（試しなので登録しない）')
+  else if Code = 2 then begin
+    // インストーラーはもう管理者として動いているので、ここで確認は出ない
+    if not RunElevated(ExpandConstant('{sys}\regsvr32.exe'), '/s "' + Dll + '"') then
+      MsgBox('IME を登録できませんでした。インストーラーをもう一度開くと、登録からやり直します。', mbError, MB_OK)
+    else if ExtractFileName(Dll) = 'rittoku_ime_tsf_shim.dll' then begin
+      // 登録したシムを通して、core.txt の本体が起きるかを確かめる。起きなければ、本体の DLL を直に登録する形へ戻す
+      if not LoadStringFromFile(Root + '\core.txt', CoreName) then CoreName := '';
+      if (CoreName = '') or not Exec(Root + '\setsuna-tsf-check.exe', Trim(CoreName), Root, SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then begin
+        MsgBox('新しい仕組み（シム）で IME が起きませんでした。前と同じ形（本体の DLL を直に登録）にします。', mbError, MB_OK);
+        RunElevated(ExpandConstant('{sys}\regsvr32.exe'), '/s "' + Root + '\rittoku_ime_tsf.dll"');
+      end;
+    end;
+  end;
+  // 3b. 利用者ごとに入れた前の版（0.6 まで）の「アプリと機能」の行を消す（管理者で入れた行と二つ並ばないように。前の版の部品は前の版として残る）
+  if not IsTrial then
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{6B0B3C52-7F2E-4C21-9C2E-5E3D7A1F0B61}_is1');
+  // 4. 作者の入力の一覧に足して既定にする（登録だけでは一覧に入らず、再起動のあと Microsoft IME で始まっていた）。
+  //    初めの1回だけ（作者があとで一覧から外したら、更新のたびに戻さない）。前の一覧は <Root>\控え に書く。管理者は要らない
+  if IsTrial then
+    TrialNote('入力の一覧：' + IntToStr(RunPs(ExpandConstant('{app}\入力の一覧.ps1'), TrialArgsForList, SW_HIDE)))
+  else if (RegisteredDll <> '') and not FileExists(ListMark) then begin
+    Code := RunPs(Root + '\入力の一覧.ps1', '', SW_HIDE);
+    if Code = 0 then
+      SaveStringToFile(ListMark,GetDateTimeString('yyyy-mm-dd hh:nn:ss', '-', ':') + #13#10, False)
+    else
+      MsgBox('Rittoku IME を入力の一覧に足せませんでした（' + IntToStr(Code) + '）。Windows の「設定」の「時刻と言語」から足せます。', mbError, MB_OK);
+  end;
+  // 5. フロントエンドの共通の学習を、エンジンの学習と突き合わせて作品・アプリごとへ振り分ける（初めの1回だけ。
+  //    エンジンが learning.jsonl.before-split-<時刻> の控えを置いてから書く。試しでは数えるだけ）
+  if IsTrial then begin
+    Exec(Root + '\rittoku-ime-core.exe', 'split-learning --dry', Root, SW_HIDE, ewWaitUntilTerminated, Code);
+    TrialNote('学習の振り分け（数えるだけ）：' + IntToStr(Code));
+  end else if not FileExists(SplitMark) then begin
+    if Exec(Root + '\rittoku-ime-core.exe', 'split-learning', Root, SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) and ForceDirectories(ExtractFileDir(SplitMark)) then
+      SaveStringToFile(SplitMark, GetDateTimeString('yyyy-mm-dd hh:nn:ss', '-', ':') + #13#10, False);
+  end;
+end;
+
+// 外すとき：先に IME の登録を外す。断られたり外せなかったりしたら、外すのをやめる（部品を消すと、登録が消えた道を指して残り、
+// 同じ名前の DLL を置かれると、それが読み込まれてしまう）。RegisteredDll は上
+
+function InitializeUninstall: Boolean;
+var
+  Root, Dll: String;
+begin
+  Result := True;
+  Root := ExpandConstant('{commonpf64}\rittoku-ime');
+  Dll := RegisteredDll;
+  // 登録がこの置き場の DLL を指していなければ、外す登録は無い
+  if (Dll = '') or (Pos(Lowercase(Root + '\'), Lowercase(Dll)) <> 1) then Exit;
+  if MsgBox('IME の登録を外します。学習・設定・控えは残ります。', mbConfirmation, MB_OKCANCEL) <> IDOK then begin
+    Result := False;
+    Exit;
+  end;
+  // 作者の入力の一覧から先に外す（登録を外したあとに一覧に残ると、一覧が無い IME を指す）。足したのがこのインストーラーのときだけ。
+  // 前の一覧は <Root>\控え に書く。外せなくても登録は外す（一覧からは Windows の「設定」で外せる）
+  if FileExists(ListMark) then begin
+    if RunPs(Root + '\入力の一覧.ps1', '-Remove', SW_HIDE) = 0 then
+      DeleteFile(ListMark)
+    else
+      MsgBox('Rittoku IME を入力の一覧から外せませんでした。Windows の「設定」の「時刻と言語」から外してください。', mbError, MB_OK);
+  end;
+  RunElevated(ExpandConstant('{sys}\regsvr32.exe'), '/u /s "' + Dll + '"');
+  if RegisteredDll <> '' then begin
+    MsgBox('IME の登録を外せなかったので、外すのをやめました（部品はそのまま残っています）。もう一度「アプリと機能」から外してください。', mbError, MB_OK);
+    Result := False;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Root: String;
+begin
+  if CurUninstallStep <> usUninstall then Exit;
+  Root := ExpandConstant('{commonpf64}\rittoku-ime');
+  RunPs(Root + '\外す.ps1', '', SW_HIDE);
+end;
