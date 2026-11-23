@@ -11,7 +11,7 @@ $la = Join-Path $env:LOCALAPPDATA "rittoku-ime"
 $ra = Join-Path $env:APPDATA "rittoku-ime"
 Add "時刻：$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
 Add "版：Program Files=$((Get-Content (Join-Path $pf '版.txt') -ErrorAction SilentlyContinue) -join '')・作者の置き場=$((Get-Content (Join-Path $la '版.txt') -ErrorAction SilentlyContinue) -join '')・前の版=$((Get-Content (Join-Path $pf '前の版\版.txt') -ErrorAction SilentlyContinue) -join '')"
-foreach ($f in "rittoku-ime-core.exe", "rittoku_ime_tsf.dll", "rittoku_ime_tsf_shim.dll", "setsuna-tsf-check.exe", "rittoku-ime-settings.exe", "onnxruntime.dll", "core.txt", "installed.toml") {
+foreach ($f in "rittoku-ime-core.exe", "rittoku_ime_tsf.dll", "rittoku_ime_tsf_shim.dll", "setsuna-tsf-check.exe", "rittoku-ime-settings.exe", "core.txt", "installed.toml") {
   $p = Join-Path $pf $f
   if (Test-Path -LiteralPath $p) { $i = Get-Item -LiteralPath $p; Add "PF $f`t$($i.Length)`t$((Get-FileHash -LiteralPath $p).Hash.Substring(0,12))" } else { Add "PF $f`tなし" }
 }

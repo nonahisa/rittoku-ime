@@ -10,7 +10,7 @@ param(
   # エンジンは main の core（core-on-0.3.0 を main へ入れた。Nandina の口 --corrector はここから）
   # （リポジトリの中の道。フォルダーの名前を替えても合う）
   [string]$Engine = (Join-Path (Split-Path -Parent $PSScriptRoot) "engine\target\release"),
-  [string]$Ort = "",
+  # ONNX Runtime は 0.8.0-beta.2 から配らない（使うのは zenz だけで、配る版は zenz なし）
   [string]$Mixed = "",
   # 札の置き場（配る置き場が決まったら、その Release の URL の頭）
   [string]$ReleaseBase = "",
@@ -21,7 +21,7 @@ param(
 $ErrorActionPreference = "Stop"
 function Say($s) { Write-Host $s }
 $versionFile = Join-Path (Split-Path -Parent $PSScriptRoot) "version.json"
-if (-not $Ort -or -not $Mixed) { Write-Host "-Ort に元の setsuna-ime 0.2.1 の配布の onnxruntime.dll、-Mixed に同じ配布の mixed のフォルダーを渡してください"; exit 1 }
+if (-not $Mixed) { Write-Host "-Mixed に元の setsuna-ime 0.2.1 の配布の mixed のフォルダーを渡してください"; exit 1 }
 $fileVersion = (Get-Content -LiteralPath $versionFile -Raw -Encoding UTF8 | ConvertFrom-Json).version
 if (-not $Version) { $Version = $fileVersion }
 elseif ($Version -ne $fileVersion) { Say "版が version.json（$fileVersion）と違います：$Version。先に version.json を直してください"; exit 1 }
@@ -43,7 +43,6 @@ $from = @{
   "rittoku-ime-settings.exe" = Join-Path $Frontend "rittoku-ime-settings.exe"
   "rittoku-ime-core.exe" = Join-Path $Engine "rittoku-ime-core.exe"
   "rittoku-ime-sakiyomi.exe" = Join-Path $Engine "rittoku-ime-sakiyomi.exe"
-  "onnxruntime.dll" = $Ort
 }
 foreach ($k in $from.Keys) {
   if (-not (Test-Path -LiteralPath $from[$k])) { Say "部品がありません：$($from[$k])"; exit 1 }

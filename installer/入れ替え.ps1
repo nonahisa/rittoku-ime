@@ -86,6 +86,13 @@ Say "    替えた部品：$($changed.Count) 個 $($changed -join '・')"
 # 0.7.4 までの改名した確かめの道具（シムに確かめる本体を読ませられなかった。共通.ps1 の CheckName）は消す
 $oldCheck = Join-Path $Root $script:OldCheckName
 if ((Test-Path -LiteralPath $oldCheck) -and $parts -notcontains $script:OldCheckName) { try { Remove-Item -LiteralPath $oldCheck -Force -ErrorAction Stop } catch {} }
+# 0.8.0-beta.2 から ONNX Runtime を配らない（使うのは zenz だけで、配る版は zenz なし）。前の版のインストーラーが置いたもの
+# （前の部品.txt にあるもの）だけを消す。動いているエンジンが読み込んでいて消せなければ、名前を変えて残す（次に起きたエンジンは読まない）
+$ort = Join-Path $Root "onnxruntime.dll"
+if ((Test-Path -LiteralPath $ort) -and $parts -notcontains "onnxruntime.dll" -and (Get-InstalledParts -Root $Root) -contains "onnxruntime.dll") {
+  try { Remove-Item -LiteralPath $ort -Force -ErrorAction Stop; Say "    使わなくなった onnxruntime.dll を消しました" }
+  catch { try { Rename-Item -LiteralPath $ort -NewName "onnxruntime.old-使わない.dll" -Force; Say "    使わなくなった onnxruntime.dll は使用中なので、名前を変えて残しました" } catch {} }
+}
 
 # フロントエンドが読む英日混在のモデル（mixed、約6MB）はインストーラーに入れてある。取り直せるものとして、外すときに消す
 $mixed = Join-Path $From "models\mixed"

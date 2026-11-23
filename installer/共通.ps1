@@ -221,7 +221,7 @@ function Get-ListModelConfig([string]$List, [string]$Root) {
   # 部品の道（0.7.0 から。部品が Program Files へ移ったので、設定もそこを指す）。一覧に書いたときだけ（前の版の一覧には無い）
   if ($cfg."lexicon.file") {
     $v["engine_exe"] = Join-Path $Root "rittoku-ime-core.exe"
-    $v["ort_dylib"] = Join-Path $Root "onnxruntime.dll"
+    # ort_dylib は 0.8.0-beta.2 から書かない（ONNX Runtime を配らない。エンジンは zenz があるときだけ探す）
     $v["frontend.mixed_model"] = Join-Path $Root "models\mixed"
     $v["lexicon.file"] = Join-Path (Join-Path $Root "models") ($cfg."lexicon.file" -replace '/', '\')
   }

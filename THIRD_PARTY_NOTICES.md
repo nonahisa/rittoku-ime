@@ -9,7 +9,6 @@ Rittoku IME のソースそのものの許諾は [LICENSE](LICENSE)（MIT）で�
 |---|---|---|
 | setsuna-ime（画面の側・設定のアプリ・シムの元。エンジンの土台の crate） | Rittoku IME の部品に組み込み | MIT（Copyright (c) 2026 esehehelp。全文は下） |
 | karukan-tsf・Mozc・Mozkey・azooKey・Unicode CLDR・vibrato ほか（setsuna-ime が使っているもの） | setsuna-ime と同じ | 元の setsuna-ime の THIRD_PARTY_NOTICES のとおり（下に写した） |
-| ONNX Runtime | インストーラーに同梱（onnxruntime.dll） | MIT（Microsoft） |
 | 英日混在のモデルのデータ（mixed） | インストーラーに同梱 | Open Data Commons Attribution License（ODC-By）v1.0（下の Mixed input model data） |
 | カタカナ英語の表（JMdict から作ったもの） | インストーラーに同梱（data\カタカナ英語.json） | CC BY-SA 4.0。JMdict（Electronic Dictionary Research and Development Group、http://www.edrdg.org/）から作った。この表はこのファイルと同じ CC BY-SA 4.0 で使えます |
 | 新字と旧字の組 | エンジンに組み込み | 常用漢字表（平成22年内閣告示第2号）から作った。告示は著作権の目的とならない |

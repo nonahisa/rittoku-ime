@@ -31,7 +31,8 @@ foreach ($p in Get-InstalledParts -Root $Root | Where-Object { Test-UnderRoot $_
   catch { Rename-Item -LiteralPath $f -NewName ([IO.Path]::GetFileNameWithoutExtension($p) + ".old-外した" + [IO.Path]::GetExtension($p)); $left += $p }
 }
 # シムが読む、中身の名前の本体と core.txt（0.6.0 から）
-Get-ChildItem -LiteralPath $Root -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $script:CorePattern -or $_.Name -eq "core.txt" } | ForEach-Object {
+# 0.8.0-beta.1 までが置いた ONNX Runtime（beta.2 からは配らない。上げたときに使用中で名前を変えて残したものも）
+Get-ChildItem -LiteralPath $Root -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $script:CorePattern -or $_.Name -eq "core.txt" -or $_.Name -in @("onnxruntime.dll", "onnxruntime.old-使わない.dll") } | ForEach-Object {
   try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch { $left += $_.Name }
 }
 foreach ($d in "前の版", "入れる途中", "更新", "data") {

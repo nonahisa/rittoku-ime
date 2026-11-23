@@ -39,7 +39,6 @@
 | Diphylleia-v1.0-flash | 変換のモデル（入れるときに取る） | Apache-2.0 |
 | Nandina-v1.0-tiny | 読みの直し役（入れるときに取る） | Apache-2.0 |
 | setsuna-ime-dict | 読みの辞書・解析器（入れるときに取る） | CC BY-SA 4.0 |
-| ONNX Runtime | モデルを動かす部品 | MIT |
 | 英日混在のモデルのデータ | 英字の混ざった入力 | ODC-By 1.0 |
 | JMdict（EDRDG） | カタカナ英語の表のもと | CC BY-SA 4.0 |
 | 常用漢字表 | 新字と旧字の組のもと | 告示（著作権の目的とならない） |
@@ -57,10 +56,10 @@ Rust（stable）と Inno Setup 6 を入れてから、次のように組みま�
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File installer\組む.ps1
-powershell -ExecutionPolicy Bypass -File installer\出す.ps1 -Ort <onnxruntime.dll> -Mixed <mixed のフォルダー>
+powershell -ExecutionPolicy Bypass -File installer\出す.ps1 -Mixed <mixed のフォルダー>
 ```
 
-`-Ort` と `-Mixed` には、元の setsuna-ime 0.2.1 の配布に入っている `onnxruntime.dll` と `mixed` のフォルダーを渡します。
+`-Mixed` には、元の setsuna-ime 0.2.1 の配布に入っている `mixed` のフォルダーを渡します。
 
 ## 許諾
 

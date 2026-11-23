@@ -172,11 +172,13 @@ pub fn load(a: &Args) -> Result<(Engine, String)> {
     let manifest = a.manifest.clone().unwrap_or_else(paths::aster);
     // 殻が解析器を指さないときも、この核の決まり（作品辞書の差し込みなど）に要るので読む
     let analyzer = a.analyzer.clone().unwrap_or_else(paths::analyzer);
-    let ort = pick_ort(a.ort_dylib.clone());
+    let zp = paths::zenz();
+    // ONNX Runtime を使うのは zenz だけ（変換と直し役は自前の計算）。zenz が無ければ探さず読まない（0.8.0-beta.2：配る物から onnxruntime.dll を外した）
+    let has_zenz_files = zp.as_ref().is_some_and(|z| z.join("packed.onnx").exists());
+    let ort = if has_zenz_files { pick_ort(a.ort_dylib.clone()) } else { PathBuf::new() };
     let base = Base::load_with_corrector(&ort, &manifest, Some(&analyzer), &a.knobs, a.corrector.as_deref(), a.corrector_threshold)
         .context("変換の核を読み込めない")?;
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let zp = paths::zenz();
     // IME の殻と使うときは、zenz のスレッドを4つまでにする（Aster と取り合うと遅くなる。測った）
     let zenz = match zp.clone().filter(|z| z.join("packed.onnx").exists()) { Some(z) => Some(Zenz::load(&z, threads.min(4))?), None => None };
     let cfg = &base.session.config;
