@@ -4,7 +4,11 @@
 
 小説を書く人のための日本語入力システム（IME）です。Windows で動きます。
 
-> **ベータ版です。** 入れたり外したりする前に、大事な文章は保存しておいてください。気づいたことは Issues へお寄せください。
+> **ベータ版です。** 入れたり外したりする前に、大事な文章は保存しておいてください。
+>
+> 使い方の質問は、コミュニティ（Discord）で受け付けています：https://discord.gg/6pcuUaCMax
+>
+> 不具合は [Issues](../../issues) へお寄せください。
 
 [setsuna-ime](https://github.com/esehehelp/setsuna-ime)（MIT）を元にしています。元の setsuna-ime と共通と思われる不具合は [docs/既知の不具合.md](docs/既知の不具合.md) にまとめています。
 
