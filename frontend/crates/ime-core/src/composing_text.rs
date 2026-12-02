@@ -311,6 +311,8 @@ pub struct ComposingText {
     /// ず and づ put as the mixed model's kana model reads them
     /// (`typo::voicing`): つずく reads つづく.
     voicing: bool,
+    /// rittoku: 再変換で渡した読み（`insert_reading`）。ず・づ の補正を当てない（かづの は かづの のまま）
+    given: bool,
 }
 
 /// Mixed Japanese / English input: the model splitting the typed text, what
@@ -456,7 +458,7 @@ impl ComposingText {
     /// sure (つずく), or the reading with them swapped where it reads better
     /// short of correcting it (きずく: 気づく). `None` for none.
     pub fn voicing_alt(&self) -> Option<String> {
-        let mixed = self.mixed.as_ref().filter(|_| self.voicing)?;
+        let mixed = self.mixed.as_ref().filter(|_| self.voicing && !self.given)?;
         let typed = self.convert_as_typed(&self.raw, true).text;
         let voiced = self.voiced(typed.clone());
         if voiced != typed {
@@ -482,7 +484,7 @@ impl ComposingText {
 
     /// `text` with ず and づ as the kana model reads them, when it does.
     fn voiced(&self, text: String) -> String {
-        match self.mixed.as_ref().filter(|_| self.voicing) {
+        match self.mixed.as_ref().filter(|_| self.voicing && !self.given) {
             Some(mixed) => {
                 crate::typo::voicing(&text, &mixed.model, crate::typo::VOICING_FIX).unwrap_or(text)
             }
@@ -526,6 +528,9 @@ impl ComposingText {
     /// was another reading, and its candidates, 今日はいい天気ですね.どこかに
     /// 行きませんか, came into the list after the first three).
     pub fn kana_reading(&self) -> String {
+        if self.given {
+            return self.raw.clone();
+        }
         let Some(mixed) = &self.mixed else {
             let converted = convert_raw(&self.raw, true);
             return converted.text + &converted.pending;
@@ -838,7 +843,15 @@ impl ComposingText {
         self.recompute(false);
     }
 
+    /// rittoku: 再変換の読みを、打つ字として丸ごと入れる（ず・づ の補正を当てない。`reset` まで）
+    pub fn insert_reading(&mut self, reading: &str) {
+        self.reset();
+        self.given = true;
+        self.flush_romaji_and_insert(reading);
+    }
+
     pub fn reset(&mut self) {
+        self.given = false;
         self.raw.clear();
         self.hiragana.clear();
         self.pending.clear();
@@ -902,6 +915,9 @@ impl ComposingText {
     /// would stay English when its letters are deleted down to romaji
     /// (`konnichiwq`, shown as English, then the q deleted).
     fn frozen(&self, raw: &str, flush_final_n: bool) -> Converted {
+        if let Some(given) = self.as_given(raw) {
+            return given;
+        }
         let Some(mixed) = &self.mixed else {
             return convert_raw(raw, flush_final_n);
         };
@@ -916,14 +932,43 @@ impl ComposingText {
 
     /// `raw` as shown: romaji as kana, or with a mixed model its spans, ず
     /// and づ as the kana model reads them (`voicing`).
+    /// While typing (`flush_final_n` false), a ず or づ last in the kana is
+    /// left as typed (`typo::voicing_while_typing`: きづ stays きづ).
     fn convert(&self, raw: &str, flush_final_n: bool) -> Converted {
         let mut converted = self.convert_as_typed(raw, flush_final_n);
-        converted.text = self.voiced(converted.text);
+        converted.text = if flush_final_n {
+            self.voiced(converted.text)
+        } else {
+            self.voiced_while_typing(converted.text)
+        };
         converted
+    }
+
+    /// rittoku: 再変換で渡した読み（`insert_reading`）は、ローマ字・英日混在として読み直さず、そのまま
+    /// （Rittoku が Ritとく にならない）
+    fn as_given(&self, raw: &str) -> Option<Converted> {
+        self.given.then(|| Converted {
+            text: raw.to_string(),
+            pending: String::new(),
+        })
+    }
+
+    /// `voiced`, a ず or づ last left as typed.
+    fn voiced_while_typing(&self, text: String) -> String {
+        match self.mixed.as_ref().filter(|_| self.voicing && !self.given) {
+            Some(mixed) => {
+                crate::typo::voicing_while_typing(&text, &mixed.model, crate::typo::VOICING_FIX)
+                    .unwrap_or(text)
+            }
+            None => text,
+        }
     }
 
     /// `convert` with ず and づ as typed.
     fn convert_as_typed(&self, raw: &str, flush_final_n: bool) -> Converted {
+        if let Some(given) = self.as_given(raw) {
+            return given;
+        }
         let Some(mixed) = &self.mixed else {
             return convert_raw(raw, flush_final_n);
         };

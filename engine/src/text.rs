@@ -110,6 +110,38 @@ pub fn substitute(cand_words: &[Word], reading: &str, terms: &[(String, String)]
     out
 }
 
+/// 候補の中の辞書の語を、全部いっしょに差し替えた候補（左から、いちばん長く合うものを先に、重ねずに）。
+/// `substitute` は語を1つずつ差し替えるので、1つの変換に辞書の語が2つあると、どちらか片方しか当たらなかった
+/// （紹介の動画の下稽古：「ときたあおいは、ほしよみいしをもった。」→「と北葵は、星読み石を持った。」）。
+/// 差し替えた所が無ければ None
+pub fn substitute_all(cand_words: &[Word], terms: &[(String, String)]) -> Option<String> {
+    let n = cand_words.len();
+    let (mut out, mut changed, mut i) = (String::new(), false, 0);
+    while i < n {
+        let mut acc = String::new();
+        let mut hit: Option<(usize, &str)> = None;
+        for j in i..n.min(i + 6) {
+            acc.push_str(&cand_words[j].r);
+            if let Some((w, _)) = terms.iter().find(|(_, r)| *r == acc) {
+                hit = Some((j, w.as_str()));
+            }
+        }
+        match hit {
+            Some((j, w)) => {
+                let surf: String = cand_words[i..=j].iter().map(|x| x.s.as_str()).collect();
+                changed |= surf != w;
+                out.push_str(w);
+                i = j + 1;
+            }
+            None => {
+                out.push_str(&cand_words[i].s);
+                i += 1;
+            }
+        }
+    }
+    changed.then_some(out)
+}
+
 /// 候補を語に切ったもので、語の境目から境目までの所が、もう辞書の語（表記と読み）と同じか
 pub fn has_term(cand_words: &[Word], terms: &[(String, String)]) -> bool {
     let n = cand_words.len();
@@ -131,6 +163,22 @@ mod tests {
         assert!(passes("剣を抜いた", "けんをぬいた"));
         assert!(!passes("わは", "わては"));
         assert!(passes("「魔法", "「まほう"));
+    }
+    #[test]
+    fn substitute_all_puts_every_term_in_one_candidate() {
+        let w = |s: &str, r: &str| Word { s: s.into(), r: r.into() };
+        let terms: Vec<(String, String)> = vec![("鴇田蒼".into(), "ときたあおい".into()), ("星読み石".into(), "ほしよみいし".into()), ("灯里".into(), "あかり".into()), ("九条灯里".into(), "くじょうあかり".into())];
+        // 名前は外れ、物の名前はもう合っている候補：両方そろった候補を作る
+        let c = [w("時田", "ときた"), w("葵", "あおい"), w("は", "は"), w("、", "、"), w("星読み石", "ほしよみいし"), w("を", "を"), w("持った", "もった")];
+        assert_eq!(substitute_all(&c, &terms).as_deref(), Some("鴇田蒼は、星読み石を持った"));
+        // いちばん長く合うもの（九条灯里）を先に。短い「灯里」で切らない
+        let c = [w("九条", "くじょう"), w("明かり", "あかり"), w("が", "が")];
+        assert_eq!(substitute_all(&c, &terms).as_deref(), Some("九条灯里が"));
+        // 全部もう合っていれば None
+        let c = [w("鴇田蒼", "ときたあおい"), w("と", "と"), w("星読み石", "ほしよみいし")];
+        assert_eq!(substitute_all(&c, &terms), None);
+        // 辞書の語が無ければ None
+        assert_eq!(substitute_all(&[w("雪", "ゆき")], &terms), None);
     }
     #[test]
     fn has_term_sees_a_span_already_spelled_like_the_term() {

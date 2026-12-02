@@ -190,8 +190,21 @@ pub fn shift_slips(typed: &str) -> Option<String> {
 /// kana model, by `margin` or more; `None` when none is. Only ず/づ: じ/ぢ
 /// would make 間近's まぢか まじか, as the kana model has it.
 pub fn voicing(kana: &str, lm: &MixedModel, margin: f64) -> Option<String> {
+    voicing_from(kana, lm, margin, false)
+}
+
+/// `voicing` while the reading is still typed: a ず or づ last is left as
+/// typed, as the next kana decides it (きづ is きづく's, not 傷; 作者の知らせ
+/// 答えは打っている途中だけ止める).
+/// Done typing, `voicing` puts it right (みづ is みず).
+pub fn voicing_while_typing(kana: &str, lm: &MixedModel, margin: f64) -> Option<String> {
+    voicing_from(kana, lm, margin, true)
+}
+
+fn voicing_from(kana: &str, lm: &MixedModel, margin: f64, keep_last: bool) -> Option<String> {
     let mut chars: Vec<char> = kana.chars().collect();
-    let at: Vec<usize> = (0..chars.len())
+    let end = chars.len() - usize::from(keep_last && !chars.is_empty());
+    let at: Vec<usize> = (0..end)
         .filter(|&i| matches!(chars[i], 'ず' | 'づ'))
         .collect();
     if at.is_empty() {
@@ -318,6 +331,52 @@ mod tests {
         ] {
             assert_eq!(shift_slips(typed), None, "{typed}");
         }
+    }
+
+    #[test]
+    fn a_zu_or_du_last_while_typing_is_left_as_typed() {
+        // 作者の知らせ：du で「づ」が「ず」になる。打っている
+        // 途中の終わりの ず・づ には当てない
+        let m = lm();
+        for w in [
+            "きづく",
+            "きづいた",
+            "ちかづく",
+            "ちかづけて",
+            "つづく",
+            "つづけて",
+            "もとづく",
+            "かたづける",
+            "こづつみ",
+            "いなづま",
+            "みかづき",
+            "おこづかい",
+            "わかりづらい",
+            "つまずく",
+            "わずか",
+            "すこしずつ",
+            "ずっと",
+            "みず",
+            "きずな",
+        ] {
+            let cs: Vec<char> = w.chars().collect();
+            for n in 1..=cs.len() {
+                let p: String = cs[..n].iter().collect();
+                assert_eq!(voicing_while_typing(&p, &m, VOICING_FIX), None, "{w}: {p}");
+            }
+        }
+        assert_eq!(voicing_while_typing("づ", &m, VOICING_FIX), None);
+        // 終わりでない所は今までどおり
+        assert_eq!(
+            voicing_while_typing("つずく", &m, VOICING_FIX).as_deref(),
+            Some("つづく")
+        );
+        assert_eq!(
+            voicing_while_typing("おとづれ", &m, VOICING_FIX).as_deref(),
+            Some("おとずれ")
+        );
+        // 打ち終えたら終わりにも当てる：みづ は みず
+        assert_eq!(voicing("みづ", &m, VOICING_FIX).as_deref(), Some("みず"));
     }
 
     #[test]

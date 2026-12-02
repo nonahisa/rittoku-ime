@@ -290,7 +290,7 @@ impl crate::sakiyomi::SakiyomiClient for MockSaki {
     fn take_latest(&self) -> Option<crate::sakiyomi::SakiAnswer> {
         self.next.borrow_mut().take()
     }
-    fn warm(&self) {
+    fn wake(&self) {
         self.warmed.set(self.warmed.get() + 1);
     }
 }
@@ -400,17 +400,18 @@ fn tab_moves_into_the_lookahead_only_while_it_is_shown() {
 
 /// 六徳 IME：先回り。エンジンの答えから 0.3秒（待つ間がそれより短ければ待つ間）で裏で頼み、
 /// 答えは手が止まって待つ間が過ぎたときに出す（先に着いても待つ間までは出さない）。打てば、持っている答えも捨てる。
-/// 係を置いたとき、先読みが入っていれば1回温める
+/// 係は置いただけでは起こさず、打ったとき（先読みが入っているときだけ）に起こす
 #[test]
 fn lookahead_is_asked_ahead_and_shown_when_the_pause_is_reached() {
     let (mut bridge, mock) = bridge_with_mock();
     bridge.cfg.live_conversion = false;
     let saki = MockSaki::default();
     bridge.set_sakiyomi(Some(Box::new(saki.clone())));
-    assert_eq!(saki.warmed.get(), 1, "置いたときに温める");
+    assert_eq!(saki.warmed.get(), 0, "置いただけでは係を起こさない（2026-11-30 作者の選び B）");
     type_str(&mut bridge, "kasano");
     mock.set_result("かさの", &["傘の"]);
     bridge.apply_async_result();
+    assert!(saki.warmed.get() >= 1, "打ったときに起こす");
     let ask_in = bridge.saki.as_ref().expect("頼む時").until.saturating_duration_since(Instant::now());
     let show_in = bridge.saki_show_at.expect("出す時").saturating_duration_since(Instant::now());
     assert!(ask_in <= Duration::from_millis(300), "先回りで頼む：{ask_in:?}");
@@ -438,11 +439,14 @@ fn lookahead_is_asked_ahead_and_shown_when_the_pause_is_reached() {
     type_str(&mut bridge, "ta");
     bridge.saki_show_at = Some(Instant::now());
     assert_eq!(lookahead(&bridge.tick()), None, "打ったあとは、持っていた答えを出さない");
-    // 切なら温めない
-    let (mut bridge, _mock) = bridge_with_mock();
+    // 切なら打っても起こさない
+    let (mut bridge, mock) = bridge_with_mock();
     let off = MockSaki::default();
     off.off.set(true);
     bridge.set_sakiyomi(Some(Box::new(off.clone())));
+    type_str(&mut bridge, "kasano");
+    mock.set_result("かさの", &["傘の"]);
+    bridge.apply_async_result();
     assert_eq!(off.warmed.get(), 0);
 }
 

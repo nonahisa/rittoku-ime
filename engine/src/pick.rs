@@ -139,6 +139,21 @@ fn at_of(v: &Value) -> Option<DateTime<FixedOffset>> {
     DateTime::parse_from_rfc3339(v.get("at")?.as_str()?).ok()
 }
 /// 比べるための形：英字は小文字に、全角の英数字・記号は半角に
+/// 決まりの `title`：無い・空なら、どの題名でも合う。1つの字なら、それが題名に入っているとき。字の並び（["カクヨム", "編集"]）なら、全部が入っているとき
+/// （投稿サイトの本文のページと感想のページを、サイトの名前と言葉の両方で見分けるため）
+fn title_matches(rule: Option<&Value>, folded_title: &str) -> bool {
+    let has = |t: &str| {
+        let t = fold(t);
+        t.is_empty() || folded_title.contains(&t)
+    };
+    match rule {
+        None | Some(Value::Null) => true,
+        Some(Value::String(t)) => has(t),
+        Some(Value::Array(ts)) => ts.iter().all(|t| t.as_str().is_some_and(has)),
+        Some(_) => false,
+    }
+}
+
 pub fn fold(s: &str) -> String {
     s.chars()
         .map(|c| match c {
@@ -319,6 +334,29 @@ impl Picker {
         None
     }
 
+    /// 窓の題名（そろえた形）に名前（題・フォルダーの名前）が入っている作品。いくつも入っていれば、長い名前のもの。名前は2字から
+    fn find_work_in_title(&mut self, folded_title: &str) -> Option<WorkRef> {
+        if folded_title.is_empty() {
+            return None;
+        }
+        let mut files = vec!["integration-works.json".to_string()];
+        files.extend(self.links().into_iter().skip(1).map(|(id, _, _)| format!("{LINK_DIR}/{id}/works.json")));
+        let mut best: Option<(usize, WorkRef)> = None;
+        for f in files {
+            let Some(v) = self.read(&f) else { continue };
+            for w in v.get("works").and_then(Value::as_array).into_iter().flatten().filter_map(work_of) {
+                let names = [Some(w.title.clone()), w.dir.as_ref().and_then(|d| d.file_name()).map(|f| f.to_string_lossy().to_string())];
+                for n in names.into_iter().flatten().map(|n| fold(&n)) {
+                    let len = n.chars().count();
+                    if len >= 2 && folded_title.contains(&n) && best.as_ref().is_none_or(|b| len > b.0) {
+                        best = Some((len, w.clone()));
+                    }
+                }
+            }
+        }
+        best.map(|b| b.1)
+    }
+
     /// 最近 IME で打ったアプリ（名前と日付だけ）。日付が替わったか新しいアプリのときだけ書く
     fn note_app(&mut self, app: &str) {
         if !self.typed_loaded {
@@ -385,10 +423,7 @@ impl Picker {
         let fa = fold(app);
         let ft = title.map(fold).unwrap_or_default();
         let rule = rules.as_ref().and_then(|r| r.get("rules")?.as_array().cloned()).unwrap_or_default().into_iter().find(|r| {
-            fold(&str_of(r, "app")) == fa && {
-                let t = fold(&str_of(r, "title"));
-                t.is_empty() || ft.contains(&t)
-            }
+            fold(&str_of(r, "app")) == fa && title_matches(r.get("title"), &ft)
         });
         let default = rules.as_ref().map(|r| str_of(r, "default")).filter(|d| !d.is_empty()).unwrap_or_else(|| "app".into());
         let use_ = match &rule {
@@ -408,6 +443,11 @@ impl Picker {
                 None => last_or_app(last),
             },
             "last" => last_or_app(last),
+            // 窓の題名に入っている作品の名前で当てる（投稿サイトの本文のページ。作者の頼み、母艦経由）。当たらなければ最後の作品
+            "titled" => match self.find_work_in_title(&ft) {
+                Some(w) => Pick::of(w, "題名の作品"),
+                None => last_or_app(last),
+            },
             "work" => {
                 let uid = rule.as_ref().map(|r| str_of(r, "workUid")).unwrap_or_default();
                 match self.find_work(Some(&uid), None) {
@@ -587,6 +627,44 @@ mod tests {
         assert!(p.granted("com.example.editor", "commit") && !p.granted("com.example.other", "commit") && !p.granted("com.example.missing", "commit"));
         fs::write(dir.join("連携").join("許す.json"), r#"{"v":2,"grants":{"com.example.editor":["commit"]}}"#).unwrap();
         assert!(p.commit_targets("Editor.exe").is_empty(), "v が 1 でない許す.json は読まない");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 投稿サイト：題名の言葉をいくつも求める決まりと、
+    /// 題名に入っている作品の名前で当てる `titled`。題名の字はどこにも書かない
+    #[test]
+    fn a_posting_site_page_picks_by_its_title() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("novel-ime-test-titled-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("NOVEL_IME_STATE", dir.join("state.json"));
+        fs::write(dir.join("integration-works.json"), json!({"v": 1, "works": [
+            {"workUid": "u1", "title": "星の海", "workDir": "C:/n/星の海"},
+            {"workUid": "u2", "title": "星の海の果て", "workDir": "C:/n/hate"},
+            {"workUid": "u3", "title": "灯", "workDir": "C:/n/akari-dir"}]}).to_string()).unwrap();
+        fs::write(dir.join("last-integration-work.json"), json!({"v": 1, "workUid": "u3", "title": "灯", "workDir": "C:/n/akari-dir"}).to_string()).unwrap();
+        fs::write(dir.join("app-dictionaries.json"), json!({"v": 1, "default": "app", "rules": [
+            {"app": "chrome.exe", "title": ["カクヨム", "感想"], "use": "app"},
+            {"app": "chrome.exe", "title": ["カクヨム", "編集"], "use": "titled"},
+            {"app": "chrome.exe", "title": "小説家になろう", "use": "titled"}]}).to_string()).unwrap();
+        let mut p = Picker::default();
+        let uid = |p: &mut Picker, t: &str| {
+            let k = p.decide(Some("chrome.exe"), Some(t), "", "");
+            (k.work.map(|w| w.uid), k.why)
+        };
+        assert_eq!(uid(&mut p, "星の海の果て - 第3話を編集 - カクヨム"), (Some("u2".into()), "題名の作品"), "長い名前を先に");
+        assert_eq!(uid(&mut p, "星の海 - エピソードを編集 - カクヨム"), (Some("u1".into()), "題名の作品"));
+        // 感想のページ：作品の語は出さない（そのアプリの学習）
+        assert_eq!(uid(&mut p, "星の海への感想 - カクヨム").0, None);
+        // 言葉が片方だけ（サイトの名前だけ）：決まりに合わない、既定の app
+        assert_eq!(uid(&mut p, "星の海 - カクヨム").0, None);
+        // 題名に作品の名前が無い：最後の作品
+        assert_eq!(uid(&mut p, "新しいエピソード - 編集 - カクヨム"), (Some("u3".into()), "最後の作品"));
+        // 1字の名前（灯）は題名から当てない
+        assert_eq!(uid(&mut p, "灯 - 小説家になろう"), (Some("u3".into()), "最後の作品"));
+        // フォルダーの名前でも当たる
+        assert_eq!(uid(&mut p, "akari-dir 小説家になろう").0, Some("u3".into()));
         let _ = fs::remove_dir_all(&dir);
     }
 }

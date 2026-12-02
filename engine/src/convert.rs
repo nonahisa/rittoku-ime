@@ -528,6 +528,15 @@ impl Core {
             if any_in(reading, &terms) && !cands.is_empty() {
                 let top3 = cut(&cands, 0, 3);
                 for (c, ws) in top3.iter().zip(self.analyze_many(&top3)) {
+                    // 辞書の語を全部いっしょに差し替えた候補を、いちばん先に（1つの変換に語が2つあると、1つずつの差し替えでは片方しか当たらない。
+                    // 上の候補が片方だけもう合っていると、その候補が先に出て、もう片方が外れたままだった）
+                    if let Some(v) = crate::text::substitute_all(&ws, &terms) {
+                        if !head.contains(&v) {
+                            let tag = if q.dialogue && sp.iter().any(|(x, _)| v.contains(x.as_str())) { "作品辞書（台詞）" } else { "作品辞書" };
+                            src.insert(v.clone(), tag.into());
+                            head.push(v);
+                        }
+                    }
                     // 上の候補がもう作品辞書の語の書き方なら、その候補を先に（下の候補を差し替えたものが、その上へ出ないように）
                     if keep && has_term(&ws, &terms) && !head.contains(c) {
                         src.insert(c.clone(), "作品辞書".into());

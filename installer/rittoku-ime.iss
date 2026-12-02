@@ -48,6 +48,8 @@ Uninstallable=not IsTrial
 CreateUninstallRegKey=not IsTrial
 UninstallDisplayName=Rittoku IME
 UninstallDisplayIcon={commonpf64}\rittoku-ime\rittoku-ime-settings.exe
+; インストーラーの印（作者が選んだ「あ」の札。正は 試作\アイコン。設定のアプリの exe にも同じ印が入り、「アプリと機能」とスタートメニューはそれを使う）
+SetupIconFile={#SourcePath}..\アイコン\rittoku-ime.ico
 OutputBaseFilename=Rittoku-IME-Setup-{#RVer}
 Compression=lzma2
 SolidCompression=yes
@@ -60,11 +62,13 @@ Name: "ja"; MessagesFile: "compiler:Languages\Japanese.isl"
 
 [Files]
 Source: "{#Payload}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
+; 言語の一覧（Win＋Space）の印。下の 3c が部品の置き場へ写す（部品ではないので、前の版へ戻しても残る）
+Source: "{#SourcePath}..\アイコン\rittoku-ime.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\Rittoku IME\Rittoku IME 設定"; Filename: "{commonpf64}\rittoku-ime\rittoku-ime-settings.exe"; Check: not IsTrial
 ; 前の版へ戻すは Program Files に書くので、管理者として開く（［はい］が出る）
-Name: "{userprograms}\Rittoku IME\前の版へ戻す"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File ""{commonpf64}\rittoku-ime\前の版へ戻す.ps1""'"""; Check: not IsTrial
+Name: "{userprograms}\Rittoku IME\前の版へ戻す"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File ""{commonpf64}\rittoku-ime\前の版へ戻す.ps1""'"""; IconFilename: "{commonpf64}\rittoku-ime\rittoku-ime-settings.exe"; Check: not IsTrial
 
 [Code]
 // 試し：/RITTOKUTRIAL=<置き場> を付けて開くと、<置き場>\root と <置き場>\roaming へ入れる（台本に -Trial を付け、本物の置き場を断らせる）。
@@ -154,9 +158,15 @@ begin
   Result := ExpandConstant('{localappdata}\rittoku-ime\控え\学習を振り分けた.txt');
 end;
 
+// IME のプロファイル（言語の一覧の名前と印。tsf-reg の IME の CLSID と profile。TSF がプロファイルを置く鍵の形は実機で確かめる）
+function ProfileKey: String;
+begin
+  Result := 'SOFTWARE\Microsoft\CTF\TIP\{C3F4DFA2-6E28-4AA0-9DAA-407B575EF52D}\LanguageProfile\0x00000411\{ACEB29C0-964E-4FF1-8BDC-B507AAB78873}';
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  Root, Dll, Args: String;
+  Root, Dll, Args, Icon, Cur: String;
   CoreName: AnsiString;
   Code, Show: Integer;
 begin
@@ -215,6 +225,23 @@ begin
       if (CoreName = '') or not Exec(Root + '\setsuna-tsf-check.exe', Trim(CoreName), Root, SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then begin
         MsgBox('新しい仕組み（シム）で IME が起きませんでした。前と同じ形（本体の DLL を直に登録）にします。', mbError, MB_OK);
         RunElevated(ExpandConstant('{sys}\regsvr32.exe'), '/s "' + Root + '\rittoku_ime_tsf.dll"');
+      end;
+    end;
+  end;
+  // 3c. 言語の一覧（Win＋Space）の印。シムの登録（regsvr32 → RegisterProfile）は印なしで書くので、
+  //     登録のあとに、プロファイルの IconFile がこの印のファイルでなければ、IconFile と IconIndex の2つの値だけを書く
+  //     （名前・有効・既定には触れない。windows-rs の ITfInputProcessorProfiles には印だけを書く口が無く、AddLanguageProfile・RegisterProfile は名前も書き直す）。
+  //     プロファイルの鍵が無ければ書かない（鍵を新しく作らない）。インストーラーはもう管理者として動いているので、確認は出ない。
+  //     書けなくても止めない（一覧の印が出ないだけ）。印のファイルは部品ではないので、前の版へ戻しても残り、外すと消える（外す.ps1）
+  if IsTrial then
+    TrialNote('言語の一覧の印：試しなので書かない')
+  else if (RegisteredDll <> '') and RegValueExists(HKLM64, ProfileKey, 'Description') then begin
+    Icon := Root + '\rittoku-ime.ico';
+    if CopyFile(ExpandConstant('{app}\rittoku-ime.ico'), Icon, False) then begin
+      if not RegQueryStringValue(HKLM64, ProfileKey, 'IconFile', Cur) then Cur := '';
+      if CompareText(Cur, Icon) <> 0 then begin
+        RegWriteStringValue(HKLM64, ProfileKey, 'IconFile', Icon);
+        RegWriteDWordValue(HKLM64, ProfileKey, 'IconIndex', 0);
       end;
     end;
   end;

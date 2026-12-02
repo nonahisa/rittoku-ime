@@ -114,7 +114,7 @@ fn dictionary(action: &str, message: &Value) -> Value {
             let (entries, skipped) = user_dict::parse(message["text"].as_str().unwrap_or_default());
             let status = if skipped.is_empty() {
                 format!(
-                    "{} 件の単語を読み込みました。「辞書を保存」を押すと反映されます。",
+                    "{} 件の単語を読み込みました。［辞書保存］を押すと反映されます。",
                     entries.len()
                 )
             } else {

@@ -182,6 +182,17 @@ impl SetsunaTextService_Impl {
             return Ok(FALSE);
         }
 
+        // rittoku: 字を選んで変換キー：再変換（OnTestKeyDown と同じ見分け）
+        if vk == VK_CONVERT {
+            if let Some(context) = pic {
+                if let Some(sel) = self.reconvert_wanted(context, vk) {
+                    // 変換キーは先にメニュー（再変換・単語を登録・この文を学習）
+                    return self.reconvert_menu(context, sel);
+                }
+            }
+            return Ok(FALSE);
+        }
+
         if ctrl_down() || alt_down() || win_down() {
             return Ok(FALSE);
         }
@@ -253,12 +264,14 @@ impl SetsunaTextService_Impl {
 
         let outcome = {
             let mut inner = self.inner.borrow_mut();
+            // rittoku: 変換キーのメニューのあいだのキー（ほかの handle_* より先）
+            let menu = inner.engine.reconversion_menu_key(&kind);
             // 六徳 IME：先読みの行が出ている間は、Tab・Shift+Tab・Enter・Escape のキーを先に先読みへ渡す（ほかのキーは先読みを消してから）
-            let cleared = match inner.engine.lookahead_key(&kind) {
+            let cleared = if let Some(o) = menu { Some(Ok(o)) } else { match inner.engine.lookahead_key(&kind) {
                 Ok(outcome) => Some(Ok(outcome)),
                 Err(clear) if clear.is_empty() => None,
                 Err(clear) => Some(Err(clear)),
-            };
+            } };
             let (handled, clear) = match cleared {
                 Some(Ok(o)) => (Some(o), Vec::new()),
                 Some(Err(c)) => (None, c),
@@ -315,6 +328,7 @@ impl SetsunaTextService_Impl {
 
         if let Some(context) = pic {
             apply_actions(self, context, outcome.actions)?;
+            self.run_menu_request();
             setsuna_core::diagnostics::log("OnKeyDown consumed with context");
             return Ok(TRUE);
         }
@@ -330,6 +344,10 @@ impl SetsunaTextService_Impl {
         }
         if self.ctrl_conversion(vk).is_some() || self.ctrl_forget(vk) || self.commit_then_pass(vk) {
             return true;
+        }
+        // rittoku: 字を選んで変換キー：再変換（key_down と同じ見分け）
+        if vk == VK_CONVERT {
+            return pic.is_some_and(|c| self.reconvert_wanted(c, vk).is_some());
         }
         // Ctrl/Alt/Win never consumed — preserves Ctrl+C, Alt+Tab, Win shortcuts.
         if ctrl_down() || alt_down() || win_down() {
@@ -616,6 +634,18 @@ pub(crate) fn apply_actions(
     context: &ITfContext,
     actions: Vec<Action>,
 ) -> Result<()> {
+    // rittoku: 再変換の元の字の守り（確定せずに終わる動きを、元の字の確定に替える）と、選んだ範囲
+    let (actions, restore, start_range) = match service.inner.try_borrow_mut() {
+        Ok(mut inner) => {
+            let (actions, restore) = inner.engine.guard_reconversion_for_frontend(actions);
+            let start_range = inner.reconvert_range.take();
+            if restore {
+                setsuna_core::diagnostics::log("reconvert: original restored");
+            }
+            (actions, restore, start_range)
+        }
+        Err(_) => (actions, false, None),
+    };
     setsuna_core::diagnostics::log(format!("apply_actions n={}", actions.len()));
     // 出す候補の窓の並びも書く（どの道で開いても。殻の合図.ps1 の lastCandidates が読む）
     for line in shown_candidates_lines(&actions, setsuna_core::diagnostics::log_typed_text()) {
@@ -706,7 +736,7 @@ pub(crate) fn apply_actions(
     // the same one next time
     let mut rendered = true;
     if !edit_actions.is_empty() {
-        let session = ActionEditSession::new(
+        let mut session = ActionEditSession::new(
             context.clone(),
             edit_actions,
             composition_cell.clone(),
@@ -715,6 +745,8 @@ pub(crate) fn apply_actions(
             atom_converted,
             caret,
         );
+        session.start_range = start_range;
+        session.restore = restore;
         let failed = session.panicked.clone();
         let pair_caret = session.pair_caret.clone();
         let pair_arrows = session.pair_arrows.clone();
@@ -1260,3 +1292,7 @@ fn tail_newline_text() -> Option<&'static str> {
 mod rittoku;
 #[allow(unused_imports)]
 pub use rittoku::*;
+// rittoku: 再変換の入口（変換キー）
+mod reconvert;
+#[allow(unused_imports)]
+pub(crate) use reconvert::*;

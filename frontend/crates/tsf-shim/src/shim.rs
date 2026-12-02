@@ -479,6 +479,17 @@ impl ShimTip_Impl {
             .cast::<ITfSource>()
             .and_then(|s| unsafe { s.AdviseSink(&ITfThreadMgrEventSink::IID, &sink) })
             .ok();
+        // rittoku: 再変換などの口（ITfFunctionProvider）を、殻自身を提供者として TSF に知らせる。本体を入れ替えても
+        // TSF が指すのは殻のままで、頼みは GetFunction のたびに今の本体へ取り次ぐ
+        // 渡すのは ITfFunctionProvider の口の指し先そのもの（cast::<IUnknown>() の別の入口を渡すと、TSF がそこを
+        // 提供者として呼んだときに中身の違う所へ飛ぶ。beta.3 のメモ帳の Win＋/ の落ち）
+        let provider: Result<ITfFunctionProvider> = unsafe { self.cast() };
+        let advised = thread_mgr.cast::<ITfSourceSingle>().and_then(|s| unsafe {
+            s.AdviseSingleSink(tid, &ITfFunctionProvider::IID, &provider?)
+        });
+        if let Err(e) = &advised {
+            log(format!("function provider not advised: {}", e.message()));
+        }
         let hwnd = {
             let held = self.state.borrow().hwnd;
             if held.0.is_null() {
@@ -537,6 +548,12 @@ impl ShimTip_Impl {
         {
             if let Ok(source) = thread_mgr.cast::<ITfSource>() {
                 let _ = unsafe { source.UnadviseSink(*cookie) };
+            }
+        }
+        // rittoku: 再変換などの口の知らせを外す
+        if let Some(Active { thread_mgr, tid, .. }) = &active {
+            if let Ok(source) = thread_mgr.cast::<ITfSourceSingle>() {
+                let _ = unsafe { source.UnadviseSingleSink(*tid, &ITfFunctionProvider::IID) };
             }
         }
         log(if swapping {

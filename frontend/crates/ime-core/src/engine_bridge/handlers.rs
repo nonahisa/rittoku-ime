@@ -371,9 +371,11 @@ impl EngineBridge {
         // Mixed input: Space after an English word, or a lone `i` (`i
         // think`), types a space (`Hello world`); Space again, or after
         // Japanese, converts.
+        // rittoku: 再変換のあいだは、英字の読み（OK）でも空白を打たずに変換する
         if self.composing.is_mixed()
             && matches!(self.phase, Phase::Composing { .. })
             && self.composing.cursor_at_end()
+            && !self.is_reconverting()
         {
             if self.composing.ends_with_space() {
                 self.composing.trim_end_spaces();
@@ -576,6 +578,16 @@ impl EngineBridge {
     }
 
     fn commit_composition(&mut self, wait: bool) -> KeyOutcome {
+        // rittoku: 変換キーのメニューのあいだの確定（IME のオフ・執筆の道具のキー）は、メニューを閉じて元の字を戻す
+        if let Some(out) = self.close_menu_if_open() {
+            return out;
+        }
+        // rittoku: 再変換のあいだのフォーカスの外れ・切り替えは、元の字を戻す
+        if !wait {
+            if let Some(out) = self.flush_reconversion() {
+                return out;
+            }
+        }
         self.ctx.passing = false;
         // mixed input reading the whole otherwise once typing is done
         // (げんだいぶんめいok: お and a pending k while typed, ok when done):
@@ -681,6 +693,10 @@ impl EngineBridge {
     /// typed, and Escape on the kana clears the composition. Without it the
     /// window goes back to the live conversion, and Escape there clears.
     pub fn handle_escape(&mut self) -> KeyOutcome {
+        // rittoku: 再変換の Escape は、読みに戻さず元の字を戻す
+        if let Some(out) = self.flush_reconversion() {
+            return out;
+        }
         self.ctx.passing = false;
         match &self.phase {
             Phase::Empty => not_consumed(),
@@ -865,6 +881,10 @@ impl EngineBridge {
     /// it, Space converts the reading as usual, Escape / Backspace go back
     /// to typing.
     pub fn handle_convert_to(&mut self, form: Form) -> KeyOutcome {
+        // rittoku: 変換キーのメニューのあいだの F6〜F10・Ctrl+U など：メニューを閉じて元の字を戻す
+        if let Some(out) = self.close_menu_if_open() {
+            return out;
+        }
         let mut actions = Vec::new();
         match &self.phase {
             Phase::Empty => return not_consumed(),
@@ -1288,12 +1308,19 @@ impl EngineBridge {
         if self.ctx.private_field {
             return;
         }
+        // rittoku: 字のままの読みの再変換は、予測・確定の知らせ・組に書かない
+        if self.reconversion_unrecorded() {
+            self.ctx.last_commit = text.to_string();
+            return;
+        }
         self.tell_commit(reading, text);
         // 六徳 IME：鍵や URL のような字は予測にも書かない
         if crate::privacy::is_sensitive(text) || crate::privacy::is_sensitive(reading) {
             self.ctx.last_commit = text.to_string();
             return;
         }
+        // rittoku: 再変換の読みに、確定した字と読みの組を覚える（メモリーだけ）
+        self.remember_pair(reading, text);
         if let Some(p) = self.predictor.as_ref() {
             if let Err(e) = p.borrow_mut().record(reading, text, &self.ctx.last_commit) {
                 tracing::warn!("prediction record failed: {e}");
@@ -1369,8 +1396,11 @@ impl EngineBridge {
         // 六徳 IME：鍵や URL・パスワードを告げる語のような字は学習に書かない（学習は辞書チューニングで外の AI へ渡ることがある）
         // 0.3.0 から：読みが作った日付・時刻（日ごとに替わる）も書かない
         let sensitive = crate::privacy::is_sensitive(&text);
+        // rittoku: 字のままの読みの再変換は学習に書かない
+        let unrecorded = self.reconversion_unrecorded();
         let learn = learn.filter(|(reading, _)| {
             !self.ctx.private_field
+                && !unrecorded
                 && prediction.is_none()
                 && !sensitive
                 && !crate::privacy::is_sensitive(reading)

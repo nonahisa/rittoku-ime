@@ -6,9 +6,9 @@
 //! - Release に添えた更新の札 `update.json` を取り、その SHA-256 が Release ノートの末尾の `SHA-256：…` と同じかを照らす
 //! - 札の Ed25519 の署名（Release に添えた `update.json.sig`、16進 128 字）を、下に埋めた公開鍵で照らす。無い・合わなければ止める
 //!   （(b)：ベータの最初の版から署名する。秘密の側は作者の PC だけ）
-//! - 確かめるのは、設定のアプリを開いたとき（前の確かめから1日たっていれば）と、作者が［今すぐ確かめる］を押したときだけ。
+//! - 確かめるのは、設定のアプリを開いたとき（前の確かめから1日たっていれば）と、作者が［更新確認］を押したときだけ。
 //!   送るのは GitHub への GET だけ（作品・学習・設定・機械の名前は送らない）。設定で切れる
-//! - 入れ替えは作者が［入れる］を押したときだけ。インストーラーを取ってきて SHA-256 と大きさを照らし、合えば動かす
+//! - 入れ替えは作者が［導入］を押したときだけ。インストーラーを取ってきて SHA-256 と大きさを照らし、合えば動かす
 //! - 落ちたら（つながらない・形が違う）決めつけずに、次の確かめまで黙る。作者が押したときだけ、理由を1行と次の一手を出す
 //!
 //! 置き場：エンジンの置き場（`ime_dirs()` の先。試しは `RITTOKU_STATE_DIR`）の `更新.json`（設定と、前の確かめ・飛ばす版）と
@@ -307,7 +307,7 @@ fn check(root: &Path, force: bool) -> Value {
             msg
         }
         // 決めつけない：次の確かめまで黙る。押したときだけ理由を1行
-        Err(e) => force.then(|| format!("{e}。時間をおいて［今すぐ確かめる］を押してください")),
+        Err(e) => force.then(|| format!("{e}。時間をおいて［更新確認］を押してください")),
     };
     let _ = store(root, &st);
     state(root, &st, if force { status } else { None })
@@ -362,7 +362,7 @@ fn roll_back(root: &Path) -> Result<(), String> {
 }
 
 /// 画面からの頼み：`update_load`（開いたとき。1日たっていれば確かめる）・`update_check`（今すぐ）・`update_save`（入れる／切る）・
-/// `update_skip`（この版は飛ばす）・`update_install`（取ってきて照らし、インストーラーを動かす）・`update_back`（前の版へ戻す）。
+/// `update_skip`（この版をスキップ）・`update_install`（取ってきて照らし、インストーラーを動かす）・`update_back`（前の版へ戻す）。
 /// 通信が要るものは別のスレッドで行い、`proxy` で返す
 pub fn handle(root: Option<PathBuf>, action: &str, message: &Value, proxy: &tao::event_loop::EventLoopProxy<crate::UserEvent>) -> Option<Value> {
     let Some(root) = root else {

@@ -1,0 +1,2 @@
+// Rittoku IME：設定のアプリの exe の印（build.rs が rc.exe で .res にしてつなぐ。正は dev の 試作/アイコン）
+1 ICON "rittoku-ime.ico"

@@ -3535,6 +3535,67 @@ fn zu_for_du_converts_as_du_and_the_reading_typed_comes_too() {
 }
 
 #[test]
+fn du_typed_last_stays_du_while_typing() {
+    // 作者の知らせ：du で「づ」が「ず」になる。打っている途中
+    // の終わりの ず・づ には補正を当てない。打ち終えた
+    // 読みは今までどおり（みづ は みず）
+    for (typed, shown_kana) in [
+        ("kidu", "きづ"),
+        ("tikadu", "ちかづ"),
+        ("motodu", "もとづ"),
+        ("kidukudu", "きづくづ"),
+    ] {
+        let (mut bridge, mock) = voicing_bridge();
+        bridge.cfg.live_conversion = true;
+        for c in typed.chars() {
+            bridge.handle_char(c);
+            let p = bridge.composing.preedit();
+            assert!(!p.contains('ず'), "{typed}: {p}");
+            for r in mock.dispatched_readings() {
+                assert!(!r.contains('ず'), "{typed}: {r}");
+            }
+        }
+        assert_eq!(bridge.composing.preedit(), shown_kana, "{typed}");
+    }
+    // 次のかなが来れば 気づく のまま
+    let (mut bridge, mock) = voicing_bridge();
+    bridge.cfg.live_conversion = true;
+    type_str(&mut bridge, "kiduku");
+    assert_eq!(mock.dispatched_readings().last().unwrap(), "きづく");
+    // 後ろに打ちかけのローマ字があっても終わりの づ は づ
+    let (mut bridge, _mock) = voicing_bridge();
+    type_str(&mut bridge, "kiduk");
+    assert_eq!(bridge.composing.preedit(), "きづk");
+    // 打ち終えたら みづ は みず（Space で変換するのは みず）
+    let (mut bridge, mock) = voicing_bridge();
+    type_str(&mut bridge, "midu");
+    assert_eq!(bridge.composing.preedit(), "みづ");
+    bridge.handle_space();
+    assert_eq!(mock.dispatched_readings().last().unwrap(), "みず");
+    // Enter でも：ライブ変換の入で、打ち終えた読み おおみず を変換する
+    let (mut bridge, mock) = voicing_bridge();
+    bridge.cfg.live_conversion = true;
+    mock.state
+        .answers
+        .borrow_mut()
+        .insert("おおみず".into(), v(&["大水"]));
+    type_str(&mut bridge, "oomidu");
+    assert_eq!(bridge.composing.preedit(), "おおみづ");
+    assert_eq!(
+        commits(&bridge.handle_enter().actions),
+        vec!["大水"],
+        "{:?}",
+        mock.dispatched_readings()
+    );
+    // 読点で区切ると づ は終わりでなくなり、みず、
+    let (mut bridge, _mock) = voicing_bridge();
+    type_str(&mut bridge, "midu");
+    bridge.composing.flush_romaji_and_insert("、");
+    assert_eq!(bridge.composing.preedit(), "みず、");
+    assert_eq!(bridge.composing.full_reading(), "みず、");
+}
+
+#[test]
 #[ignore = "Rittoku IME：作者の決定（2026-11-18「IMENo と入った」）で、IMENo は打つあいだから IMEの と読む（mixed の shift_slip）。元の 0.3.0 は英語のまま残して、直した読みを横に出す"]
 fn a_shift_released_a_key_late_offers_the_reading_put_right() {
     // issue #6: IMENo stays English as typed (capitals are), and the
@@ -3899,3 +3960,5 @@ fn composition_state_clear_resets_all_transient_fields() {
 
 // rittoku: Rittoku IME で足した試しは tests/rittoku.rs
 mod rittoku;
+// rittoku: 再変換の試しは tests/reconvert.rs
+mod reconvert;

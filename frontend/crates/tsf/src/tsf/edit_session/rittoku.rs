@@ -75,6 +75,29 @@ pub(crate) unsafe fn line_before(ec: u32, range: &ITfRange) -> Option<String> {
     }
 }
 
+/// `range` の後ろの、その行の終わりまでの字（400 字まで。アプリが見せないときは None、文の終わりは空）。
+/// 括弧の対で、受ける閉じ括弧が後ろにあるかを見る
+pub(crate) unsafe fn line_after(ec: u32, range: &ITfRange) -> Option<String> {
+    const MAX: i32 = 400;
+    unsafe {
+        let after = range.Clone().ok()?;
+        after.Collapse(ec, TF_ANCHOR_END).ok()?;
+        let mut moved = 0i32;
+        after.ShiftEnd(ec, MAX, &mut moved, core::ptr::null()).ok()?;
+        if moved <= 0 {
+            return Some(String::new());
+        }
+        let mut buf = vec![0u16; MAX as usize + 8];
+        let mut n = 0u32;
+        after.GetText(ec, 0, &mut buf, &mut n).ok()?;
+        let s = String::from_utf16_lossy(&buf[..(n as usize).min(buf.len())]);
+        Some(match s.find(['\n', '\r', '\u{2029}']) {
+            Some(i) => s[..i].to_string(),
+            None => s,
+        })
+    }
+}
+
 /// `range` のすぐ後ろの1字（アプリが見せないとき・文の終わりは None）
 pub(crate) unsafe fn char_after(ec: u32, range: &ITfRange) -> Option<char> {
     unsafe {

@@ -95,6 +95,10 @@ const SINK_COOKIE: u32 = 1;
 
 /// Menu item ids (`InitMenu`).
 const MENU_SETTINGS: u32 = 1;
+/// rittoku: 「不具合報告...」（設定のアプリを不具合の報告の段で開く。0.9.0）
+const MENU_REPORT: u32 = 2;
+/// その引数
+const REPORT_ARG: &str = "--report";
 
 /// The settings GUI, installed next to the DLL.
 const SETTINGS_EXE: &str = "rittoku-ime-settings.exe";
@@ -110,6 +114,7 @@ fn show_menu(pt: POINT) {
             return;
         };
         let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS as usize, w!("設定..."));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_REPORT as usize, w!("不具合報告..."));
         // A menu needs an owner window in the foreground to close on a
         // click elsewhere: an invisible one, for the menu's lifetime.
         if let Ok(owner) = CreateWindowExW(
@@ -140,6 +145,8 @@ fn show_menu(pt: POINT) {
             let _ = DestroyWindow(owner);
             if cmd.0 as u32 == MENU_SETTINGS {
                 open_settings();
+            } else if cmd.0 as u32 == MENU_REPORT {
+                open_settings_with(&[REPORT_ARG.to_string()]);
             }
         }
         let _ = DestroyMenu(menu);
@@ -149,6 +156,12 @@ fn show_menu(pt: POINT) {
 /// Start the settings GUI. It edits `config.toml`, which the IME reads
 /// again when the next input starts.
 fn open_settings() {
+    open_settings_with(&[]);
+}
+
+/// rittoku: 設定のアプリを、引数つきで開く（変換キーのメニューの「単語を登録」「この文を学習」：`--register 字 読み`・`--learn 字`）。
+/// 開いていれば、あとから起きた設定のアプリが頼みを渡して前に出す
+pub(crate) fn open_settings_with(args: &[String]) {
     let Some(exe) = crate::globals::dll_dir().map(|d| {
         let new = d.join(SETTINGS_EXE);
         if new.is_file() { new } else { d.join(SETTINGS_EXE_OLD) }
@@ -156,6 +169,7 @@ fn open_settings() {
         return;
     };
     let mut cmd = std::process::Command::new(&exe);
+    cmd.args(args);
     setsuna_core::config::scrub_env(&mut cmd);
     if let Err(e) = cmd.spawn() {
         setsuna_core::diagnostics::log(format!("settings: {} did not start: {e}", exe.display()));
@@ -223,23 +237,21 @@ impl ITfLangBarItemButton_Impl for ModeItem_Impl {
             return Ok(());
         };
         crate::guard::catch("mode item menu", Err(E_FAIL.into()), || {
-            let text: Vec<u16> = "設定...".encode_utf16().collect();
-            unsafe {
-                menu.AddMenuItem(
-                    MENU_SETTINGS,
-                    0,
-                    HBITMAP::default(),
-                    HBITMAP::default(),
-                    &text,
-                    std::ptr::null_mut(),
-                )
+            for (id, label) in [(MENU_SETTINGS, "設定..."), (MENU_REPORT, "不具合報告...")] {
+                let text: Vec<u16> = label.encode_utf16().collect();
+                unsafe {
+                    menu.AddMenuItem(id, 0, HBITMAP::default(), HBITMAP::default(), &text, std::ptr::null_mut())?;
+                }
             }
+            Ok(())
         })
     }
 
     fn OnMenuSelect(&self, wid: u32) -> Result<()> {
         if wid == MENU_SETTINGS && self.state.settings {
             crate::guard::catch("mode item menu select", (), open_settings);
+        } else if wid == MENU_REPORT && self.state.settings {
+            crate::guard::catch("mode item menu select", (), || open_settings_with(&[REPORT_ARG.to_string()]));
         }
         Ok(())
     }

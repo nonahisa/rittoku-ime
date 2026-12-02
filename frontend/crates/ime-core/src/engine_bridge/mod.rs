@@ -38,6 +38,9 @@ mod tests;
 mod rittoku;
 #[allow(unused_imports)]
 pub use rittoku::*;
+// rittoku: 再変換
+mod reconvert;
+pub use reconvert::{MenuRequest, ReadingFrom, RECONVERT_MAX_CHARS, RECONVERT_MENU};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -231,6 +234,8 @@ pub struct EngineBridge {
     saki_ready: Option<Vec<String>>,
     /// オリジナルIME：`[frontend] english_punctuation`（既定は使わない。日本語入力のときは 、。）
     english_punctuation: bool,
+    /// rittoku: 再変換の元の字と、確定した字と読みの組（reconvert.rs）
+    reconv: reconvert::Reconv,
 }
 
 impl EngineBridge {
@@ -271,6 +276,7 @@ impl EngineBridge {
             saki_show_at: None,
             saki_ready: None,
             english_punctuation: frontend.english_punctuation,
+            reconv: reconvert::Reconv::default(),
         };
         if let Err(e) = crate::romaji_table::configure(&frontend.romaji_table) {
             crate::diagnostics::log(format!("romaji table: {e}"));
@@ -499,7 +505,10 @@ impl EngineBridge {
             self.cfg.digit_select,
             self.cfg.live_conversion,
         );
+        // rittoku: 確定した字と読みの組は設定を読み直しても残す（再変換の読み）
+        let pairs = std::mem::take(&mut self.reconv.pairs);
         *self = Self::with_frontend(client, frontend);
+        self.reconv.pairs = pairs;
         self.req_counter.store(counter, Ordering::Relaxed);
         self.invalidate_engine_results();
         self.set_candidate_paging(page_size, digit_select);
@@ -573,6 +582,10 @@ impl EngineBridge {
         self.composing.reset();
         self.clear_composition();
         self.forget_context();
+        // rittoku: アプリが終わらせた・捨てた再変換は、見えていた字がアプリに残る
+        self.reconv.original = None;
+        self.reconv.menu = None;
+        self.reconv.request = None;
         if was_active {
             vec![Action::HideCandidates, Action::EndComposition]
         } else {
@@ -666,6 +679,10 @@ impl EngineBridge {
     }
 
     pub fn would_consume(&self, kind: &KeyKind) -> bool {
+        // rittoku: 変換キーのメニューのあいだは、どのキーも受ける（`reconversion_menu_key`）
+        if self.is_reconversion_menu() {
+            return true;
+        }
         match kind {
             // a command's name goes to the app
             KeyKind::Char(_) if self.ctx.passing && !self.is_active() => false,

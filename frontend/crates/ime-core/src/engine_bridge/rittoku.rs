@@ -26,12 +26,9 @@ pub(crate) fn repin(mut list: Vec<String>, pins: &[(usize, String)]) -> Vec<Stri
 impl EngineBridge {
     /// 六徳 IME：先読みの係を置く（None で先読みなし）
     pub fn set_sakiyomi(&mut self, client: Option<Box<dyn crate::sakiyomi::SakiyomiClient>>) {
+        // 置いただけでは係を起こさない（作者の選び B：そのアプリで初めて打ったときに起こす）
         self.sakiyomi = client;
         self.forget_saki();
-        // 先読みが入っていれば、モデルを先に温めておく（最初の1回の読み込みの遅れを、打つ前に済ませる）
-        if let Some(c) = self.sakiyomi.as_ref().filter(|c| c.wait().is_some()) {
-            c.warm();
-        }
     }
 
     /// 六徳 IME：先回りで頼むまでの間（エンジンの答えから。待つ間がこれより短ければ待つ間）
@@ -42,6 +39,10 @@ impl EngineBridge {
     pub(crate) fn schedule_saki(&mut self, reading: &str) {
         let now = Instant::now();
         let wait = self.sakiyomi.as_ref().and_then(|c| c.wait());
+        // 先読みが入っていれば、係を起こしておく（起きていれば何もしない。起こすと温めも頼む）
+        if let (Some(c), Some(_)) = (self.sakiyomi.as_ref(), wait) {
+            c.wake();
+        }
         self.saki = wait.map(|w| Reorder { reading: reading.to_string(), until: now + w.min(Self::SAKI_AHEAD) });
         self.saki_show_at = wait.map(|w| now + w);
         self.saki_ready = None;

@@ -10,4 +10,6 @@ pub mod edit_session;
 pub mod key_event_sink;
 pub mod mode;
 pub mod mode_popup;
+// rittoku: Windows の再変換の口
+pub mod reconversion;
 pub mod text_input_processor;

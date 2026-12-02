@@ -115,6 +115,10 @@ button:disabled { opacity: 0.45; cursor: default; }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
 button.primary:hover:not(:disabled) { filter: brightness(1.08); background: var(--accent); }
 button.danger { color: var(--danger); }
+/* rittoku: 不具合の報告。書き出す中身をそのまま見せる */
+.report-preview { margin: 0; max-height: 360px; overflow: auto; font-family: var(--mono); font-size: 12px;
+  white-space: pre-wrap; word-break: break-all; background: var(--field); border: 1px solid var(--field-line);
+  border-radius: 4px; padding: 8px 10px; }
 
 .segmented { display: inline-flex; border: 1px solid var(--field-line); border-radius: 4px; overflow: hidden; }
 .segmented button { border: 0; border-radius: 0; min-height: 30px; padding: 4px 12px; background: var(--field); }
@@ -480,7 +484,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
     <div class="control">
       <input type="range" id="corrector_threshold" min="0" max="15" step="0.5" data-default="4">
       <span class="value" id="corrector_threshold_value"></span>
-      <button id="corrector_threshold_reset">既定に戻す</button>
+      <button id="corrector_threshold_reset">初期化</button>
     </div>
   </div>
 </div>
@@ -557,7 +561,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   </div>
 </div>
 
-<h2 id="links_head" hidden>確定した字を送るアプリ</h2>
+<h2 id="links_head" hidden>確定文字の送り先</h2>
 <div class="card" id="links_card" hidden>
   <div id="links_rows"></div>
   <div class="row">
@@ -566,7 +570,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   </div>
 </div>
 
-<h2 id="text_head" hidden>文章から覚える</h2>
+<h2 id="text_head" hidden>文章学習</h2>
 <div class="card" id="text_card" hidden>
   <div class="rep text-learn">
     <select id="text_target"></select>
@@ -577,7 +581,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   </div>
   <div class="rep text-learn">
     <textarea id="text_paste" rows="4" placeholder="ここに文章を貼り付け"></textarea>
-    <button id="text_paste_learn" class="primary">覚える</button>
+    <button id="text_paste_learn" class="primary">学習</button>
   </div>
   <div class="reps" id="text_rows"></div>
 </div>
@@ -616,7 +620,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
     <div class="control">
       <input type="file" id="dict_file" accept=".txt,.tsv,.csv" hidden>
       <button id="dict_import">インポート…</button>
-      <button id="dict_save" class="primary">辞書を保存</button>
+      <button id="dict_save" class="primary">辞書保存</button>
     </div>
   </div>
 </div>
@@ -731,12 +735,12 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   <div class="row" data-rw>
     <div class="text">
       <div class="title">モデル</div>
-      <div class="desc" id="models_desc">「一覧を取得」から選択するか、モデル名を直接入力してください。</div>
+      <div class="desc" id="models_desc">「一覧取得」から選択するか、モデル名を直接入力してください。</div>
     </div>
     <div class="control">
       <input type="text" id="model" list="model_list" placeholder="モデル名">
       <datalist id="model_list"></datalist>
-      <button id="list_models">一覧を取得</button>
+      <button id="list_models">一覧取得</button>
     </div>
   </div>
   <div class="row" data-rw data-api="responses">
@@ -772,16 +776,16 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
       <div class="desc" id="update_found_summary"></div>
     </div>
     <div class="control">
-      <button id="update_install" class="primary">入れる</button>
+      <button id="update_install" class="primary">導入</button>
       <button id="update_later">あとで</button>
-      <button id="update_skip">この版は飛ばす</button>
+      <button id="update_skip">この版をスキップ</button>
     </div>
   </div>
   <div class="row">
     <div class="text"><div class="title" id="update_installed"></div></div>
     <div class="control">
-      <button id="update_check">今すぐ確かめる</button>
-      <button id="update_back">前の版へ戻す</button>
+      <button id="update_check">更新確認</button>
+      <button id="update_back">前の版に復元</button>
     </div>
   </div>
   <div class="row">
@@ -790,6 +794,43 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   </div>
 </div>
 
+<section data-desktop>
+<h2 id="report_head">不具合の報告</h2>
+<div class="card" id="report_card">
+  <div class="row">
+    <div class="text"><div class="title">記録の範囲</div></div>
+    <div class="control">
+      <select id="report_range"></select>
+      <button id="report_make" class="primary">記録書き出し</button>
+    </div>
+  </div>
+  <div class="row stack" id="report_shown" hidden>
+    <div class="title" id="report_counts"></div>
+    <pre class="report-preview" id="report_preview"></pre>
+    <div class="control">
+      <button id="report_save" class="primary">保存</button>
+      <button id="report_copy_summary">要約コピー</button>
+      <button id="report_cancel">やめる</button>
+    </div>
+  </div>
+  <div class="row" id="report_saved" hidden>
+    <div class="text">
+      <div class="title" id="report_saved_name"></div>
+      <div class="desc lines" id="report_steps"></div>
+    </div>
+    <div class="control">
+      <button id="report_discord" class="primary">Discord 報告</button>
+      <button id="report_copy_path" hidden>記録ファイルのパス再コピー</button>
+      <button id="report_join" hidden>サーバー参加</button>
+    </div>
+  </div>
+  <div class="row">
+    <div class="text"><div class="title">書き出した記録</div></div>
+    <button id="report_folder">フォルダーを開く</button>
+  </div>
+</div>
+</section>
+
 <h2>この IME について</h2>
 <div class="card" id="about">
   <div class="row">
@@ -797,7 +838,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
       <div class="title">Rittoku IME</div>
       <div class="desc">setsuna-ime（MIT）を元に、小説を書く人向けに作った IME。Rittoku IME のソースは MIT</div>
     </div>
-    <button id="about_license">LICENSE を開く</button>
+    <button id="about_license">LICENSE 表示</button>
   </div>
   <div class="row">
     <div class="text">
@@ -828,7 +869,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
       <div class="title">ほかに使っているもの</div>
       <div class="desc">英日混在のモデルのデータ（ODC-By 1.0）・常用漢字表（告示）など</div>
     </div>
-    <button id="about_notices">許諾の一覧を開く</button>
+    <button id="about_notices">許諾一覧</button>
   </div>
 </div>
 
@@ -837,8 +878,8 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
     <h3>You're using your ChatGPT plan</h3>
     <p>書き直し機能のリクエストには、ChatGPT プランの利用枠（またはクレジット残高）が消費されます。使用状況は ChatGPT の設定画面で確認・管理できます。なお、この利用枠は Setsuna IME の料金とは無関係です（Setsuna IME は無料です）。</p>
     <div class="actions">
-      <button class="link" data-open="https://chatgpt.com/settings/usage">Manage usage</button>
-      <button class="primary" id="plan_ok">Got it</button>
+      <button class="link" data-open="https://chatgpt.com/settings/usage">利用状況</button>
+      <button class="primary" id="plan_ok">了解</button>
     </div>
   </div>
 </div>
@@ -846,7 +887,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
 <div class="bar">
   <div class="inner">
     <div class="status" id="status"></div>
-    <button id="revert">元に戻す</button>
+    <button id="revert">復元</button>
     <button class="primary" id="save">保存</button>
   </div>
 </div>
@@ -1165,6 +1206,8 @@ let works = { apps: [], works: [], rules: [], default: "app" };
 function worksChoices(withFollow) {
   const c = [];
   if (withFollow) c.push(["follow", "統合のとおり"]);
+  // rittoku: 窓の題名に入っている作品の名前で当てる（投稿サイトの本文のページ。当たらなければ最後の作品）
+  if (withFollow) c.push(["titled", "題名の作品"]);
   c.push(["last", "最後の作品"]);
   for (const w of works.works) c.push([`work:${w.workUid}`, w.title || w.workUid]);
   c.push(["app", "作品の語なし"]);
@@ -1187,8 +1230,12 @@ function renderWorks() {
   $("works_rows").replaceChildren(...works.rules.map((r, i) => {
     const name = el("input", { type: "text", value: r.app, placeholder: "notepad.exe", list: "works_apps" });
     name.addEventListener("input", () => { r.app = name.value; });
-    const title = el("input", { type: "text", value: r.title ?? "", placeholder: "窓の題名の言葉" });
-    title.addEventListener("input", () => { if (title.value) r.title = title.value; else delete r.title; });
+    // rittoku: 題名の言葉は空白で区切って並べられる（全部が題名に入っているときに合う。カクヨム 編集）
+    const title = el("input", { type: "text", value: Array.isArray(r.title) ? r.title.join(" ") : (r.title ?? ""), placeholder: "窓の題名の言葉" });
+    title.addEventListener("input", () => {
+      const words = title.value.split(/[\s　]+/).filter((w) => w);
+      if (words.length > 1) r.title = words; else if (words.length === 1) r.title = words[0]; else delete r.title;
+    });
     const use = worksSelect(ruleValue(r), true, (v) => setRule(r, v));
     const del = el("button", { textContent: "削除", className: "danger" });
     del.addEventListener("click", () => { works.rules.splice(i, 1); renderWorks(); });
@@ -1557,7 +1604,7 @@ function renderAccount() {
     desc.replaceChildren(
       `${a.label} ・ `,
       a.plan_usage ? "ChatGPT プランの利用枠で書き直します。 " : "このアカウントでは ChatGPT プランの利用が許可されていません。 ",
-      openButton("Manage usage", "https://chatgpt.com/settings/usage"));
+      openButton("利用状況", "https://chatgpt.com/settings/usage"));
     const out = el("button", { textContent: "サインアウト" });
     out.addEventListener("click", () => send(endpoint("sign_out")));
     const other = el("button", { textContent: "アカウントを切り替え" });
@@ -1617,6 +1664,63 @@ $("list_models").addEventListener("click", () => {
   $("models_desc").textContent = "モデル一覧を取得しています…";
   send(endpoint("list_models"));
 });
+// rittoku: 不具合の報告（障害報告用の記録。書き出す前に中身を見せ、［保存］で見せた字のまま書く）
+let reportShown = null;
+$("report_make").addEventListener("click", () => {
+  $("report_make").disabled = true;
+  $("report_shown").hidden = true;
+  $("report_saved").hidden = true;
+  $("status").textContent = "記録を読んで、打った字を伏せています…";
+  send({ type: "report_make", hours: Number($("report_range").value) || 24 });
+});
+$("report_save").addEventListener("click", () => { if (reportShown) send({ type: "report_save", id: reportShown }); });
+$("report_copy_summary").addEventListener("click", () => send({ type: "report_copy_summary" }));
+$("report_cancel").addEventListener("click", () => { $("report_shown").hidden = true; reportShown = null; });
+$("report_discord").addEventListener("click", () => send({ type: "report_discord" }));
+$("report_copy_path").addEventListener("click", () => send({ type: "report_copy_path" }));
+$("report_join").addEventListener("click", () => send({ type: "report_join" }));
+$("report_folder").addEventListener("click", () => send({ type: "report_folder" }));
+function reportReceive(msg) {
+  if (msg.type === "report") {
+    $("report_head").hidden = $("report_card").hidden = !msg.available;
+    if (msg.available && !$("report_range").options.length) {
+      for (const r of msg.ranges ?? []) {
+        const o = document.createElement("option");
+        o.value = String(r.hours);
+        o.textContent = r.label;
+        $("report_range").append(o);
+      }
+    }
+  } else if (msg.type === "report_built") {
+    $("report_make").disabled = false;
+    if (!msg.ok) { reportShown = null; $("status").textContent = msg.status ?? ""; return; }
+    reportShown = msg.id;
+    const s = msg.stats ?? {};
+    $("report_counts").textContent = msg.file + "　伏せたもの：打った字 " + (s.typed ?? 0) + "・値 " + (s.values ?? 0)
+      + "・ほかの字 " + (s.chars ?? 0) + "・フォルダー " + (s.folders ?? 0) + "・名前 " + (s.names ?? 0)
+      + "・URL " + (s.urls ?? 0) + "・鍵 " + (s.secrets ?? 0);
+    $("report_preview").textContent = msg.document ?? "";
+    $("report_preview").scrollTop = 0;
+    $("report_shown").hidden = false;
+    $("report_saved").hidden = true;
+    $("status").textContent = "中身を見てから［保存］を押してください";
+  } else if (msg.type === "report_saved") {
+    $("status").textContent = msg.status ?? "";
+    if (!msg.ok) return;
+    $("report_shown").hidden = true;
+    $("report_saved").hidden = false;
+    $("report_saved_name").textContent = msg.file;
+    $("report_steps").textContent = "";
+    $("report_copy_path").hidden = $("report_join").hidden = true;
+  } else if (msg.type === "report_steps") {
+    $("status").textContent = msg.status ?? "";
+    if (msg.steps) $("report_steps").textContent = msg.steps.join("\n");
+    $("report_copy_path").hidden = $("report_join").hidden = !msg.steps;
+  } else if (msg.type === "report_status") {
+    $("status").textContent = msg.status ?? "";
+  }
+}
+
 // rittoku: 「この IME について」の LICENSE と許諾の一覧（exe の隣のファイルをメモ帳で開く）
 $("about_license").addEventListener("click", () => send({ type: "about_open", file: "license" }));
 $("about_notices").addEventListener("click", () => send({ type: "about_open", file: "notices" }));
@@ -1677,8 +1781,37 @@ function startDownload(what) {
 $("app_get_model").addEventListener("click", () => startDownload("model"));
 $("app_get_dicts").addEventListener("click", () => startDownload("dictionaries"));
 
+// rittoku: 変換キーのメニュー（単語を登録・この文を学習）から開いたとき：字を埋めて、その欄を見せる。登録・学習は人が押す
+function openRequest(r) {
+  if (r.kind === "register") {
+    dict.unshift({ reading: r.reading ?? "", word: r.word ?? "", pos: "名詞", comment: "" });
+    $("dict_search").value = "";
+    renderDict();
+    const row = $("dict_rows").firstElementChild;
+    row?.scrollIntoView({ block: "center" });
+    row?.querySelector("input")?.focus();
+    $("status").textContent = "読みを確かめて［辞書保存］を押すと、登録します";
+  } else if (r.kind === "report") {
+    $("report_head").scrollIntoView({ block: "start" });
+    $("report_make").focus();
+  } else if (r.kind === "learn") {
+    $("text_paste").value = r.text ?? "";
+    $("text_paste").scrollIntoView({ block: "center" });
+    $("text_paste").focus();
+    $("status").textContent = "［学習］を押すと、この文から覚えます";
+  }
+}
+
 window.setsuna = {
   receive(msg) {
+    if (msg.type === "open_request") {
+      openRequest(msg);
+      return;
+    }
+    if (typeof msg.type === "string" && msg.type.startsWith("report")) {
+      reportReceive(msg);
+      return;
+    }
     if (msg.type === "works") {
       const show = !!msg.available;
       $("works_head").hidden = !show;
@@ -1826,7 +1959,10 @@ window.setsuna = {
         send({ type: "update_load" });
         send({ type: "text_load", target: "" });
         send({ type: "tune_load" });
+        if (!ANDROID) send({ type: "report_load" });
         if (ANDROID) send({ type: "keyboard_load" });
+        // rittoku: 変換キーのメニューから開いたときの頼み（辞書を読んだあとに受ける）
+        send({ type: "request_load" });
       }
     } else {
       changed();

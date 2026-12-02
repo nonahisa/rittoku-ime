@@ -35,8 +35,9 @@ pub trait SakiyomiClient {
     fn dispatch(&self, req_id: u64, before: &str, reading: &str);
     /// 着いた答え（いちばん新しいもの1つ）
     fn take_latest(&self) -> Option<SakiAnswer>;
-    /// モデルを先に温めておく（先読みを入れているとき、係を置いたときに1回）
-    fn warm(&self) {}
+    /// 打ったとき（エンジンの答えのたび、先読みを入れているときだけ）に呼ぶ。係が起きていなければ起こし、モデルを温める
+    /// （作者の選び B、母艦経由：係はそのアプリで初めて打ったときに起こす。起きていれば何もしない）
+    fn wake(&self) {}
 }
 
 /// 係の exe の名前（エンジンと同じフォルダーに置く）
@@ -88,49 +89,154 @@ pub fn parse_answer(line: &str) -> Option<SakiAnswer> {
     Some(SakiAnswer { req_id: v.get("id")?.as_u64()?, lines })
 }
 
-/// 係（`rittoku-sakiyomi.exe`）を子のプロセスとして起こし、1行ごとの JSON でやり取りする
+/// 係（`rittoku-ime-sakiyomi.exe`）を子のプロセスとして起こし、1行ごとの JSON でやり取りする。
+/// 起こすのは、そのアプリで初めて打ったとき（`wake`）。係は10分頼みが無ければ自分で止まり、次に打ったときに起こし直す
+/// （作者の選び B、母艦経由。前は IME を読み込んだアプリごとに、打たなくても1本ずつ起きていた）
 pub struct SakiyomiChild {
-    child: std::sync::Mutex<std::process::Child>,
-    stdin: std::sync::Mutex<std::process::ChildStdin>,
-    latest: std::sync::Arc<std::sync::Mutex<Option<SakiAnswer>>>,
+    exe: std::path::PathBuf,
     settings: std::path::PathBuf,
+    notify: std::sync::Arc<std::sync::Mutex<crate::engine_client::Notify>>,
+    running: std::sync::Mutex<Option<Running>>,
+    latest: std::sync::Arc<std::sync::Mutex<Option<SakiAnswer>>>,
     /// 設定を読んだ時と、そのときの待つ間（打つたびに読まないよう、5秒ごとに読み直す）
     cached: std::sync::Mutex<Option<(std::time::Instant, Option<Duration>)>>,
+    /// 起こせなかった時（打つたびに起こし直さないよう、1分あける）
+    failed_at: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// 起きている係
+struct Running {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    /// 答えを読む側が、管のとぎれ（係が止まった）を見たら false
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 impl SakiyomiChild {
+    /// 起こせなかったあと、起こし直すまでの間
+    const RETRY_AFTER: Duration = Duration::from_secs(60);
+
+    /// 係を起こさずに用意する（起こすのは `wake` か、初めての頼み）
+    pub fn new(exe: &std::path::Path, settings: std::path::PathBuf, notify: crate::engine_client::Notify) -> Self {
+        Self {
+            exe: exe.to_path_buf(),
+            settings,
+            notify: std::sync::Arc::new(std::sync::Mutex::new(notify)),
+            running: std::sync::Mutex::new(None),
+            latest: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            cached: std::sync::Mutex::new(None),
+            failed_at: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// すぐに起こして温める
     pub fn spawn(exe: &std::path::Path, settings: std::path::PathBuf, notify: crate::engine_client::Notify) -> std::io::Result<Self> {
-        use std::io::BufRead;
+        let c = Self::new(exe, settings, notify);
+        {
+            let mut slot = c.running.lock().unwrap();
+            c.start(&mut slot)?;
+        }
+        Ok(c)
+    }
+
+    /// いま起きているか（試しと記録のため）
+    pub fn is_running(&self) -> bool {
+        self.running.lock().unwrap().as_ref().is_some_and(|r| r.alive.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// 係を起こし、温めを頼む（前の係が残っていれば片づけてから）
+    fn start(&self, slot: &mut Option<Running>) -> std::io::Result<()> {
+        use std::io::{BufRead, Write};
         use std::process::{Command, Stdio};
-        let mut cmd = Command::new(exe);
+        *slot = None;
+        let mut cmd = Command::new(&self.exe);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         // 係が別の道（作者の設定）を読まないよう、フロントエンドが決めた設定の道を渡す
-        cmd.env("RITTOKU_SAKIYOMI_CONFIG", &settings);
+        cmd.env("RITTOKU_SAKIYOMI_CONFIG", &self.settings);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
         let mut child = cmd.spawn()?;
-        let stdin = child.stdin.take().ok_or_else(|| std::io::Error::other("係の stdin が無い"))?;
+        let mut stdin = child.stdin.take().ok_or_else(|| std::io::Error::other("係の stdin が無い"))?;
         let stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("係の stdout が無い"))?;
-        let latest = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let l = latest.clone();
-        std::thread::Builder::new().name("rittoku-sakiyomi-reader".into()).spawn(move || {
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (l, n, a) = (self.latest.clone(), self.notify.clone(), alive.clone());
+        let reader = std::thread::Builder::new().name("rittoku-sakiyomi-reader".into()).spawn(move || {
             for line in std::io::BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 match parse_answer(&line) {
-                    Some(a) => {
-                        let id = a.req_id;
-                        crate::diagnostics::log(format!("sakiyomi answer id={id} lines={}", a.lines.len()));
-                        *l.lock().unwrap() = Some(a);
-                        notify(id);
+                    Some(ans) => {
+                        let id = ans.req_id;
+                        crate::diagnostics::log(format!("sakiyomi answer id={id} lines={}", ans.lines.len()));
+                        *l.lock().unwrap() = Some(ans);
+                        (n.lock().unwrap())(id);
                     }
                     None => crate::diagnostics::log("sakiyomi no lines"),
                 }
             }
-        })?;
-        Ok(Self { child: std::sync::Mutex::new(child), stdin: std::sync::Mutex::new(stdin), latest, settings, cached: std::sync::Mutex::new(None) })
+            a.store(false, std::sync::atomic::Ordering::SeqCst);
+            crate::diagnostics::log("sakiyomi stopped");
+        });
+        if let Err(e) = reader {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        crate::diagnostics::log("sakiyomi spawn");
+        // 初めの1回の読み込みの遅れを、頼む前に済ませる
+        if writeln!(stdin, "{}", serde_json::json!({"id": 0, "warm": true})).and_then(|_| stdin.flush()).is_err() {
+            crate::diagnostics::log("sakiyomi write failed");
+        }
+        *slot = Some(Running { child, stdin, alive });
+        Ok(())
+    }
+
+    /// 係が起きていなければ起こす。起きていれば（か起こせれば）true
+    fn ensure(&self, slot: &mut Option<Running>) -> bool {
+        if slot.as_ref().is_some_and(|r| r.alive.load(std::sync::atomic::Ordering::SeqCst)) {
+            return true;
+        }
+        let mut failed = self.failed_at.lock().unwrap();
+        if failed.is_some_and(|t| t.elapsed() < Self::RETRY_AFTER) {
+            return false;
+        }
+        match self.start(slot) {
+            Ok(()) => {
+                *failed = None;
+                true
+            }
+            Err(e) => {
+                crate::diagnostics::log(format!("sakiyomi spawn failed: {e}"));
+                *failed = Some(std::time::Instant::now());
+                false
+            }
+        }
+    }
+
+    /// 頼みの1行を書く。係が止まっていれば起こしてから。書けなければ（止まった直後）、1回だけ起こし直して書く
+    fn send(&self, line: &str) {
+        use std::io::Write;
+        let mut slot = self.running.lock().unwrap();
+        for _ in 0..2 {
+            if !self.ensure(&mut slot) {
+                return;
+            }
+            let r = slot.as_mut().unwrap();
+            if writeln!(r.stdin, "{line}").and_then(|_| r.stdin.flush()).is_ok() {
+                return;
+            }
+            crate::diagnostics::log("sakiyomi write failed");
+            r.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
@@ -148,37 +254,22 @@ impl SakiyomiClient for SakiyomiChild {
     }
 
     fn dispatch(&self, req_id: u64, before: &str, reading: &str) {
-        use std::io::Write;
         let line = serde_json::json!({"id": req_id, "before": before, "reading": reading, "timeout_ms": 10000}).to_string();
-        let mut w = self.stdin.lock().unwrap();
-        if writeln!(w, "{line}").and_then(|_| w.flush()).is_err() {
-            crate::diagnostics::log("sakiyomi write failed");
-        }
+        self.send(&line);
     }
 
     fn take_latest(&self) -> Option<SakiAnswer> {
         self.latest.lock().unwrap().take()
     }
 
-    fn warm(&self) {
-        use std::io::Write;
-        let mut w = self.stdin.lock().unwrap();
-        if writeln!(w, "{}", serde_json::json!({"id": 0, "warm": true})).and_then(|_| w.flush()).is_err() {
-            crate::diagnostics::log("sakiyomi write failed");
-        }
+    fn wake(&self) {
+        let mut slot = self.running.lock().unwrap();
+        self.ensure(&mut slot);
     }
 }
 
-impl Drop for SakiyomiChild {
-    fn drop(&mut self) {
-        if let Ok(mut c) = self.child.lock() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-}
-
-/// 設定で先読みを入れてあり、エンジンの隣（か `module_dir`）に係の exe があれば、係を起こす。どれか欠ければ None（先読みなし）
+/// 設定で先読みを入れてあり、エンジンの隣（か `module_dir`）に係の exe があれば、係の口を用意する（起こすのは打ったとき）。
+/// どれか欠ければ None（先読みなし）
 pub fn spawn_with_config(
     engine_exe: Option<&std::path::Path>,
     module_dir: Option<&std::path::Path>,
@@ -196,16 +287,8 @@ pub fn spawn_with_config(
         crate::diagnostics::log(format!("sakiyomi off: {SAKIYOMI_EXE} not found"));
         return None;
     };
-    match SakiyomiChild::spawn(&exe, settings, notify) {
-        Ok(c) => {
-            crate::diagnostics::log("sakiyomi on");
-            Some(Box::new(c))
-        }
-        Err(e) => {
-            crate::diagnostics::log(format!("sakiyomi spawn failed: {e}"));
-            None
-        }
-    }
+    crate::diagnostics::log("sakiyomi on");
+    Some(Box::new(SakiyomiChild::new(&exe, settings, notify)))
 }
 
 #[cfg(test)]
@@ -287,14 +370,28 @@ mod tests {
         std::env::set_var("RITTOKU_SAKIYOMI_CONFIG", &settings);
         std::env::set_var("RITTOKU_OLLAMA_PORT", port.to_string());
         std::env::set_var("RITTOKU_OLLAMA_LOCK", d.join("lock"));
+        // 頼みが無ければ係が止まるまでの間を、試しでは 1.5秒に
+        std::env::set_var("RITTOKU_SAKIYOMI_IDLE_MS", "1500");
         let (tx, rx) = std::sync::mpsc::channel();
-        let c = SakiyomiChild::spawn(&exe, settings, Box::new(move |id| { let _ = tx.send(id); })).expect("係を起こす");
+        let c = SakiyomiChild::new(&exe, settings, Box::new(move |id| { let _ = tx.send(id); }));
+        assert!(!c.is_running(), "用意しただけでは起こさない");
         assert_eq!(c.wait(), Some(Duration::from_millis(1200)));
+        c.wake();
+        assert!(c.is_running(), "打ったときに起こす");
         c.dispatch(5, "雨の夜だった。", "かさの");
         assert_eq!(rx.recv_timeout(Duration::from_secs(15)).expect("答え"), 5);
         let a = c.take_latest().expect("続きの文");
         assert_eq!(a.lines.len(), 3, "{a:?}");
         assert!(c.take_latest().is_none(), "1回だけ");
+        // 頼みが無ければ自分で止まり、次に頼んだときに起こし直す
+        let t0 = std::time::Instant::now();
+        while c.is_running() && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!c.is_running(), "頼みが無ければ止まる");
+        c.dispatch(6, "雨の夜だった。", "かさの");
+        assert!(c.is_running(), "起こし直す");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(15)).expect("答え"), 6);
         drop(c);
         let _ = std::fs::remove_dir_all(&d);
     }

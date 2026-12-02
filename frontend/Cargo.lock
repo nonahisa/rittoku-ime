@@ -2712,7 +2712,9 @@ dependencies = [
 name = "setsuna-settings"
 version = "0.3.1"
 dependencies = [
+ "chrono",
  "gtk",
+ "regex",
  "ring",
  "serde_json",
  "setsuna-core",

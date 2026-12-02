@@ -26,6 +26,7 @@
 
 #[cfg(target_os = "linux")]
 mod raise;
+mod report;
 mod rewriter;
 mod textlearn;
 mod tune;
@@ -47,6 +48,8 @@ const INDEX: &str = include_str!("../web/index.html");
 pub enum UserEvent {
     Ipc(String),
     Reply(Value),
+    /// rittoku: 組み上げた障害報告用の記録（画面に見せ、［保存］でこの字のまま書く）
+    Report(Result<report::Report, String>),
     #[cfg(target_os = "linux")]
     Present(String),
 }
@@ -93,6 +96,40 @@ fn first_instance() -> Option<Option<std::fs::File>> {
     }
 }
 
+/// rittoku: 引数の頼み（`--register 字 [読み]`・`--learn 字`）を、頁へ渡す形に。字は 200 字まで
+fn open_request(args: &[String]) -> Option<Value> {
+    let at = |flag: &str| args.iter().position(|a| a == flag);
+    let ok = |s: &str| (1..=200).contains(&s.chars().count());
+    if let Some(i) = at("--register") {
+        let word = args.get(i + 1).filter(|w| ok(w))?;
+        let reading = args.get(i + 2).filter(|r| r.chars().count() <= 200).cloned().unwrap_or_default();
+        return Some(json!({"type": "open_request", "kind": "register", "word": word, "reading": reading}));
+    }
+    if let Some(i) = at("--learn") {
+        let text = args.get(i + 1).filter(|t| ok(t))?;
+        return Some(json!({"type": "open_request", "kind": "learn", "text": text}));
+    }
+    // 入力モードのメニューの「不具合報告…」：不具合の報告の段を開く
+    if at("--report").is_some() {
+        return Some(json!({"type": "open_request", "kind": "report"}));
+    }
+    None
+}
+
+/// あとから起きた設定のアプリが、開いている設定のアプリへ頼みを置く所
+fn request_file() -> Option<PathBuf> {
+    setsuna_core::config::config_dir().map(|d| d.join("settings-request.json"))
+}
+
+/// 置かれた頼みを読んで消す（無ければ None）
+fn take_request_file() -> Option<Value> {
+    let path = request_file()?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let v: Value = serde_json::from_str(&text).ok()?;
+    (v["type"] == "open_request").then_some(v)
+}
+
 /// The settings window another process has open, restored and brought to
 /// the front.
 #[cfg(windows)]
@@ -133,16 +170,39 @@ fn main() -> wry::Result<()> {
         }
         std::process::exit(0);
     }
+    // Rittoku IME：画面なしで障害報告用の記録を書き出す（試しの台本から。`--write-report [--hours N] --out <結果の JSON>`）
+    if args.iter().any(|a| a == "--write-report") {
+        let hours = args.iter().position(|a| a == "--hours").and_then(|i| args.get(i + 1)).and_then(|h| h.parse().ok()).unwrap_or(24);
+        let v = report::headless(report::Places::real(ime_dirs().into_iter().next()), hours);
+        if let Some(out) = args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1)) {
+            let _ = std::fs::write(out, v.to_string());
+        }
+        std::process::exit(0);
+    }
+    // rittoku: 変換キーのメニューの「単語を登録」「この文を学習」（IME が `--register 字 読み`・`--learn 字` で開く）
+    let mut request = open_request(&args);
     // held until the process ends: the event loop below never returns
     let Some(instance) = first_instance() else {
+        // 開いている設定のアプリへ、頼みを置いて前に出す（前に出たときに読む）
+        if let (Some(r), Some(path)) = (&request, request_file()) {
+            let _ = std::fs::write(path, r.to_string());
+        }
         show_open_window();
         return Ok(());
     };
+    // 頁が読み込みを終えてから渡す（頁の `request_load`）
+    let mut page_ready = false;
+    // 前に置かれたまま読まれなかった頼みは捨てる（ふつうに開いたときに古い字の行を足さない）
+    if let Some(path) = request_file() {
+        let _ = std::fs::remove_file(path);
+    }
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_title(TITLE)
         .with_inner_size(tao::dpi::LogicalSize::new(720.0, 820.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(480.0, 420.0))
+        // Rittoku IME：窓の印（作者が選んだ「あ」の札。res/rittoku-ime-64.rgba は dev の が書く）
+        .with_window_icon(tao::window::Icon::from_rgba(include_bytes!("../res/rittoku-ime-64.rgba").to_vec(), 64, 64).ok())
         .build(&event_loop)
         .expect("window");
 
@@ -192,12 +252,27 @@ fn main() -> wry::Result<()> {
     let mut page = Page::load();
     let mut rewriter = rewriter::Rewriter::new(event_loop.create_proxy());
     let text_proxy = event_loop.create_proxy();
+    let report_proxy = event_loop.create_proxy();
+    let mut report_session = report::Session::default();
+    #[cfg(windows)]
+    {
+        use tao::platform::windows::WindowExtWindows;
+        report_session.hwnd = window.hwnd();
+    }
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         let reply = match event {
             Event::UserEvent(UserEvent::Ipc(message)) => {
                 let message: Value = serde_json::from_str(&message).unwrap_or(Value::Null);
                 let action = message["type"].as_str().unwrap_or_default();
+                if action == "request_load" {
+                    page_ready = true;
+                    let r = request.take();
+                    if let Some(r) = r {
+                        let _ = webview.evaluate_script(&format!("setsuna.receive({r})"));
+                    }
+                    return;
+                }
                 // Rittoku IME：足した面（作品の辞書・先読み・アプリ連動・辞書チューニング・文章から覚える）を先に、残りは 0.3.0 の Page へ
                 if action.starts_with("works_") {
                     Some(works(action, &message))
@@ -211,6 +286,24 @@ fn main() -> wry::Result<()> {
                     tune::handle(&ime_dirs(), action, &message, &text_proxy)
                 } else if action.starts_with("text_") {
                     textlearn::handle(&ime_dirs(), action, &message, &text_proxy)
+                } else if action == "report_make" {
+                    // 組み立ては重いので別のスレッドで（記録を読み、網を通す）
+                    let hours = message["hours"].as_u64().unwrap_or(24) as u32;
+                    let proxy = report_proxy.clone();
+                    std::thread::spawn(move || {
+                        let r = match report::Places::real(ime_dirs().into_iter().next()) {
+                            Some(p) => {
+                                let now = chrono::Local::now().naive_local();
+                                report::build(&p, hours, now, &report::make_id(now), &report::machine_names())
+                            }
+                            None => Err("記録の置き場が分かりません".into()),
+                        };
+                        let _ = proxy.send_event(UserEvent::Report(r));
+                    });
+                    None
+                } else if action.starts_with("report_") {
+                    let places = report::Places::real(ime_dirs().into_iter().next());
+                    report_session.handle(places.as_ref(), action, &message)
                 } else if action == "about_open" {
                     about_open(&message);
                     None
@@ -231,11 +324,17 @@ fn main() -> wry::Result<()> {
                 Some(rewriter.refreshed(&reply))
             }
             Event::UserEvent(UserEvent::Reply(reply)) => Some(reply),
+            Event::UserEvent(UserEvent::Report(r)) => Some(report_session.shown_reply(r)),
             #[cfg(target_os = "linux")]
             Event::UserEvent(UserEvent::Present(token)) => {
                 raise::present(&window, &token);
                 None
             }
+            // rittoku: あとから起きた設定のアプリが置いた頼み（前に出たときに読む）
+            Event::WindowEvent {
+                event: WindowEvent::Focused(true),
+                ..
+            } if page_ready => take_request_file(),
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
@@ -315,7 +414,7 @@ fn works_in(dirs: &[PathBuf], action: &str, message: &Value) -> Value {
             .unwrap_or_default()
             .into_iter()
             .filter(|r| r["app"].as_str().is_some_and(|a| !a.trim().is_empty()))
-            .filter(|r| matches!(r["use"].as_str(), Some("follow" | "last" | "work" | "app")))
+            .filter(|r| matches!(r["use"].as_str(), Some("follow" | "last" | "work" | "app" | "titled")))
             .collect();
         let default = match message["default"].as_str() {
             Some(d @ ("last" | "app")) => d.to_string(),
@@ -505,5 +604,30 @@ fn about_open(message: &Value) {
     if path.is_file() {
         let notepad = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into()).join("System32").join("notepad.exe");
         let _ = std::process::Command::new(notepad).arg(&path).spawn();
+    }
+}
+
+#[cfg(test)]
+mod open_request_tests {
+    use super::open_request;
+    fn a(v: &[&str]) -> Vec<String> {
+        std::iter::once("rittoku-ime-settings.exe").chain(v.iter().copied()).map(String::from).collect()
+    }
+    #[test]
+    fn the_request_from_the_menu() {
+        let r = open_request(&a(&["--register", "傘", "かさ"])).unwrap();
+        assert_eq!((r["kind"].as_str(), r["word"].as_str(), r["reading"].as_str()), (Some("register"), Some("傘"), Some("かさ")));
+        // 読みが推せなかったとき（空の字・無い）
+        assert_eq!(open_request(&a(&["--register", "鬱金", ""])).unwrap()["reading"], "");
+        assert_eq!(open_request(&a(&["--register", "鬱金"])).unwrap()["reading"], "");
+        let r = open_request(&a(&["--learn", "雨が降る。"])).unwrap();
+        assert_eq!((r["kind"].as_str(), r["text"].as_str()), (Some("learn"), Some("雨が降る。")));
+        // 頼みでない・字が無い・長すぎる
+        assert!(open_request(&a(&[])).is_none());
+        assert!(open_request(&a(&["--register"])).is_none());
+        assert!(open_request(&a(&["--learn", ""])).is_none());
+        assert!(open_request(&a(&["--learn", &"あ".repeat(201)])).is_none());
+        // 入力モードのメニューの「不具合報告…」
+        assert_eq!(open_request(&a(&["--report"])).unwrap()["kind"], "report");
     }
 }

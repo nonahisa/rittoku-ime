@@ -15,7 +15,8 @@
 //!
 //! 話し方：標準入出力で1行ごとの JSON。
 //! - 頼み `{"id", "before", "reading", "n", "timeout_ms", "private"?}` → 答え `{"id", "lines": [...]}` か `{"id", "skipped": "off|busy|unreachable|timeout"}`
-//! - 温める `{"id", "warm": true}` → `{"id", "warmed": true}`（IME を入れたときに1回。モデルを読み込むだけ）
+//! - 温める `{"id", "warm": true}` → `{"id", "warmed": true}`（IME が係を起こしたときに1回。モデルを読み込むだけ）
+//! - 10分頼みが無ければ自分で止まる（作者の選び B。IME は、そのアプリで初めて打ったときに起こし、止まっていれば次に打ったときに起こし直す）
 //! - 先回り：打つたびに頼み直されるので、あとから続きの頼みが来ていれば、前の頼みは伸ばす途中でやめて
 //!   `{"id", "skipped": "stale"}` を返す。Ollama には `keep_alive` 30分を渡し、書いている間はモデルを下ろさせない
 //! - 設定の問い `{"id", "config": true}` → `{"id", "enabled", "lines", "wait_ms", "mode"}`（予測の形では `lines` は句の数）（手が止まってから頼むまでの間は、呼ぶ側が `wait_ms` で数える）
@@ -356,7 +357,18 @@ fn answer(req: &Value, stale: &dyn Fn() -> bool) -> Value {
 /// 読んだ頼みの列（読むのは別のスレッド。頼みを処理している間も、あとから来た頼みが見える）。None は読み終わり
 type Queue = Arc<(Mutex<(VecDeque<Option<Value>>, bool)>, Condvar)>;
 
+/// 頼みが無ければ自分で止まるまでの間（作者の選び B、母艦経由：10分）。試しでは `RITTOKU_SAKIYOMI_IDLE_MS` で短くする。
+/// 止まるのは頼みと頼みの間だけ（札を持ったまま止まらない）。IME の側は、次に打ったときに起こし直す
+fn idle_limit() -> Duration {
+    std::env::var("RITTOKU_SAKIYOMI_IDLE_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(10 * 60))
+}
+
 fn main() {
+    let idle = idle_limit();
     let q: Queue = Arc::new((Mutex::new((VecDeque::new(), false)), Condvar::new()));
     let reader = q.clone();
     std::thread::spawn(move || {
@@ -387,7 +399,12 @@ fn main() {
                 if g.1 {
                     return;
                 }
-                g = cv.wait(g).unwrap();
+                let (next, waited) = cv.wait_timeout(g, idle).unwrap();
+                g = next;
+                if waited.timed_out() && g.0.is_empty() {
+                    eprintln!("{}", json!({"idle_exit_ms": idle.as_millis() as u64}));
+                    return;
+                }
             }
         };
         // あとに続きの頼みが待っていれば、この頼みは古い

@@ -15,14 +15,14 @@ fn the_about_card_names_where_the_parts_come_from() {
         "Diphylleia-v1.0-flash・Nandina-v1.0-tiny（Apache-2.0",
         "setsuna-ime-dict（CC BY-SA 4.0",
         "JMdict（EDRDG）から作った表。CC BY-SA 4.0",
-        "ONNX Runtime（MIT）",
         "id=\"about_notices\"",
         "id=\"about_license\"",
         "<div class=\"title\">Rittoku IME</div>",
     ] {
         assert!(about.contains(want), "{want}");
     }
-    for gone in ["Cymbidium", "Aster", "zenz", "0.2.1", "0.2.3"] {
+    // 0.8.0-beta.2 から ONNX Runtime を配らないので、その行も無い（a4215f5 で画面から外した）
+    for gone in ["Cymbidium", "Aster", "zenz", "0.2.1", "0.2.3", "ONNX Runtime"] {
         assert!(!about.contains(gone), "{gone} は今の中身に無い");
     }
     // 設定の画面の題も
@@ -44,10 +44,14 @@ fn works_reads_and_writes_the_rules() {
     let msg = json!({"default": "last", "rules": [
         {"app": "notepad.exe", "use": "work", "workUid": "u1"},
         {"app": " ", "use": "last"},
-        {"app": "chrome.exe", "title": "カクヨム", "use": "bad"}]});
+        {"app": "chrome.exe", "title": "カクヨム", "use": "bad"},
+        {"app": "chrome.exe", "title": ["カクヨム", "編集"], "use": "titled"}]});
     let r = works("works_save", &msg);
     assert_eq!(r["default"], "last");
-    assert_eq!(r["rules"], json!([{"app": "notepad.exe", "use": "work", "workUid": "u1"}]));
+    // 題名の作品（titled）と、言葉の並びの題名は残る（投稿サイト）
+    assert_eq!(r["rules"], json!([
+        {"app": "notepad.exe", "use": "work", "workUid": "u1"},
+        {"app": "chrome.exe", "title": ["カクヨム", "編集"], "use": "titled"}]));
     let saved: Value = serde_json::from_slice(&std::fs::read(d.join("app-dictionaries.json")).unwrap()).unwrap();
     assert_eq!(saved["v"], 1);
     std::fs::remove_dir_all(&d).unwrap();

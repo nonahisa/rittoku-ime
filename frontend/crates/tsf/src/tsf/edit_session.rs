@@ -35,6 +35,10 @@ pub struct ActionEditSession {
     /// オリジナルIME：括弧の対で足した閉じ括弧の数と、縦書きか（アプリが答えたとき）。Chromium は IME からの
     /// カーソルの置き直しを受けないので、呼び手が矢印のキーをこの数だけ送る（key_event_sink::send_pair_arrows）
     pub(crate) pair_arrows: Rc<Cell<Option<(u32, Option<bool>)>>>,
+    /// rittoku: 再変換：打つ字をこの範囲（選んだ字）の上に始める
+    pub(crate) start_range: Option<ITfRange>,
+    /// rittoku: 再変換の元の字を戻す確定：括弧の対を足さず、そのまま書く
+    pub(crate) restore: bool,
 }
 
 impl ActionEditSession {
@@ -58,6 +62,8 @@ impl ActionEditSession {
             panicked: Rc::new(Cell::new(false)),
             pair_caret: Rc::new(RefCell::new(None)),
             pair_arrows: Rc::new(Cell::new(None)),
+            start_range: None,
+            restore: false,
         }
     }
 }
@@ -115,8 +121,14 @@ impl ActionEditSession {
             return Ok(());
         }
         unsafe {
-            let insert_at_sel: ITfInsertAtSelection = self.context.cast()?;
-            let range = insert_at_sel.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[])?;
+            // rittoku: 再変換は選んだ範囲の上に始める（その範囲が打つ字に置き換わる）
+            let range = match &self.start_range {
+                Some(r) => r.clone(),
+                None => {
+                    let insert_at_sel: ITfInsertAtSelection = self.context.cast()?;
+                    insert_at_sel.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[])?
+                }
+            };
             let ctx_comp: ITfContextComposition = self.context.cast()?;
             let new_comp = ctx_comp.StartComposition(ec, &range, &self.composition_sink)?;
             *comp = Some(new_comp);
@@ -286,9 +298,14 @@ impl ActionEditSession {
             if let Some(ref composition) = *comp {
                 unsafe {
                     let range = composition.GetRange()?;
-                    let next = char_after(ec, &range);
+                    let after = line_after(ec, &range);
                     let line_before = line_before(ec, &range);
-                    let closers = crate::pairs::closers_for(text, next, line_before.as_deref());
+                    // rittoku: 再変換の元の字を戻すときは足さない
+                    let closers = if self.restore {
+                        String::new()
+                    } else {
+                        crate::pairs::closers_for(text, after.as_deref(), line_before.as_deref())
+                    };
                     // 行の頭かどうか（字は書かない）。開き括弧を確定したのに足さなかったときも残す
                     let head = match line_before.as_deref() {
                         None => "unseen",
@@ -299,7 +316,7 @@ impl ActionEditSession {
                         setsuna_core::diagnostics::log(format!(
                             "pair: closers={} next={} line={head}",
                             closers.chars().count(),
-                            if next.is_some() { "seen" } else { "unseen" }
+                            if after.is_some() { "seen" } else { "unseen" }
                         ));
                     } else if text.chars().any(|c| crate::pairs::closer_of(c).is_some()) {
                         setsuna_core::diagnostics::log(format!("pair: none line={head}"));

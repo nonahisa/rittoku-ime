@@ -48,7 +48,9 @@ use setsuna_core::rewrite_client::{self, RewriteClient};
     ITfCompositionSink,
     ITfDisplayAttributeProvider,
     ITfThreadMgrEventSink,
-    ITfCompartmentEventSink
+    ITfCompartmentEventSink,
+    // rittoku: Windows の再変換の口（reconversion.rs）
+    ITfFunctionProvider
 )]
 pub struct SetsunaTextService {
     pub(crate) inner: RefCell<Inner>,
@@ -143,6 +145,8 @@ pub(crate) struct Inner {
     /// The next activation is a swap (the shim's, `SetsunaCoreSwapIn`):
     /// the state of the text service this one replaces.
     pub(crate) swap_in: Option<SwapState>,
+    /// rittoku: 再変換で選んだ範囲。次の打つ字はこの範囲の上に始める（apply_actions が取る）
+    pub(crate) reconvert_range: Option<ITfRange>,
 }
 
 /// What a text service hands the one that replaces it in a swap (the shim
@@ -231,6 +235,7 @@ impl SetsunaTextService {
                 window_made: None,
                 engine_retry_at: None,
                 swap_in: None,
+                reconvert_range: None,
             }),
         }
     }

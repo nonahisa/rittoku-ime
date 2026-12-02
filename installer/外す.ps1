@@ -50,7 +50,7 @@ if (Test-Path -LiteralPath $got) {
   Get-ChildItem -LiteralPath (Join-Path $Root "models") -Directory -Recurse | Sort-Object { $_.FullName.Length } -Descending |
     Where-Object { -not (Get-ChildItem -LiteralPath $_.FullName -Force) } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
 }
-foreach ($f in "版.txt", "部品.txt", "installed.toml") { Remove-Item -LiteralPath (Join-Path $Root $f) -Force -ErrorAction SilentlyContinue }
+foreach ($f in "版.txt", "部品.txt", "installed.toml", "rittoku-ime.ico") { Remove-Item -LiteralPath (Join-Path $Root $f) -Force -ErrorAction SilentlyContinue }
 Remove-Item -LiteralPath (Join-Path $UserRoot "版.txt") -Force -ErrorAction SilentlyContinue
 Say "外しました。学習・設定・控えは残しています（$UserRoot\控え、$Roaming\rittoku-ime）"
 if ($left) { Say "使われていて消せなかった部品：$($left -join '・')（Windows を起こし直したあとに消せます）" }
