@@ -13,7 +13,7 @@
 //! 元のファイルには手を入れない（構造の整理の方針）。元の版を上げたときは、元の server.rs・win.rs の Pipe と見比べる。
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
@@ -72,6 +72,16 @@ fn open_log(path: &Path) -> Option<std::fs::File> {
     std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
 }
 
+// 安全の直し（元の 3a15da4）：このサーバーの pid の証しの印。
+// 相手のプロセスを見られない客（AppContainer の中の IME）は、印が指すサーバーとだけ話す
+static PROOF: OnceLock<PathBuf> = OnceLock::new();
+
+fn drop_proof() {
+    if let Some(path) = PROOF.get() {
+        setsuna_pipe::win::remove_proof(path);
+    }
+}
+
 struct Job {
     line: String,
     reply: mpsc::Sender<String>,
@@ -91,6 +101,12 @@ pub fn serve<S: Service + 'static>(opts: ServeOptions, load: impl FnOnce() -> Re
     };
     let log = opts.log.as_deref().and_then(open_log);
     let _ = LOG.set((opts.label, log.map(Mutex::new)));
+    match setsuna_pipe::win::write_proof(&opts.pipe_name, &opts.user_sid) {
+        Ok(path) => {
+            let _ = PROOF.set(path);
+        }
+        Err(e) => say(format!("no proof of this server for AppContainers: {e}")),
+    }
     let clients = Arc::new(Mutex::new(Clients { connected: 0, since: Instant::now() }));
     let (jobs, queue) = mpsc::channel::<Job>();
     let (up, ready) = mpsc::channel::<Result<String>>();
@@ -104,6 +120,7 @@ pub fn serve<S: Service + 'static>(opts: ServeOptions, load: impl FnOnce() -> Re
                 fn drop(&mut self) {
                     if thread::panicking() {
                         say("the worker panicked, exiting");
+                        drop_proof();
                         std::process::exit(1);
                     }
                 }
@@ -124,6 +141,7 @@ pub fn serve<S: Service + 'static>(opts: ServeOptions, load: impl FnOnce() -> Re
         Ok(Ok(line)) => line.into(),
         Ok(Err(e)) | Err(e) => {
             say(format!("{e:#}"));
+            drop_proof();
             return Err(e);
         }
     };
@@ -247,6 +265,7 @@ fn work<S: Service>(mut service: S, queue: &mpsc::Receiver<Job>, clients: &Mutex
         let c = lock(clients);
         if c.connected == 0 && c.since.elapsed() >= exit_after {
             say(format!("no client for {exit_after:?}, exiting"));
+            drop_proof();
             std::process::exit(0);
         }
     }
@@ -503,6 +522,14 @@ mod tests {
                 format!("echo {line}")
             }
         }
+        // 受け口は証しの印を %USERPROFILE%\AppData\Local\setsuna-ime\pipe に書く。本物の置き場に触れないよう、
+        // USERPROFILE を一時のフォルダーへ向けて流したときだけ動く（しくじりの守り）
+        let dir = setsuna_pipe::win::pipe_dir().expect("USERPROFILE が無い");
+        assert!(
+            dir.starts_with(std::env::temp_dir()),
+            "USERPROFILE を一時のフォルダーへ向けて流す（いまの印の置き場：{}）",
+            dir.display()
+        );
         let name = format!(r"\\.\pipe\rittoku-guard-test-{}", std::process::id());
         let user = setsuna_pipe::win::user_sid().unwrap();
         let opts = ServeOptions {
@@ -524,6 +551,8 @@ mod tests {
         let mut l = String::new();
         r.read_line(&mut l).unwrap();
         assert_eq!(l.trim(), r#"{"ready":true}"#);
+        // 安全の直し（元の 3a15da4）：受け口は、AppContainer の客のために、この名前の証しの印（このプロセスの pid）を置く
+        assert_eq!(setsuna_pipe::win::proof_pid(&name), Some(std::process::id()));
         let mut w = &pipe;
         w.write_all(b"{\"id\":1,\"notice\":{\"commit\":{\"text\":\"a\"}}}\n").unwrap();
         l.clear();

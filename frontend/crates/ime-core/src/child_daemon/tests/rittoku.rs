@@ -72,7 +72,7 @@ fn a_request_the_engine_never_answers_does_not_hold_up_typing() {
         shared.cv.notify_all();
     }
     assert!(shared
-        .analyze(&["今日".to_string()], Duration::from_millis(20))
+        .analyze(&[crate::engine_client::AnalyzeRequest::of("今日")], Duration::from_millis(20))
         .is_none());
     assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
     assert!(!writer.is_finished(), "the writer waits for the answer");

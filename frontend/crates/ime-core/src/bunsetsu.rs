@@ -27,6 +27,7 @@
 use std::collections::HashMap;
 
 use crate::engine_client::Word;
+use crate::reading_align::{is_kanji, unvoiced};
 use crate::segments::Segment;
 
 /// Cost of a reading that differs from a word's only by voicing.
@@ -35,43 +36,6 @@ pub const VOICE: i32 = 1000;
 fn hira(s: &str) -> Vec<char> {
     use unicode_normalization::UnicodeNormalization;
     s.nfkc().map(crate::reading_align::to_hira).collect()
-}
-
-const VOICED: [(char, char); 26] = [
-    ('が', 'か'),
-    ('ぎ', 'き'),
-    ('ぐ', 'く'),
-    ('げ', 'け'),
-    ('ご', 'こ'),
-    ('ざ', 'さ'),
-    ('じ', 'し'),
-    ('ず', 'す'),
-    ('ぜ', 'せ'),
-    ('ぞ', 'そ'),
-    ('だ', 'た'),
-    ('ぢ', 'ち'),
-    ('づ', 'つ'),
-    ('で', 'て'),
-    ('ど', 'と'),
-    ('ば', 'は'),
-    ('び', 'ひ'),
-    ('ぶ', 'ふ'),
-    ('べ', 'へ'),
-    ('ぼ', 'ほ'),
-    ('ぱ', 'は'),
-    ('ぴ', 'ひ'),
-    ('ぷ', 'ふ'),
-    ('ぺ', 'へ'),
-    ('ぽ', 'ほ'),
-    ('ゔ', 'う'),
-];
-
-fn unvoiced(c: char) -> char {
-    VOICED.iter().find(|(v, _)| *v == c).map_or(c, |&(_, u)| u)
-}
-
-fn is_kanji(c: char) -> bool {
-    matches!(c, '\u{3400}'..='\u{9fff}' | '々' | '〆' | 'ヵ' | 'ヶ')
 }
 
 fn is_digit(c: char) -> bool {
@@ -154,6 +118,74 @@ pub fn word_starts(words: &[Word], reading: &str) -> Option<Vec<usize>> {
     best.remove(&r.len()).map(|(_, path)| path)
 }
 
+pub fn misread(words: &[Word], reading: &str) -> Vec<usize> {
+    let lower =
+        |v: Vec<char>| -> Vec<char> { v.into_iter().map(|c| c.to_ascii_lowercase()).collect() };
+    let r = lower(hira(reading));
+    let ru: Vec<char> = r.iter().map(|&c| unvoiced(c)).collect();
+    let n = words.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let opts: Vec<Vec<Vec<char>>> = words
+        .iter()
+        .map(|w| options(w).into_iter().map(|(o, _)| lower(o)).collect())
+        .collect();
+    let reads = |p: usize, o: &[char]| {
+        let q = p + o.len();
+        q <= r.len()
+            && (r[p..q] == o[..] || ru[p..q].iter().copied().eq(o.iter().map(|&c| unvoiced(c))))
+    };
+    let mut fwd: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    fwd[0].push(0);
+    for i in 0..n {
+        let mut next: Vec<usize> = fwd[i]
+            .iter()
+            .flat_map(|&p| {
+                opts[i]
+                    .iter()
+                    .filter(move |o| reads(p, o))
+                    .map(move |o| p + o.len())
+            })
+            .collect();
+        next.sort_unstable();
+        next.dedup();
+        fwd[i + 1] = next;
+    }
+    if fwd[n].contains(&r.len()) {
+        return Vec::new();
+    }
+    let mut bwd: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    bwd[n].push(r.len());
+    for i in (0..n).rev() {
+        let mut prev: Vec<usize> = bwd[i + 1]
+            .iter()
+            .flat_map(|&q| {
+                opts[i]
+                    .iter()
+                    .filter(move |o| o.len() <= q && reads(q - o.len(), o))
+                    .map(move |o| q - o.len())
+            })
+            .collect();
+        prev.sort_unstable();
+        prev.dedup();
+        bwd[i] = prev;
+    }
+    let head = (0..=n).rev().find(|&i| !fwd[i].is_empty()).unwrap_or(0);
+    let tail = (0..=n).find(|&j| !bwd[j].is_empty()).unwrap_or(n);
+    let (a, b) = if head <= tail {
+        (head, tail)
+    } else {
+        (tail, head)
+    };
+    let (a, b) = if a == b {
+        (a.saturating_sub(1), (b + 1).min(n))
+    } else {
+        (a, b.min(n))
+    };
+    (a..b).collect()
+}
+
 const OWN: [&str; 11] = [
     "名詞",
     "代名詞",
@@ -207,9 +239,13 @@ fn starts_segment(prev: &Word, w: &Word) -> bool {
         return prev.pos != "接頭辞";
     }
     if pos2 == "数詞" && prev.pos2 == "数詞" {
-        return true;
+        return !prev.surface.chars().last().is_some_and(is_numeral);
     }
     !(noun(pos) && noun(&prev.pos)) && prev.pos != "接頭辞"
+}
+
+fn is_numeral(c: char) -> bool {
+    c.is_numeric() || "〇一二三四五六七八九十百千万億兆".contains(c)
 }
 
 /// The words each segment after the first starts at.
@@ -228,7 +264,7 @@ pub fn cut(
     reading: &str,
     words: &[Word],
     starts: &[usize],
-) -> Option<(Vec<usize>, Vec<Segment>)> {
+) -> Option<(Vec<usize>, Vec<Segment>, bool)> {
     let n = text.chars().count();
     let reading_len = reading.chars().count();
     if words.is_empty() || starts.len() != n || reading_len == 0 {
@@ -249,6 +285,7 @@ pub fn cut(
     let placed = (hira(reading).len() == reading_len)
         .then(|| word_starts(words, reading))
         .flatten();
+    let is_placed = placed.is_some();
     if let Some(ws) = placed {
         for (k, w) in words.iter().enumerate() {
             let (a, b) = (ws[k], ws.get(k + 1).copied().unwrap_or(reading_len));
@@ -280,7 +317,7 @@ pub fn cut(
         reading: (read_start, reading_len),
         text: (text_start, n),
     });
-    Some((fixed, out))
+    Some((fixed, out, is_placed))
 }
 
 #[cfg(test)]
@@ -311,6 +348,18 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn the_words_that_do_not_read_as_typed_are_misread() {
+        let w = words("今日/きょう/名詞 は/は/助詞 天気/てんき/名詞");
+        assert!(misread(&w, "きょうはてんき").is_empty());
+        assert_eq!(misread(&w, "きょうはでんき"), Vec::<usize>::new());
+        assert_eq!(misread(&w, "きょうはげんき"), vec![2]);
+        let w = words("東京/とうきょう/名詞 に/に/助詞 行く/いく/動詞");
+        assert_eq!(misread(&w, "きょうとにいく"), vec![0]);
+        let w = words("GitHub/-/名詞 を/を/助詞 使う/つかう/動詞");
+        assert!(misread(&w, "githubをつかう").is_empty());
+    }
+
     fn texts(text: &str, reading: &str, segs: &[Segment]) -> Vec<(String, String)> {
         let t: Vec<char> = text.chars().collect();
         let r: Vec<char> = reading.chars().collect();
@@ -325,7 +374,7 @@ mod tests {
     }
 
     fn cut_of(text: &str, reading: &str, spec: &str, starts: &[usize]) -> Vec<(String, String)> {
-        let (_, segs) = cut(text, reading, &words(spec), starts).unwrap();
+        let (_, segs, _) = cut(text, reading, &words(spec), starts).unwrap();
         texts(text, reading, &segs)
     }
 
@@ -351,7 +400,7 @@ mod tests {
         });
         assert!(cut("前に", "まえに", &w, &[0, 2]).is_none());
         // a reading NFKC makes longer (… is ...): the starts given stay
-        let (fixed, _) = cut(
+        let (fixed, _, _) = cut(
             "前…に",
             "まえ…に",
             &words("前/まえ/名詞/普通名詞 …/…/補助記号/一般 に/に/助詞/格助詞"),
@@ -404,6 +453,30 @@ mod tests {
     }
 
     #[test]
+    fn a_numeral_after_a_numeral_starts_a_segment_only_after_a_counter() {
+        let spec = "合計/ごうけい/名詞/普通名詞 で/で/助詞/格助詞 3万/さんまん/名詞/数詞 \
+                    5千円/ごせんえん/名詞/数詞 かかっ/かかっ/動詞/非自立可能 た/た/助動詞";
+        let text = "合計で3万5千円かかった";
+        let reading = "ごうけいで3まん5せんえんかかった";
+        let starts = (0..text.chars().count()).collect::<Vec<_>>();
+        assert_eq!(
+            cut_of(text, reading, spec, &starts),
+            pairs(&[
+                ("合計で", "ごうけいで"),
+                ("3万5千円かかった", "3まん5せんえんかかった")
+            ])
+        );
+        let spec = "二/に/名詞/数詞 十歳/じゅっさい/名詞/数詞 の/の/助詞/格助詞";
+        let text = "二十歳の";
+        let reading = "にじゅっさいの";
+        let starts = (0..text.chars().count()).collect::<Vec<_>>();
+        assert_eq!(
+            cut_of(text, reading, spec, &starts),
+            pairs(&[("二十歳の", "にじゅっさいの")])
+        );
+    }
+
+    #[test]
     fn punctuation_breaks_and_brackets_start() {
         let spec = "なり/なり/動詞/非自立可能 、/、/補助記号/読点 また/また/接続詞 「/「/補助記号/括弧開 \
                     歌/うた/名詞/普通名詞 」/」/補助記号/括弧閉 1/1/名詞/数詞 ,/,/補助記号/読点 310/310/名詞/数詞";
@@ -425,7 +498,7 @@ mod tests {
     fn the_words_correct_the_engines_char_starts() {
         // the engine put 法 at the の: ま|ほうの
         let spec = "魔法/まほう/名詞/普通名詞 の/の/助詞/格助詞 呪文/じゅもん/名詞/普通名詞";
-        let (fixed, segs) = cut(
+        let (fixed, segs, _) = cut(
             "魔法の呪文",
             "まほうのじゅもん",
             &words(spec),

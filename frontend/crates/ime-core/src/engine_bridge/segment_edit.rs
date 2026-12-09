@@ -1,19 +1,19 @@
 //! Segment editing (bunsetsu resize, focus movement, per-segment conversion
 //! and continuation, and F6–F10 form conversion of the focused segment).
 
-use chrono::Local;
-
 use crate::char_forms::{self, Form};
 use crate::engine_client::EngineResult;
 use crate::segmented::Segmented;
 
-use super::state::{consumed, not_consumed, Phase, ANALYSIS_WAIT};
+use super::state::{consumed, not_consumed, Phase};
 use super::{Action, EngineBridge, KeyOutcome};
 
 impl EngineBridge {
     /// Shift+← / Shift+→: resize the focused segment by one reading char
     /// (moving the cursor while composing).
     pub fn handle_resize(&mut self, delta: i32) -> KeyOutcome {
+        // the list the preview went without, whole for this key
+        self.finish_list_now(true);
         match &self.phase {
             Phase::Composing { .. } => self.handle_move_cursor(delta),
             Phase::Converting { .. } => {
@@ -38,9 +38,25 @@ impl EngineBridge {
     /// Switch the Converting phase to segment editing unless it is already;
     /// false when the conversion cannot be segmented.
     pub(super) fn ensure_segmented(&mut self) -> bool {
-        let date_now = self.comp.date_time_now.unwrap_or_else(Local::now);
-        let date_time_enabled = self.cfg.date_time_enabled;
-        let char_rules = self.cfg.char_rules.clone();
+        let chosen = match &self.phase {
+            Phase::Converting {
+                candidates,
+                selected,
+                seg: None,
+            } => candidates.get(*selected).cloned(),
+            _ => None,
+        };
+        let words = chosen
+            .as_deref()
+            .and_then(|c| self.analysis(c, &self.comp.list_reading));
+        let lexicon = self.lexicon.clone();
+        let scores = &self.comp.list_scores;
+        let top = scores.values().copied().fold(f32::NEG_INFINITY, f32::max);
+        let close = |c: &String| {
+            scores
+                .get(c)
+                .is_none_or(|&s| s >= top - super::state::NO_LEXICON_MARGIN)
+        };
         let Phase::Converting {
             candidates,
             selected,
@@ -55,57 +71,50 @@ impl EngineBridge {
         if self.comp.list_reading.is_empty() || self.comp.covers_typed {
             return false;
         }
-        // a segment's own conversions take over from the whole sentence's rerank
-        if self.comp.rerank.take().is_some() {
-            if let Some(r) = &self.reranker {
-                r.cancel();
-            }
-        }
-        // the engine's analysis of the conversion cut, when it has an analyzer
-        let words = candidates.get(*selected).and_then(|chosen| {
-            let client = self.client.as_ref()?;
-            client
-                .analyze(std::slice::from_ref(chosen), ANALYSIS_WAIT)?
-                .pop()
-        });
+        let chosen = candidates.get(*selected).cloned();
+        let pieces_of: Vec<String> = candidates
+            .iter()
+            .enumerate()
+            .filter(|&(i, c)| i == *selected || close(c))
+            .map(|(_, c)| c.clone())
+            .collect();
+        let at = chosen
+            .as_ref()
+            .and_then(|c| pieces_of.iter().position(|x| x == c))
+            .unwrap_or(0);
         *seg = Segmented::build(
             &self.comp.list_reading,
-            candidates,
-            *selected,
+            &pieces_of,
+            at,
             &self.comp.list_starts,
             words.as_deref(),
+            lexicon.as_deref(),
         );
-        if let Some(s) = seg.as_mut() {
-            // each segment offers its own hiragana / katakana, as a whole
-            // conversion does
-            for k in 0..s.segs.len() {
-                let reading = s.reading_of(k);
-                let cands = std::mem::take(&mut s.segs[k].cands);
-                // the text the segment was cut to stays, even a hiragana other
-                // than its reading's (a corrected reading's, ありがとう of ありがと)
-                let cut = cands.first().cloned();
-                let cands = with_romaji_kana(
-                    &reading,
-                    crate::kana_candidates::arrange(&reading, cut.as_deref(), cands),
-                );
-                let generated = if date_time_enabled {
-                    char_rules.apply(crate::date_time::candidates(&reading, &date_now))
-                } else {
-                    Vec::new()
-                };
-                let chosen = cands.first().cloned();
-                s.segs[k].cands = crate::date_time::insert(&reading, cands, generated);
-                if let Some(chosen) = chosen {
-                    s.segs[k].selected = s.segs[k]
-                        .cands
-                        .iter()
-                        .position(|c| *c == chosen)
-                        .unwrap_or(0);
-                }
+        let segments = self.segmented().map_or(0, |s| s.segs.len());
+        for k in 0..segments {
+            let Phase::Converting { seg: Some(s), .. } = &mut self.phase else {
+                break;
+            };
+            let reading = s.reading_of(k);
+            let cands = std::mem::take(&mut s.segs[k].cands);
+            let cut = cands.first().cloned();
+            let mut list = with_romaji_kana(
+                &reading,
+                self.finish_list(&reading, cut.as_deref(), cands, false),
+            );
+            if let Some(cut) = cut.as_ref().filter(|c| !list.contains(c)) {
+                list.insert(0, cut.clone());
             }
+            let Phase::Converting { seg: Some(s), .. } = &mut self.phase else {
+                break;
+            };
+            s.segs[k].selected = cut
+                .as_ref()
+                .and_then(|c| list.iter().position(|x| x == c))
+                .unwrap_or(0);
+            s.segs[k].cands = list;
         }
         self.comp.seg_requests.clear();
-        let segments = self.segmented().map_or(0, |s| s.segs.len());
         for k in 0..segments {
             self.learn_segment(k, false);
         }
@@ -143,29 +152,48 @@ impl EngineBridge {
         let Some(learning) = self.learning.as_mut() else {
             return;
         };
+        // a form the choices put up (`Learning::rerank`) goes in as this
+        // segment's, the others kept as they are
+        let piece = |c: &str| {
+            c.strip_prefix(before.as_str())
+                .and_then(|c| c.strip_suffix(after.as_str()))
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+        };
         let Some(top) = learning
+            // rittoku: 学習は Rittoku の形のまま（作者の決め）。元の dc60ffb の rerank_with（無い一覧へ入れる）は使わない
             .rerank(&reading, sentences.clone())
             .into_iter()
             .next()
         else {
             return;
         };
-        let Some(best) = sentences.iter().position(|c| *c == top).filter(|&b| b > 0) else {
+        let best = sentences.iter().position(|c| *c == top);
+        if best == Some(0) {
             return;
-        };
+        }
         let Phase::Converting { seg: Some(s), .. } = &mut self.phase else {
             return;
         };
         let seg = &mut s.segs[k];
-        let at = order[best];
-        let c = seg.cands.remove(at);
+        let c = match best {
+            Some(best) => {
+                let at = order[best];
+                let c = seg.cands.remove(at);
+                if at < seg.selected {
+                    seg.selected -= 1;
+                }
+                c
+            }
+            None => match piece(&top) {
+                Some(c) => c,
+                None => return,
+            },
+        };
         if fresh {
             seg.cands.insert(0, c);
             seg.selected = 0;
         } else {
-            if at < seg.selected {
-                seg.selected -= 1;
-            }
             seg.cands.insert(seg.selected + 1, c);
         }
     }
@@ -187,7 +215,7 @@ impl EngineBridge {
         if let Some(last) = texts.last_mut() {
             *last = self.with_pending(std::mem::take(last));
         }
-        vec![
+        let mut actions = vec![
             Action::UpdateSegments {
                 segments: texts,
                 focus: s.focus,
@@ -197,7 +225,9 @@ impl EngineBridge {
                 selected: focused.selected,
                 at: s.focus_utf16_offset(),
             },
-        ]
+        ];
+        actions.extend(self.segment_marks());
+        actions
     }
 
     /// Convert segment `k`'s own reading, with the segments before it as

@@ -442,6 +442,10 @@ mod tests {
         assert!(!is_newer("0.4.0", "0.4.0"));
         assert!(!is_newer("0.3.0", "0.4.0"));
         assert!(is_newer("0.4.0", "前の入れ方"));
+        // （beta を使わず、直しはパッチ）：beta.14 の次の 0.9.1 は新しい。0.10.0 はさらに新しい
+        assert!(is_newer("0.9.1", "0.9.0-beta.14"));
+        assert!(is_newer("0.10.0", "0.9.1"));
+        assert!(!is_newer("0.9.0-beta.14", "0.9.1"));
         assert!(!is_newer("壊れた", "0.1.0"));
     }
 

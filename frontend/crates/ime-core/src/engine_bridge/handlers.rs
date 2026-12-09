@@ -4,7 +4,7 @@ use chrono::Local;
 
 use crate::char_forms::{self, Form};
 
-use super::state::{consumed, not_consumed, FormShown, Phase};
+use super::state::{consumed, not_consumed, FormShown, Phase, LIVE_MIN_DISPATCH_CHARS};
 use super::{Action, EngineBridge, KeyOutcome};
 
 impl EngineBridge {
@@ -16,6 +16,8 @@ impl EngineBridge {
     /// On the predictions open (Tab while typing), the prediction is
     /// forgotten instead (`forget_prediction`).
     pub fn handle_forget_candidate(&mut self) -> KeyOutcome {
+        // the list the preview went without, whole for this key
+        self.finish_list_now(true);
         let Some(reading) = self.shown_reading() else {
             return not_consumed();
         };
@@ -52,6 +54,12 @@ impl EngineBridge {
         } else if stays {
             return consumed(vec![Action::Status {
                 text: "この候補は非表示にできません".to_string(),
+            }]);
+        } else if self.ctx.private_field {
+            // a field that asks for no learning keeps no history, the
+            // candidates hidden there neither
+            return consumed(vec![Action::Status {
+                text: "この欄では候補を非表示にできません".to_string(),
             }]);
         } else {
             match self.hidden.as_mut().map(|h| h.hide(&reading, &cand)) {
@@ -98,6 +106,79 @@ impl EngineBridge {
             _ => Vec::new(),
         };
         actions.push(status);
+        consumed(actions)
+    }
+
+    pub fn handle_pin_candidate(&mut self, index: usize) -> KeyOutcome {
+        self.finish_list_now(true);
+        let Some(reading) = self.list_reading_shown() else {
+            return not_consumed();
+        };
+        let status = |text: &str| Action::Status {
+            text: text.to_string(),
+        };
+        if self.form_shown().is_some() || self.comp.prediction.is_some() {
+            return consumed(vec![status("この候補は固定できません")]);
+        }
+        if self.ctx.private_field {
+            return consumed(vec![status("この欄では候補を固定できません")]);
+        }
+        let cand = match &self.phase {
+            Phase::Converting { seg: Some(s), .. } => s.segs[s.focus].cands.get(index).cloned(),
+            Phase::Converting { candidates, .. } => candidates.get(index).cloned(),
+            _ => return not_consumed(),
+        };
+        let (Some(cand), Some(pinned)) = (cand, self.pinned.as_mut()) else {
+            return consumed(Vec::new());
+        };
+        let was = pinned.first_of(&reading) == Some(cand.as_str());
+        let done = if was {
+            pinned.unpin(&reading, &cand)
+        } else {
+            pinned.pin(&reading, &cand)
+        };
+        if let Err(e) = done {
+            tracing::warn!("pin failed: {e}");
+            return consumed(Vec::new());
+        }
+        let mut actions = match &mut self.phase {
+            Phase::Converting { seg: Some(s), .. } => {
+                let f = &mut s.segs[s.focus];
+                if !was {
+                    f.cands.retain(|c| c != &cand);
+                    f.cands.insert(0, cand.clone());
+                    f.selected = 0;
+                }
+                self.segment_actions()
+            }
+            Phase::Converting {
+                candidates,
+                selected,
+                ..
+            } => {
+                if !was {
+                    candidates.retain(|c| c != &cand);
+                    candidates.insert(0, cand.clone());
+                    *selected = 0;
+                }
+                let (list, sel) = (candidates.clone(), *selected);
+                vec![
+                    Action::UpdatePreedit {
+                        text: self.with_pending(list[sel].clone()),
+                    },
+                    Action::ShowCandidates {
+                        list,
+                        selected: sel,
+                    },
+                ]
+            }
+            _ => Vec::new(),
+        };
+        actions.push(status(if was {
+            "固定を解除しました"
+        } else {
+            "先頭に固定しました"
+        }));
         consumed(actions)
     }
 
@@ -302,6 +383,8 @@ impl EngineBridge {
     }
 
     pub fn handle_backspace(&mut self) -> KeyOutcome {
+        // the list the preview went without, whole for this key
+        self.finish_list_now(true);
         match &self.phase {
             Phase::Empty => not_consumed(),
             Phase::Alphabet { buffer } => {
@@ -358,8 +441,77 @@ impl EngineBridge {
     }
 
     pub fn handle_space(&mut self) -> KeyOutcome {
+        let composing = matches!(self.phase, Phase::Composing { .. });
+        let last = composing
+            && self.cfg.space_last_segment
+            && self.composing.live_reading() != super::commands::READING;
+        let out = self.convert_typed(true, last);
+        if last {
+            return self.on_last_segment(out);
+        }
+        out
+    }
+
+    /// `out`, the whole sentence converted (`convert_typed`), as segment
+    /// editing on its last segment: the segments before it stay as
+    /// converted, the list is that segment's. `out` as it is when the
+    /// conversion cannot be cut (no list of its reading yet).
+    fn on_last_segment(&mut self, out: KeyOutcome) -> KeyOutcome {
+        if !out.consumed || !matches!(self.phase, Phase::Converting { seg: None, .. }) {
+            return out;
+        }
+        if !self.ensure_segmented() {
+            // the engine's list of the reading not in yet: cut once it is
+            self.comp.last_segment_due = !self.comp.covers_typed;
+            return out;
+        }
+        // the sentence's preedit and list give way to the segments'; what
+        // else the conversion did stays
+        let mut actions = self.focus_last_segment();
+        actions.extend(out.actions.into_iter().filter(|a| {
+            !matches!(
+                a,
+                Action::UpdatePreedit { .. } | Action::ShowCandidates { .. }
+            )
+        }));
+        consumed(actions)
+    }
+
+    /// Segment editing on the last segment of the conversion cut, its list
+    /// asked for: the segments' preedit and list.
+    pub(super) fn focus_last_segment(&mut self) -> Vec<Action> {
+        if let Phase::Converting { seg: Some(s), .. } = &mut self.phase {
+            s.focus = s.segs.len().saturating_sub(1);
+        }
+        self.query_focused_segment();
+        self.segment_actions()
+    }
+
+    /// Live conversion shows the conversion of all that is typed (not the
+    /// kana Escape brought back, nor one of a reading still being typed).
+    pub(super) fn shows_whole_conversion(&self) -> bool {
+        self.cfg.live_conversion
+            && matches!(self.phase, Phase::Composing { .. })
+            && self.composing.cursor_at_end()
+            && self.composing.pending_romaji().is_empty()
+            && !self.comp.kana_shown
+            && !self.comp.cached_prefix_kanji.is_empty()
+            && self.comp.cached_prefix_reading == self.composing.live_reading()
+    }
+
+    /// Convert the reading typed (the whole sentence's list), or the next
+    /// candidate of a conversion open: by Space (`space`: after English it
+    /// types a space), by ← on the conversion live conversion shows or by a
+    /// suggestion clicked (no space: the English ones among the segments or
+    /// the sentence). `segments`: the conversion opens on its segments
+    /// (`on_last_segment`), where a rewrite of the sentence would not show:
+    /// none is asked for.
+    fn convert_typed(&mut self, space: bool, segments: bool) -> KeyOutcome {
+        // the list the preview went without, whole for this key
+        self.finish_list_now(true);
         // a command's name ends
-        self.ctx.passing = false;
+        // rittoku: 素通ししていたかは、何も打っていない Space の幅に使う（下の Phase::Empty）
+        let was_passing = std::mem::replace(&mut self.ctx.passing, false);
         if self.form_shown().is_some() {
             // Space after F6–F10 converts the reading as usual.
             self.back_to_composing();
@@ -372,7 +524,8 @@ impl EngineBridge {
         // think`), types a space (`Hello world`); Space again, or after
         // Japanese, converts.
         // rittoku: 再変換のあいだは、英字の読み（OK）でも空白を打たずに変換する
-        if self.composing.is_mixed()
+        if space
+            && self.composing.is_mixed()
             && matches!(self.phase, Phase::Composing { .. })
             && self.composing.cursor_at_end()
             && !self.is_reconverting()
@@ -386,18 +539,27 @@ impl EngineBridge {
         let mut previous_dates = Vec::new();
         if matches!(self.phase, Phase::Composing { .. }) {
             self.comp.alt = self.alt_for_space();
+            if !space {
+                // the top with a space after the English is Space's offer
+                if let Some(alt) = self.comp.alt.as_mut() {
+                    alt.ends_english = false;
+                }
+            }
             if self.cfg.date_time_enabled {
                 previous_dates = self
                     .cfg
                     .char_rules
                     .apply(self.date_time_candidates(&self.composing.full_reading()));
                 // Each explicit conversion gets a fresh clock; its later
-                // model/rerank/segment results reuse this exact instant.
+                // model and segment results reuse this exact instant.
                 self.comp.date_time_now = Some(Local::now());
             }
         }
         match &self.phase {
-            Phase::Empty if self.cfg.full_width_space => self.commit_space(),
+            // rittoku: 何も打っていない Space は、full_width_space が入なら全角の空白（元は消した。
+            //）。コマンドの名前を
+            // アプリへ素通ししている間（passing）は日本語入力ではないので、半角のままアプリへ
+            Phase::Empty if self.cfg.full_width_space && !was_passing => self.commit_space(),
             Phase::Empty => not_consumed(),
             Phase::Alphabet { buffer } => {
                 let mut buf = buffer.clone();
@@ -411,20 +573,7 @@ impl EngineBridge {
             }
             Phase::Converting { .. } => self.handle_down(),
             Phase::Composing { .. } => {
-                // Async model: the live path already dispatches on each
-                // keystroke for longer readings. Space is an explicit
-                // conversion request, so it must dispatch even for 1-2
-                // character readings; otherwise dictionary-backed short
-                // conversions never reach the daemon and the UI is stuck
-                // with a single provisional candidate.
-                let candidates = if self.cfg.force_convert_on_space {
-                    self.dispatch_live_forced()
-                } else {
-                    // typing is done for this conversion, as in the forced
-                    // dispatch (a pending n is ん)
-                    self.composing.commit_reading();
-                    self.dispatch_live()
-                };
+                let candidates = self.dispatch_live_forced();
                 // the engine has the list of this reading already
                 let reading = self.composing.hiragana().to_string();
                 let ready = reading == self.comp.list_reading;
@@ -434,17 +583,15 @@ impl EngineBridge {
                     || self.cfg.numbers_enabled && crate::numbers::stands_alone(&reading);
                 // A prefix list is not a conversion of the frozen whole reading.
                 let candidates = if ready && dynamic {
+                    let fresh = self
+                        .cfg
+                        .char_rules
+                        .apply(self.date_time_candidates(&reading));
                     let normal = candidates
                         .into_iter()
-                        .filter(|c| !previous_dates.contains(c))
+                        .filter(|c| !previous_dates.contains(c) || fresh.contains(c))
                         .collect();
-                    crate::date_time::insert(
-                        &reading,
-                        normal,
-                        self.cfg
-                            .char_rules
-                            .apply(self.date_time_candidates(&reading)),
-                    )
+                    crate::date_time::insert_after_words(&reading, normal, fresh)
                 } else if ready {
                     candidates
                 } else {
@@ -483,7 +630,9 @@ impl EngineBridge {
                         Action::UpdatePreedit { text: first },
                         Action::ShowCandidates { list, selected: 0 },
                     ];
-                    actions.extend(self.start_rewrite(&reading, &source));
+                    if !segments {
+                        actions.extend(self.start_rewrite(&reading, &source));
+                    }
                     return consumed(actions);
                 }
                 if dynamic && self.comp.cached_prefix_reading == reading {
@@ -507,8 +656,6 @@ impl EngineBridge {
                     selected: 0,
                     seg: None,
                 };
-                // the conversion key: a rerank waiting for the typing pause goes now
-                self.rerank_now();
                 let mut actions = vec![
                     Action::UpdatePreedit { text: first },
                     Action::ShowCandidates {
@@ -516,7 +663,9 @@ impl EngineBridge {
                         selected: 0,
                     },
                 ];
-                actions.extend(self.start_rewrite(&reading, &source));
+                if !segments {
+                    actions.extend(self.start_rewrite(&reading, &source));
+                }
                 consumed(actions)
             }
         }
@@ -540,16 +689,18 @@ impl EngineBridge {
         if dict.words(&key).is_empty() {
             return None;
         }
-        let mut list = dict.apply(&key, vec![typed]);
+        let mut list = dict.apply(&key, vec![typed], self.lexicon.as_deref());
         if let Some(learning) = self.learning.as_mut() {
             list = learning.rerank(&key, list);
+        }
+        if let Some(pinned) = self.pinned.as_mut() {
+            list = pinned.apply(&key, list);
         }
         if let Some(hidden) = self.hidden.as_mut() {
             list = hidden.filter(&key, list);
         }
         let first = list.first().cloned()?;
         self.invalidate_engine_results();
-        self.stop_rerank();
         self.comp.alt = None;
         self.comp.kana_shown = false;
         self.comp.covers_typed = true;
@@ -567,6 +718,8 @@ impl EngineBridge {
     }
 
     pub fn handle_enter(&mut self) -> KeyOutcome {
+        // the list the preview went without, whole for this key
+        self.finish_list_now(true);
         self.commit_composition(true)
     }
 
@@ -574,6 +727,8 @@ impl EngineBridge {
     /// conversion (focus out, input method switch): never blocks the host's
     /// event loop, and keeps the commit aligned with what was displayed.
     pub fn flush_shown(&mut self) -> KeyOutcome {
+        // the list the preview went without, whole for this key
+        self.finish_list_now(true);
         self.commit_composition(false)
     }
 
@@ -649,7 +804,11 @@ impl EngineBridge {
                 // after Escape the kana shown is what goes
                 let kana = std::mem::take(&mut self.comp.kana_shown);
                 let reading = self.composing.full_reading();
-                let deferred = self.comp.deferred.is_some();
+                // a reading too short to convert while typing shows its kana
+                // unless a conversion of it is shown: so it is committed (its
+                // list, back from the candidate window, committed the first)
+                let short = self.composing.live_reading().chars().count() < LIVE_MIN_DISPATCH_CHARS
+                    && self.comp.cached_prefix_kanji.is_empty();
                 let cand_top = candidates
                     .first()
                     .filter(|_| {
@@ -658,7 +817,7 @@ impl EngineBridge {
                             && self.comp.list_reading == self.composing.live_reading()
                             && !done_otherwise
                             && !kana
-                            && (wait || !deferred)
+                            && !short
                     })
                     .cloned();
                 let text = match cand_top {
@@ -688,7 +847,7 @@ impl EngineBridge {
         }
     }
 
-    /// Escape steps back, as MS-IME's does (`escape_to_kana`): the
+    /// Escape steps back, as MS-IME's does: the
     /// candidate window, or a conversion shown live, gives way to the kana
     /// typed, and Escape on the kana clears the composition. Without it the
     /// window goes back to the live conversion, and Escape there clears.
@@ -697,6 +856,8 @@ impl EngineBridge {
         if let Some(out) = self.flush_reconversion() {
             return out;
         }
+        // the list the preview went without, whole for this key
+        self.finish_list_now(true);
         self.ctx.passing = false;
         match &self.phase {
             Phase::Empty => not_consumed(),
@@ -709,9 +870,7 @@ impl EngineBridge {
             }
             Phase::Converting { .. } => {
                 self.back_to_composing();
-                if self.cfg.escape_to_kana {
-                    self.show_kana();
-                }
+                self.show_kana();
                 let preedit = self.live_preedit();
                 KeyOutcome {
                     consumed: true,
@@ -722,9 +881,7 @@ impl EngineBridge {
                 }
             }
             Phase::Composing { .. }
-                if self.cfg.escape_to_kana
-                    && !self.comp.kana_shown
-                    && self.live_preedit() != self.composing.preedit() =>
+                if !self.comp.kana_shown && self.live_preedit() != self.composing.preedit() =>
             {
                 self.show_kana();
                 consumed(vec![Action::UpdatePreedit {
@@ -736,18 +893,27 @@ impl EngineBridge {
     }
 
     /// Show the kana typed in place of the conversion while typing (the
-    /// first Escape): the conversion shown, a rerank and a result on their
+    /// first Escape): the conversion shown and a result on its
     /// way are dropped; the candidates stay for Space.
     fn show_kana(&mut self) {
         self.invalidate_engine_results();
-        self.stop_rerank();
-        self.comp.deferred = None;
         self.comp.clear_preview_cache();
         self.comp.kept = None;
         self.comp.kana_shown = true;
     }
 
     pub fn handle_move_cursor(&mut self, delta: i32) -> KeyOutcome {
+        // the list the preview went without, whole for this key
+        self.finish_list_now(true);
+        // ← on the conversion live conversion shows: its segments to edit,
+        // the last one first, as Space on it (`on_last_segment`); the
+        // conversion stays, where moving the caret into it brought the kana
+        // typed back
+        if delta < 0 && self.shows_whole_conversion() {
+            self.comp.end_reveal = None;
+            let out = self.convert_typed(false, true);
+            return self.on_last_segment(out);
+        }
         match &self.phase {
             Phase::Composing { .. } => {
                 self.composing.move_cursor(delta);
@@ -779,30 +945,48 @@ impl EngineBridge {
     }
 
     pub fn handle_up(&mut self) -> KeyOutcome {
+        // the list the preview went without, whole for this key
+        self.finish_list_now(true);
         self.move_selection(-1)
     }
 
     /// ↓ steps down the list; while typing it opens the conversion, as
     /// Tab does.
     pub fn handle_down(&mut self) -> KeyOutcome {
-        if matches!(self.phase, Phase::Composing { .. }) {
+        // the list the preview went without, whole for this key
+        self.finish_list_now(true);
+        // rittoku: 下線が切のあいだは前の動き（↓は変換。予測は Tab で開く）。作者が決めるまで打ち心地を今のままに
+        if matches!(self.phase, Phase::Composing { .. }) && !self.cfg.mark_uncertain {
             return self.handle_space();
+        }
+        if matches!(self.phase, Phase::Composing { .. }) {
+            return match self.open_predictions(0) {
+                Some(out) => out,
+                None => self.handle_space(),
+            };
         }
         self.move_selection(1)
     }
 
     pub fn handle_page_up(&mut self) -> KeyOutcome {
+        // the list the preview went without, whole for this key
+        self.finish_list_now(true);
         self.move_page(-1)
     }
 
     pub fn handle_page_down(&mut self) -> KeyOutcome {
+        // the list the preview went without, whole for this key
+        self.finish_list_now(true);
         self.move_page(1)
     }
 
     /// Shift+Space: Space while composing; with nothing composed, the space
     /// width plain Space does not type.
     pub fn handle_shift_space(&mut self) -> KeyOutcome {
+        // the list the preview went without, whole for this key
+        self.finish_list_now(true);
         match self.phase {
+            // rittoku: Shift+Space は Space と逆の幅（full_width_space が入なら半角をアプリへ）
             Phase::Empty if !self.cfg.full_width_space => self.commit_space(),
             Phase::Empty => not_consumed(),
             _ => self.handle_space(),
@@ -818,14 +1002,19 @@ impl EngineBridge {
 
     /// Tab opens the candidates like Space, then steps down (Shift+Tab up).
     pub fn handle_tab(&mut self, back: bool) -> KeyOutcome {
+        // the list the preview went without, whole for this key
+        self.finish_list_now(true);
         match self.phase {
             Phase::Empty => not_consumed(),
             Phase::Alphabet { .. } => consumed(Vec::new()),
             Phase::Converting { .. } if self.form_shown().is_none() => {
                 self.move_selection(if back { -1 } else { 1 })
             }
-            // typing with predictions: Tab opens them (as Mozc's)
-            Phase::Composing { .. } => match self.open_predictions(0) {
+            Phase::Composing { .. } if self.cfg.mark_uncertain && self.shows_whole_conversion() => {
+                self.correct_uncertain(back)
+            }
+            // rittoku: 下線が切のあいだは前の動き：打っている途中の Tab は予測を開く（Mozc と同じ。予測が無ければ変換）
+            Phase::Composing { .. } if !self.cfg.mark_uncertain => match self.open_predictions(0) {
                 Some(out) => out,
                 None => self.handle_space(),
             },
@@ -833,8 +1022,60 @@ impl EngineBridge {
         }
     }
 
+    fn correct_uncertain(&mut self, back: bool) -> KeyOutcome {
+        let rivals: Vec<(usize, usize, Option<String>)> = self
+            .checked_now()
+            .map(|c| {
+                c.segments
+                    .iter()
+                    .filter(|s| s.uncertain())
+                    .map(|s| (s.start, s.end, s.rival.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.comp.end_reveal = None;
+        let out = self.convert_typed(false, true);
+        if !out.consumed
+            || !matches!(self.phase, Phase::Converting { seg: None, .. })
+            || !self.ensure_segmented()
+        {
+            return out;
+        }
+        let flagged = self.uncertain_segments();
+        if let Phase::Converting { seg: Some(s), .. } = &mut self.phase {
+            let target = if back {
+                flagged.last().copied()
+            } else {
+                flagged.first().copied()
+            };
+            s.focus = target.unwrap_or(if back { s.segs.len() - 1 } else { 0 });
+            if target.is_some() {
+                let seg = &mut s.segs[s.focus];
+                let rival = rivals
+                    .iter()
+                    .find(|(a, b, _)| seg.start < *b && *a < seg.end)
+                    .and_then(|(_, _, r)| r.as_ref())
+                    .and_then(|r| seg.cands.iter().position(|c| c == r));
+                if let Some(i) = rival.or((seg.cands.len() > 1).then_some(1)) {
+                    seg.selected = i;
+                }
+            }
+        }
+        self.query_focused_segment();
+        let mut actions = self.segment_actions();
+        actions.extend(out.actions.into_iter().filter(|a| {
+            !matches!(
+                a,
+                Action::UpdatePreedit { .. } | Action::ShowCandidates { .. }
+            )
+        }));
+        consumed(actions)
+    }
+
     /// Delete: remove the kana right of the caret.
     pub fn handle_delete(&mut self) -> KeyOutcome {
+        // the list the preview went without, whole for this key
+        self.finish_list_now(true);
         match self.phase {
             Phase::Empty => not_consumed(),
             Phase::Composing { .. } => {
@@ -855,6 +1096,8 @@ impl EngineBridge {
     /// Home / End: the caret to the start / end of the composition, or the
     /// first / last candidate of the open list.
     pub fn handle_home_end(&mut self, end: bool) -> KeyOutcome {
+        // the list the preview went without, whole for this key
+        self.finish_list_now(true);
         match self.phase {
             Phase::Empty => not_consumed(),
             Phase::Composing { .. } => {
@@ -885,6 +1128,8 @@ impl EngineBridge {
         if let Some(out) = self.close_menu_if_open() {
             return out;
         }
+        // the list the preview went without, whole for this key
+        self.finish_list_now(true);
         let mut actions = Vec::new();
         match &self.phase {
             Phase::Empty => return not_consumed(),
@@ -917,6 +1162,16 @@ impl EngineBridge {
                 f.list.clone(),
             ),
             None => (0, self.current_list()),
+        };
+        // the list typing has may be of another reading (a shorter one, or
+        // the longer one Backspace took from): none of this one, then, nor
+        // segments cut from it (← converted that one), nor a commit
+        // recorded against it
+        let list = if self.comp.list_reading == self.composing.live_reading() {
+            list
+        } else {
+            self.comp.list_reading.clear();
+            Vec::new()
         };
         let text = char_forms::convert(form, &reading, &self.composing.romaji(), case);
         self.comp.seg_requests.clear();
@@ -955,6 +1210,7 @@ impl EngineBridge {
         // words of letters typed
         let predicted =
             self.comp.prediction.take().is_some() | std::mem::take(&mut self.comp.covers_typed);
+        self.comp.last_segment_due = false;
         if predicted {
             self.comp.list_reading.clear();
         }
@@ -970,6 +1226,12 @@ impl EngineBridge {
             list.retain(|c| *c != text);
         }
         self.comp.form = None;
+        // a segment's conversion on its way is none of what is typed (きしゃ
+        // of 記者の記者's last segment, converted after 記者の, was taken for
+        // the start of きしゃのきしゃ)
+        if !self.comp.seg_requests.is_empty() {
+            self.invalidate_engine_results();
+        }
         self.comp.seg_requests.clear();
         self.phase = Phase::Composing {
             candidates: Vec::new(),
@@ -1044,6 +1306,8 @@ impl EngineBridge {
     /// commits it, or, while editing segments, fixes the focused segment and
     /// moves to the next one (committing after the last), matching digit keys.
     pub fn handle_pick(&mut self, index: usize) -> KeyOutcome {
+        // the list the preview went without, whole for this key
+        self.finish_list_now(true);
         let picked = self.handle_select(index);
         if !picked.consumed {
             return picked;
@@ -1067,12 +1331,17 @@ impl EngineBridge {
     /// While typing it picks from [`Self::suggestions`]: the conversion
     /// opens on that candidate.
     pub fn handle_select(&mut self, index: usize) -> KeyOutcome {
+        // the list the preview went without, whole for this key
+        self.finish_list_now(true);
         if matches!(self.phase, Phase::Composing { .. }) {
             if let Some(want) = self.suggestions().get(index).cloned() {
-                // the suggestion picked, where the list Space opens has it
-                // (mixed input's puts the other reading's in: it is not the
-                // suggestions' order)
-                let mut actions = self.handle_space().actions;
+                // the suggestion picked, where the whole sentence's list has
+                // it (mixed input's puts the other reading's in: it is not
+                // the suggestions' order); a sentence, not the last segment
+                // Space may open, nor a space after English. A list without
+                // it opens as Space opens it: another candidate at the same
+                // place is not the one clicked.
+                let mut actions = self.convert_typed(false, false).actions;
                 let at = match &self.phase {
                     Phase::Converting {
                         candidates,
@@ -1081,7 +1350,9 @@ impl EngineBridge {
                     } => candidates.iter().position(|c| *c == want),
                     _ => None,
                 };
-                actions.extend(self.handle_select(at.unwrap_or(index)).actions);
+                if let Some(at) = at {
+                    actions.extend(self.handle_select(at).actions);
+                }
                 return consumed(actions);
             }
         }
@@ -1308,6 +1579,8 @@ impl EngineBridge {
         if self.ctx.private_field {
             return;
         }
+        // rittoku: 下線の所を直したかを数える（記録には数だけ）
+        self.note_marks_committed(reading, text);
         // rittoku: 字のままの読みの再変換は、予測・確定の知らせ・組に書かない
         if self.reconversion_unrecorded() {
             self.ctx.last_commit = text.to_string();
@@ -1338,7 +1611,13 @@ impl EngineBridge {
         }
         let list: Vec<String> = preds.iter().map(|p| p.surface.clone()).collect();
         let selected = selected.min(list.len() - 1);
-        self.stop_rerank();
+        if let Some(dict) = self.external_dict() {
+            for p in preds.iter().filter(|p| dict.has(&p.reading, &p.surface)) {
+                self.comp
+                    .external_shown
+                    .insert((p.reading.clone(), p.surface.clone()));
+            }
+        }
         self.stop_rewrite();
         self.comp.prediction = Some(preds);
         self.comp.list_reading.clear();
@@ -1356,6 +1635,9 @@ impl EngineBridge {
     }
 
     fn commit_converting(&mut self) -> Vec<Action> {
+        if let Some(actions) = self.run_command() {
+            return actions;
+        }
         let Phase::Converting {
             candidates,
             selected,
@@ -1398,13 +1680,27 @@ impl EngineBridge {
         let sensitive = crate::privacy::is_sensitive(&text);
         // rittoku: 字のままの読みの再変換は学習に書かない
         let unrecorded = self.reconversion_unrecorded();
+        // nor a date or a time the reading generated, another one each day
+        let external = match seg {
+            Some(s) => (0..s.segs.len()).any(|k| {
+                let g = &s.segs[k];
+                g.cands
+                    .get(g.selected)
+                    .is_some_and(|c| self.is_external_word(&s.reading_of(k), c))
+            }),
+            None => match &prediction {
+                Some((r, _)) => self.is_external_word(r, &text),
+                None => self.is_external_word(&self.comp.list_reading, &text),
+            },
+        };
         let learn = learn.filter(|(reading, _)| {
             !self.ctx.private_field
                 && !unrecorded
                 && prediction.is_none()
                 && !sensitive
                 && !crate::privacy::is_sensitive(reading)
-                && !self.date_time_candidates(reading).contains(&text)
+                && !external
+                && !crate::date_time::writes_generated(reading, &text)
         });
         if let (Some((reading, rejected)), Some(learning)) = (learn, self.learning.as_mut()) {
             if let Err(e) = learning.record(&reading, &text, &rejected) {
@@ -1426,7 +1722,11 @@ impl EngineBridge {
             self.composing.reset();
             String::new()
         };
-        self.record_commit(&reading, &text);
+        if external {
+            self.ctx.last_commit.clear();
+        } else {
+            self.record_commit(&reading, &text);
+        }
         let text = format!("{text}{tail}");
         self.invalidate_engine_results();
         self.clear_composition();

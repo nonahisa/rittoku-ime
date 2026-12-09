@@ -1,6 +1,6 @@
 {
  "v": 1,
- "note": "Rittoku IME が入れたときに取るモデルと辞書（既定のモデルを Diphylleia-v1.0-flash へ（元の 0.3.0 の models.json と同じ版 cd178d6）。lexicon-v1・詰めた解析器はそのまま）。to は <Root>\\models からの道。読みの直し役 Nandina-v1.0-tiny（元の 0.3.0 の models.json の corrector と同じ版 9d72bb6・Apache-2.0）を足し、config の corrector_manifest に書く",
+ "note": "Rittoku IME が入れたときに取るモデルと辞書（既定のモデルを Diphylleia-v1.0-flash へ（元の 0.3.0 の models.json と同じ版 cd178d6）。lexicon-v1・詰めた解析器はそのまま）。to は <Root>\\models からの道。読みの直し役 Nandina-v1.0-tiny（元の 0.3.0 の models.json の corrector と同じ版 9d72bb6・Apache-2.0）を足し、config の corrector_manifest に書く。（判断4）：読み辞書を lexicon-v1（232,575,200 バイト）から lexicon-v6（27,089,552 バイト。元の辞書の版 1eb917d・CC BY-SA 4.0）へ。作品の区切り 300 で1位の当たりは v1 と同じ（235・235）。0.9.0-beta.11 から",
  "items": [
   {
    "name": "Diphylleia/Diphylleia-v1.0-flash.manifest.json",
@@ -38,11 +38,11 @@
    "to": "Diphylleia-v1.0-flash/config.json"
   },
   {
-   "name": "lexicon-v1.lexicon",
-   "url": "https://huggingface.co/esehe/setsuna-ime-dict/resolve/cc86612d5a0e19553e0799f3e7c7056c9f10cf5b/lexicon-v1.lexicon",
-   "sha256": "acda328ff4b3fb875eece329ff9be4a8a8827ac055e60d6e4d1f0cc41cb0f658",
-   "bytes": 232575200,
-   "to": "lexicon/lexicon-v1.lexicon"
+   "name": "lexicon-v6.lexicon",
+   "url": "https://huggingface.co/esehe/setsuna-ime-dict/resolve/1eb917df44590ab4194c7434bb8560a6ce7174e1/lexicon-v6.lexicon",
+   "sha256": "815dba962e4b21e4f15202b29911e53167e7e95781c4ecb5fc14574dd49357d6",
+   "bytes": 27089552,
+   "to": "lexicon/lexicon-v6.lexicon"
   },
   {
    "name": "nid-ma-v2-600k-tb-packed/analyzer.manifest.json",
@@ -91,6 +91,6 @@
   "model_manifest": "Diphylleia-v1.0-flash/Diphylleia-v1.0-flash.manifest.json",
   "analyzer_manifest": "analyzer/nid-ma-v2-600k-tb-packed/analyzer.manifest.json",
   "corrector_manifest": "Nandina-v1.0-tiny/Nandina-v1.0-tiny.manifest.json",
-  "lexicon.file": "lexicon/lexicon-v1.lexicon"
+  "lexicon.file": "lexicon/lexicon-v6.lexicon"
  }
 }

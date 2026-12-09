@@ -5,7 +5,7 @@
 //! 3. 学習した語を同じく差し込む
 //! 4. zenz で上位10件を並べ替え（Aster の順位を 0.5 ずつ重んじる）、学習の語ごとの書き分けを 3 倍で足す
 //! 5. 同じ読みで前に確定した書き方を先頭へ
-//! 6. 台詞の外の一人称・口癖は4番目、方言は2番目（台詞）か4番目、ジャンルの語は4番目、日付・時刻・英語は2番目に足す
+//! 6. 台詞の外の一人称・口癖は4番目、方言は2番目（台詞）か4番目、ジャンルの語は4番目、英語は2番目、日付・時刻は5番目から（その読みのふつうの語〔昨日・今日…〕より上には置かない。place_extra）に足す
 
 use crate::data::{self, Learn, Terms};
 use crate::text::{all_hira, clen, has_term, passes, substitute};
@@ -93,6 +93,8 @@ pub struct Core {
     pub pick_vertical: Option<bool>,
     /// 直前の答えの候補ごとの、エンジンが位置を決めた印（`pins_of`。殻へ candidate_pinned で渡す）
     pub last_pinned: Vec<bool>,
+    /// 判断2：直前の読みの核の候補の点（読み、字 → Aster の点）。殻へ candidate_scores で渡す
+    last_scores: Option<(String, HashMap<String, f32>)>,
     /// 直前の変換で足した「もしかして」（読みと、直した字）。作者が元の読みのまま確定したかを見る
     typo_shown: Option<(String, String)>,
     /// 直前の convert で、作品の辞書の語が先頭に無かったか（「もしかして」を出してよいか）
@@ -122,11 +124,15 @@ struct Recent {
 /// 前に確定した字を文脈の代わりに使う長さと、使える間（これより前のものは別の欄のものかもしれないので使わない）
 const RECENT_CHARS: usize = 40;
 const RECENT_SECS: u64 = 60;
+/// 判断2：核の答えに無い1番目の候補（作品辞書の語など）に、核のいちばん良い点より足す点（フロントエンドの下線の幅 3.0 を越える）
+const UNSEEN_TOP_LEAD: f32 = 4.0;
 /// 「もしかして」を出すか（元の読みの1位の点 `s0`、直した読みの1位の点 `s1`）。どちらかに合うとき（測って決めた）：
 /// - 元がとても悪く（−2.0 以下）、差が大きい（1.5 以上）。直した読みは −2.0 以上でよい（もろちん −3.12 → 勿論 −1.53）
 /// - 直した読みがほぼ満点（−0.05 以上）で、差が 1.0 以上（がっうこ −1.22 → 学校 −0.00）
 /// 外す例：あかんて −1.85 → 赤点 −0.68、うめえ −1.96 → 目上 −0.21、ばかやろう −1.53 → 早かろう −0.11、なんでやねん −1.36 → −0.65（方言・崩した台詞）
 /// `s0`・`s1` は `Core::typo_natural`（もっともらしさ）。直した読みのほうが 1.0 以上よく、-0.3 より悪くないときだけ
+/// 「おもしいろ → おもしろい」は出ない（1番目「重し色」−0.53、直した「面白い」−0.14）。差を 0.5 まで緩めても出ず、わざとの書き方 4 つに誤って出た。
+/// 数字は動かさない
 pub fn typo_gate(s0: f32, s1: f32) -> bool {
     s1 - s0 >= 1.0 && s1 >= -0.3
 }
@@ -363,7 +369,7 @@ fn any_in(reading: &str, t: &Terms) -> bool {
 
 impl Core {
     pub fn new(base: Base, zenz: Option<Zenz>) -> Self {
-        Self { base, zenz, shown_corrected: None, terms: HashMap::new(), speech: HashMap::new(), learns: HashMap::new(), homo: data::homophones(), kata_en: data::kata_en(), zenz_top: 10, last_req: None, shell_seen: 0, foreign_seen: 0, recent: Recent::default(), zenz_used: false, ctx_from: "", ctx_len: 0, picker: Default::default(), srcs: HashMap::new(), pick_why: "", last_work: String::new(), pick_vertical: None, last_pinned: vec![], typo_shown: None, head_empty: true, typo_seen: HashMap::new(), last_ans: None, reused: false }
+        Self { base, zenz, shown_corrected: None, terms: HashMap::new(), speech: HashMap::new(), learns: HashMap::new(), homo: data::homophones(), kata_en: data::kata_en(), zenz_top: 10, last_req: None, shell_seen: 0, foreign_seen: 0, recent: Recent::default(), zenz_used: false, ctx_from: "", ctx_len: 0, picker: Default::default(), srcs: HashMap::new(), pick_why: "", last_work: String::new(), pick_vertical: None, last_pinned: vec![], last_scores: None, typo_shown: None, head_empty: true, typo_seen: HashMap::new(), last_ans: None, reused: false }
     }
     /// 作品の手がかり（統合の作品辞書・フォルダー）を、IME の頼みと同じように持たせる（辞書チューニングの③④が本文を変換するとき）
     pub fn set_src(&mut self, key: &str, w: crate::pick::WorkRef) {
@@ -807,12 +813,12 @@ impl Core {
             }
         }
         order = [cut(&order, 0, 3), cut(&extra_g, 0, 3), cut(&order, 3, order.len())].concat();
-        // 日付・時刻・英語（2番目から）
-        let mut extra: Vec<String> = vec![];
-        for c in datetime_cands(reading) {
+        // 日付・時刻（ふつうの語の後ろ・5番目から）と英語（2番目から）。置き場は place_extra
+        let dates = datetime_cands(reading);
+        for c in &dates {
             src.insert(c.clone(), "日付・時刻".into());
-            extra.push(c);
         }
+        let mut extra: Vec<String> = vec![];
         let en = self.english_cands(reading);
         if !en.is_empty() {
             let k = kata(reading);
@@ -825,8 +831,7 @@ impl Core {
                 extra.push(e);
             }
         }
-        let first1 = cut(&order, 0, 1);
-        order = [first1.clone(), extra.iter().filter(|c| !first1.contains(c)).cloned().collect(), cut(&order, 1, order.len()).into_iter().filter(|c| !extra.contains(c)).collect()].concat();
+        order = place_extra(reading, order, &dates, &extra);
         let mut seen = HashSet::new();
         let mut fin: Vec<String> = number_cleanup(reading, order.into_iter().filter(|c| seen.insert(c.clone())).collect());
         // 数字を打った読みは、1位を漢数字にした形を2番目に。縦書きの原稿では1番目に（学習で1位が決まっている読みは動かさない）
@@ -975,6 +980,37 @@ impl Core {
         self.picker.commit_targets(app)
     }
 
+    /// 判断2：候補の点。元のエンジンと同じ尺度
+    /// （核〔Aster〕の点。大きいほうが良い）。核の答えに無い候補（作品辞書・漢数字・旧字など。位置は印で固めてある）は、
+    /// いちばん低い点より 1 低くし、迷う所の比べに入れない。ただし1番目なら（エンジンが1位に決めた語）、核のいちばん良い点より
+    /// `UNSEEN_TOP_LEAD` 高くし、迷う所にしない（フロントエンドの下線の幅は 3.0）。この読みの点を持っていなければ、前のとおり全部 0
+    pub fn scores_for(&self, reading: &str, cands: &[String]) -> Vec<f32> {
+        let Some((_, m)) = self.last_scores.as_ref().filter(|(r, m)| r == reading && !m.is_empty()) else {
+            return vec![0.0; cands.len()];
+        };
+        let low = m.values().copied().fold(f32::INFINITY, f32::min) - 1.0;
+        let high = m.values().copied().fold(f32::NEG_INFINITY, f32::max) + UNSEEN_TOP_LEAD;
+        cands
+            .iter()
+            .enumerate()
+            .map(|(i, c)| m.get(c).copied().unwrap_or(if i == 0 { high } else { low }))
+            .collect()
+    }
+
+    /// 核の候補の点を覚える（同じ読みの「もっと」は足す）
+    fn keep_scores(&mut self, reading: &str, raw: &[setsuna_engine::candidate::Candidate]) {
+        let same = self.last_scores.as_ref().is_some_and(|(r, _)| r == reading);
+        if !same {
+            self.last_scores = Some((reading.to_string(), HashMap::new()));
+        }
+        if let Some((_, m)) = self.last_scores.as_mut() {
+            for c in raw.iter().filter(|c| c.score.is_finite()) {
+                let e = m.entry(c.text.clone()).or_insert(c.score);
+                *e = e.max(c.score);
+            }
+        }
+    }
+
     pub fn engine_answer_full(&mut self, reading: &str, context: &str, continue_beam: usize, app: Option<&str>, title: Option<&str>, ask: Ask) -> Result<(Vec<String>, Vec<Vec<u32>>)> {
         // 打っている途中かは、頼みが着いた時で決める（点数づけのあとで決めると、その時間の分だけ間が長く見える）
         let arrived = Instant::now();
@@ -1032,6 +1068,7 @@ impl Core {
             self.ctx_from = if ctx.is_empty() { "なし" } else if context.is_empty() { "前の確定" } else { "アプリ" };
             self.ctx_len = clen(&ctx);
             let raw = self.base.candidates_more(reading, &ctx, continue_beam)?;
+            self.keep_scores(reading, &raw);
             self.shown_corrected = self.base.last_corrected.clone().map(|c| (reading.to_string(), c));
             self.last_pinned = vec![];
             return Ok(raw.into_iter().map(|c| (c.text, c.reading_pos)).unzip());
@@ -1107,6 +1144,7 @@ impl Core {
         self.ctx_len = clen(&ctx);
         self.recent.used = if context.is_empty() { ctx.clone() } else { String::new() };
         let raw = self.base.candidates_more(reading, &ctx, 0)?;
+        self.keep_scores(reading, &raw);
         // 打っている途中（前の頼みの読みに字を足しただけで、間が短い）は zenz を使わず速く答える（殻のライブ変換は打鍵ごとに頼んでくる）。
         // スペースで同じ読みをもう一度頼まれたとき・手が止まったあとは zenz で並べ替える。state.json の zenz_live を true にすると打鍵ごとにも使う
         let now = arrived;
@@ -1461,6 +1499,51 @@ fn date_cands(d: NaiveDate) -> Vec<String> {
     }
     v
 }
+/// 日付・時刻を置く位置（5番目から。上の4つは漢字などふつうの候補に空ける）
+const DATE_SLOT: usize = 4;
+/// 日付・時刻になる読みの、ふつうの語（日付・時刻をこの語より上に置かない）
+pub fn plain_word(reading: &str) -> Option<&'static str> {
+    Some(match reading {
+        "きょう" => "今日",
+        "ほんじつ" => "本日",
+        "きのう" | "さくじつ" => "昨日",
+        "おととい" | "いっさくじつ" => "一昨日",
+        "あした" | "あす" | "みょうにち" => "明日",
+        "あさって" | "みょうごにち" => "明後日",
+        "いま" => "今",
+        "げんざい" => "現在",
+        "ことし" | "こんねん" => "今年",
+        "きょねん" => "去年",
+        "さくねん" => "昨年",
+        "らいねん" => "来年",
+        "こんげつ" => "今月",
+        "せんげつ" => "先月",
+        "らいげつ" => "来月",
+        _ => return None,
+    })
+}
+/// 日付・時刻の候補 `dates` と英語の綴り `english` を、核の並び `order` へ入れる。
+/// 英語の綴りは2番目から。日付・時刻は5番目から（候補が少なければ後ろ）で、その読みのふつうの語（昨日・今日…）より上には置かない
+/// （前は日付も2番目からで、
+/// 1番目が「昨日」でないと「2026年12月5日」が「昨日」より上に出た）
+pub fn place_extra(reading: &str, order: Vec<String>, dates: &[String], english: &[String]) -> Vec<String> {
+    let first1 = cut(&order, 0, 1);
+    let mut out: Vec<String> = [
+        first1.clone(),
+        english.iter().filter(|c| !first1.contains(c)).cloned().collect(),
+        cut(&order, 1, order.len()).into_iter().filter(|c| !english.contains(c)).collect(),
+    ]
+    .concat();
+    let dates: Vec<String> = dates.iter().filter(|c| !first1.contains(c)).cloned().collect();
+    if dates.is_empty() {
+        return out;
+    }
+    out.retain(|c| !dates.contains(c));
+    let word = plain_word(reading).and_then(|w| out.iter().position(|c| c == w));
+    let at = DATE_SLOT.max(word.map_or(0, |i| i + 1)).min(out.len());
+    out.splice(at..at, dates);
+    out
+}
 pub fn datetime_cands(reading: &str) -> Vec<String> {
     let now = Local::now().naive_local();
     let t = now.date();
@@ -1803,5 +1886,34 @@ mod tests {
             assert_eq!(v[0], *k);
             assert_eq!(HashSet::<&String>::from_iter(&v).len(), v.len(), "{k} に重なり");
         }
+    }
+
+    /// （上に出た形は「2026年12月5日」）：
+    /// 日付・時刻は、その読みのふつうの語（昨日・今日・明日…）より上に置かない。置くのは5番目から。英語の綴りは2番目からのまま
+    #[test]
+    fn dates_come_after_the_plain_word() {
+        let v = |a: &[&str]| -> Vec<String> { a.iter().map(|s| s.to_string()).collect() };
+        let at = |o: &[String], s: &str| o.iter().position(|c| c == s).unwrap();
+        let d = v(&["2026年12月5日", "2026/12/05"]);
+        // 1番目が別の語でも、日付は「昨日」より上に置かない
+        let o = place_extra("きのう", v(&["機能", "帰納", "昨日", "気嚢", "既納", "帰農"]), &d, &[]);
+        assert!(at(&o, "昨日") < at(&o, "2026年12月5日"), "{o:?}");
+        let o = place_extra("きのう", v(&["きのう", "昨日", "機能"]), &d, &[]);
+        assert!(at(&o, "昨日") < at(&o, "2026年12月5日"), "{o:?}");
+        // 1番目が「昨日」でも、日付は5番目から（漢字の候補を先に）
+        let o = place_extra("きのう", v(&["昨日", "機能", "帰納", "帰農", "気嚢"]), &d, &[]);
+        assert_eq!(o, v(&["昨日", "機能", "帰納", "帰農", "2026年12月5日", "2026/12/05", "気嚢"]));
+        // 候補が少なければ、いちばん後ろ
+        assert_eq!(place_extra("きのう", v(&["昨日"]), &d, &[]), v(&["昨日", "2026年12月5日", "2026/12/05"]));
+        // ふつうの語が5番目より後ろなら、そのすぐ後ろ
+        let o = place_extra("きのう", v(&["a", "b", "c", "d", "e", "昨日", "f"]), &d, &[]);
+        assert_eq!(o, v(&["a", "b", "c", "d", "e", "昨日", "2026年12月5日", "2026/12/05", "f"]));
+        // ほかの読みの語
+        for (r, w) in [("きょう", "今日"), ("あした", "明日"), ("あす", "明日"), ("おととい", "一昨日"), ("あさって", "明後日"), ("いま", "今"), ("ことし", "今年")] {
+            let o = place_extra(r, v(&["x", w, "y"]), &d, &[]);
+            assert!(at(&o, w) < at(&o, "2026年12月5日"), "{r} {o:?}");
+        }
+        // 英語の綴りは2番目からのまま
+        assert_eq!(place_extra("てすと", v(&["テスト", "手数と"]), &[], &v(&["test"])), v(&["テスト", "test", "手数と"]));
     }
 }

@@ -32,7 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// setsuna, msime, shunti or none (the US keyboard: the runner's own cost).
+    /// setsuna, msime, shunti, zeroconvert, fumiori, copilot, azookey, mozkey or none (the US
+    /// keyboard: the runner's own cost).
     #[arg(long)]
     ime: String,
     /// edit (a Win32 EDIT, through CUAS) or richedit (RichEdit with TSF on).
@@ -67,6 +68,28 @@ pub struct Args {
     /// before the next.
     #[arg(long, default_value_t = 60)]
     latency_quiet_ms: u64,
+    /// A row's closing 。、！？ typed after Space, not before it: for an input
+    /// method that commits what it shows at that key (Mozkey: before its
+    /// delayed live conversion has shown anything, the kana typed).
+    #[arg(long)]
+    punct_after_space: bool,
+    /// The row committed with Enter as it shows, no Space before: for an
+    /// input method with live conversion whose Space goes on to the next
+    /// candidate of the conversion shown (azooKey, Mozkey: the second one
+    /// was committed).
+    #[arg(long)]
+    no_space: bool,
+}
+
+/// `keys` without the closing punctuation key `punct_after_space` types
+/// after Space, and that key.
+fn split_closing(keys: &str, after_space: bool) -> (&str, Option<char>) {
+    match keys.chars().last() {
+        Some(c @ ('.' | ',' | '!' | '?')) if after_space && keys.len() > 1 => {
+            (&keys[..keys.len() - 1], Some(c))
+        }
+        _ => (keys, None),
+    }
 }
 
 struct Profile {
@@ -74,7 +97,9 @@ struct Profile {
     profile: GUID,
     /// Virtual keys that put it in Japanese input.
     on_keys: &'static [u16],
-    /// Its own processes (executable names starting with these).
+    /// Its own processes: executable names starting with these, or, for an
+    /// entry with a backslash, executables under that folder (environment
+    /// variables as in `storage`).
     processes: &'static [&'static str],
     /// Its files: installed, models and dictionaries, the user's data.
     storage: &'static [&'static str],
@@ -86,7 +111,7 @@ fn profile(name: &str) -> Result<Option<Profile>> {
             clsid: GUID::from_u128(0xc3f4_dfa2_6e28_4aa0_9daa_407b_575e_f52d),
             profile: GUID::from_u128(0xaceb_29c0_964e_4ff1_8bdc_b507_aab7_8873),
             on_keys: &[0x16],
-            processes: &["setsuna-engine", "setsuna-rerank", "setsuna-rewrite"],
+            processes: &["setsuna-engine", "setsuna-rewrite"],
             storage: &[
                 "%ProgramFiles%\\setsuna-ime",
                 "%LOCALAPPDATA%\\setsuna-ime",
@@ -110,9 +135,79 @@ fn profile(name: &str) -> Result<Option<Profile>> {
             processes: &[],
             storage: &["%ProgramFiles%\\shunti IME", "%APPDATA%\\shunti IME"],
         },
+        // ZeroConvert IME (azooKey for Windows with the ZeroCon model): its
+        // conversion server, its llama-server and the other helpers run from
+        // the install folder (a llama-server elsewhere is not its own).
+        "zeroconvert" => Profile {
+            clsid: GUID::from_u128(0xffde_fe79_2fc2_11ef_b16b_94e7_0b2c_378c),
+            profile: GUID::from_u128(0xffde_fe7a_2fc2_11ef_b16b_94e7_0b2c_378c),
+            on_keys: &[0x16],
+            processes: &["%ProgramFiles%\\ZeroConvert IME\\"],
+            storage: &[
+                "%ProgramFiles%\\ZeroConvert IME",
+                "%LOCALAPPDATA%\\Azookey",
+                "%APPDATA%\\Azookey",
+            ],
+        },
+        // Fumiori AI IME: Mozc and a local reranker (YamatanaAIIME.exe).
+        "fumiori" => Profile {
+            clsid: GUID::from_u128(0x10a6_7bc8_22fa_4a59_90dc_2546_652c_56bf),
+            profile: GUID::from_u128(0x186f_700c_71cf_43fe_a00e_aacb_1d9e_6d3d),
+            on_keys: &[0x16],
+            processes: &["%ProgramFiles(x86)%\\Yamatana AI IME\\"],
+            storage: &[
+                "%ProgramFiles(x86)%\\Yamatana AI IME",
+                "%LOCALAPPDATA%\\YamatanaAIIME",
+                "%USERPROFILE%\\AppData\\LocalLow\\Mozc",
+            ],
+        },
+        // azooKey for Windows (ZeroConvert's base, the same CLSID: one of the
+        // two installed at a time)
+        "azookey" => Profile {
+            clsid: GUID::from_u128(0xffde_fe79_2fc2_11ef_b16b_94e7_0b2c_378c),
+            profile: GUID::from_u128(0xffde_fe7a_2fc2_11ef_b16b_94e7_0b2c_378c),
+            on_keys: &[0x16],
+            processes: &["%ProgramFiles%\\Azookey\\"],
+            storage: &[
+                "%ProgramFiles%\\Azookey",
+                "%LOCALAPPDATA%\\Azookey",
+                "%APPDATA%\\Azookey",
+            ],
+        },
+        // Mozkey: Mozc and a local Zenz (llama-server) in the OSS Mozc's
+        // place and CLSID (Fumiori's too: one of the two at a time)
+        "mozkey" => Profile {
+            clsid: GUID::from_u128(0x10a6_7bc8_22fa_4a59_90dc_2546_652c_56bf),
+            profile: GUID::from_u128(0x186f_700c_71cf_43fe_a00e_aacb_1d9e_6d3d),
+            on_keys: &[0x16],
+            processes: &["%ProgramFiles(x86)%\\Mozc\\"],
+            storage: &[
+                "%ProgramFiles(x86)%\\Mozc",
+                "%USERPROFILE%\\AppData\\LocalLow\\Mozc",
+            ],
+        },
+        "copilot" => Profile {
+            clsid: GUID::from_u128(0xd4e1_a2b3_5f6c_4d7e_8a9b_0c1d_2e3f_4a5b),
+            profile: GUID::from_u128(0xa1b2_c3d4_e5f6_7890_1234_5678_9abc_def0),
+            on_keys: &[0x16],
+            processes: &["%ProgramFiles%\\CopilotKeyboard\\"],
+            storage: &["%ProgramFiles%\\CopilotKeyboard"],
+        },
         "none" => return Ok(None),
-        _ => bail!("unknown input method {name} (setsuna, msime, shunti, none)"),
+        _ => bail!(
+            "unknown input method {name} (setsuna, msime, shunti, zeroconvert, fumiori, copilot, azookey, mozkey, none)"
+        ),
     }))
+}
+
+/// A key of a latency row (latency.jsonl): the key's place in the row's
+/// keys, and the key to the field's first and last change.
+#[derive(Serialize)]
+struct KeyOut {
+    id: String,
+    key: usize,
+    first_ms: f64,
+    last_ms: f64,
 }
 
 #[derive(Serialize)]
@@ -192,8 +287,17 @@ fn usage(prefixes: &[&str]) -> Snapshot {
         .ok()
         .map(|_| String::from_utf16_lossy(&buf[..n as usize]));
         if let Some(name) = name {
-            let exe = name.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
-            if prefixes.iter().any(|p| exe.starts_with(p)) {
+            let path = name.to_lowercase();
+            let exe = path.rsplit('\\').next().unwrap_or("");
+            let own = |p: &&str| {
+                if p.contains('\\') {
+                    let dir = expand(p).to_string_lossy().to_lowercase();
+                    path.starts_with(&dir)
+                } else {
+                    exe.starts_with(&p.to_ascii_lowercase())
+                }
+            };
+            if prefixes.iter().any(own) {
                 others.insert(pid, read_usage(h));
             }
         }
@@ -219,7 +323,14 @@ fn sum(snap: &Snapshot, pids: &[u32]) -> Usage {
 
 fn expand(path: &str) -> PathBuf {
     let mut out = path.to_string();
-    for var in ["LOCALAPPDATA", "APPDATA", "WINDIR", "ProgramFiles"] {
+    for var in [
+        "LOCALAPPDATA",
+        "APPDATA",
+        "USERPROFILE",
+        "WINDIR",
+        "ProgramFiles(x86)",
+        "ProgramFiles",
+    ] {
         if let Ok(v) = std::env::var(var) {
             out = out.replace(&format!("%{var}%"), &v);
         }
@@ -306,6 +417,9 @@ fn wait_front() {
         pump(500);
     }
     if told {
+        // the input method Windows gives the window coming to the front
+        // lands meanwhile, to be seen by the caller
+        pump(300);
         eprintln!("the bench window is in front again");
     }
 }
@@ -449,6 +563,38 @@ impl Field {
         self.settle_after(Duration::ZERO, quiet, cap)
     }
 
+    /// As `settle`, the field read after each message this thread is sent
+    /// or posted (an input method changes the field in the handling of one:
+    /// its key, an edit session, its own window's message, a call from its
+    /// process), else every millisecond: the times to the change itself, not
+    /// to a read some milliseconds on (`settle` reads every few, which put
+    /// 4 to 5 ms under every key). For the keys of the latency rows.
+    fn settle_close(&self, quiet: Duration, cap: Duration) -> (Duration, Duration) {
+        let start = Instant::now();
+        let mut last = self.view();
+        let mut changed = start;
+        let mut first = None;
+        loop {
+            unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(None, 1, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            let now = self.view();
+            if now != last {
+                last = now;
+                changed = Instant::now();
+                first.get_or_insert(changed);
+            }
+            if changed.elapsed() >= quiet || start.elapsed() >= cap {
+                return (first.unwrap_or(start) - start, changed - start);
+            }
+        }
+    }
+
     /// As `settle`, but for `at_least` in any case.
     fn settle_after(
         &self,
@@ -546,6 +692,10 @@ struct Meta {
     quiet_ms: u64,
     look_ms: u64,
     latency_quiet_ms: u64,
+    /// A row's closing punctuation typed after Space (`--punct-after-space`).
+    punct_after_space: bool,
+    /// Rows committed with Enter, no Space (`--no-space`).
+    no_space: bool,
     minutes: f64,
     /// The input method's own processes that did work in the run.
     used_processes: usize,
@@ -562,28 +712,81 @@ struct Meta {
     /// A row's keys sent to the field still (`RowOut::burst_ms`).
     burst_ms_p50: f64,
     burst_ms_p95: f64,
+    burst_ms_p99: f64,
     /// Rows whose field changed after Space, and Space to the first and
     /// last change in them.
     space_changed: usize,
     space_first_ms_p50: f64,
     space_first_ms_p95: f64,
+    space_first_ms_p99: f64,
     space_last_ms_p50: f64,
     space_last_ms_p95: f64,
+    space_last_ms_p99: f64,
     /// Latency rows, a key at a time: a key to the field's first change
     /// (the key shown) and to its last (the conversion in).
     key_first_ms_p50: f64,
     key_first_ms_p95: f64,
+    key_first_ms_p99: f64,
     key_last_ms_p50: f64,
     key_last_ms_p95: f64,
+    key_last_ms_p99: f64,
     latency_keys: usize,
+    /// The times the input method had to be made this process's again
+    /// (Windows gives a window that comes to the front the input method in
+    /// use elsewhere when one serves every app).
+    reactivations: usize,
+}
+
+/// Make `prof` (none: the US keyboard) this process's input method.
+unsafe fn activate(mgr: &ITfInputProcessorProfileMgr, prof: Option<&Profile>) -> Result<()> {
+    match prof {
+        Some(p) => mgr.ActivateProfile(
+            TF_PROFILETYPE_INPUTPROCESSOR,
+            0x0411,
+            &p.clsid,
+            &p.profile,
+            HKL::default(),
+            TF_IPPMF_FORPROCESS,
+        )?,
+        None => mgr.ActivateProfile(
+            TF_PROFILETYPE_KEYBOARDLAYOUT,
+            0x0409,
+            &GUID::zeroed(),
+            &GUID::zeroed(),
+            HKL(0x0409_0409 as _),
+            TF_IPPMF_FORPROCESS,
+        )?,
+    }
+    Ok(())
+}
+
+/// Whether `prof` (none: a keyboard layout, no input method) is the one
+/// this thread's keys go to.
+unsafe fn is_active(mgr: &ITfInputProcessorProfileMgr, prof: Option<&Profile>) -> Result<bool> {
+    let mut active = TF_INPUTPROCESSORPROFILE::default();
+    mgr.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut active)?;
+    Ok(match prof {
+        Some(p) => {
+            active.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR
+                && active.clsid == p.clsid
+                && active.guidProfile == p.profile
+        }
+        None => active.dwProfileType == TF_PROFILETYPE_KEYBOARDLAYOUT,
+    })
 }
 
 /// Setsuna in this process neither learns from what the runner types, nor
 /// records it for prediction, nor sends it to the rewriter: the user's
 /// config has an `[[apps]]` entry for the runner that turns them off. Its
 /// history would change the user's conversions and the next run's, and the
-/// rewriter's answers the outputs.
-fn setsuna_records_nothing() -> Result<()> {
+/// rewriter's answers the outputs. Checked for every input method where
+/// Setsuna is set up (`required` only for Setsuna's own run): Windows can
+/// give the runner's window the input method in use elsewhere.
+fn setsuna_records_nothing(required: bool) -> Result<()> {
+    let set_up = setsuna_core::config::Config::appdata_config_path().is_some_and(|p| p.exists());
+    if !set_up && !required {
+        return Ok(());
+    }
     let exe = std::env::current_exe()?;
     let name = exe
         .file_name()
@@ -604,9 +807,7 @@ pub fn run(args: Args) -> Result<()> {
     let rows = crate::set::load(&args.sets, &args.only)?;
     let rows: Vec<_> = rows.into_iter().take(args.limit).collect();
     let prof = profile(&args.ime)?;
-    if args.ime == "setsuna" {
-        setsuna_records_nothing()?;
-    }
+    setsuna_records_nothing(args.ime == "setsuna")?;
     let rich = match args.field.as_str() {
         "edit" => false,
         "richedit" => true,
@@ -642,34 +843,29 @@ pub fn run(args: Args) -> Result<()> {
         let base = usage(&processes).me;
         let mgr: ITfInputProcessorProfileMgr =
             CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)?;
-        match &prof {
-            Some(p) => mgr.ActivateProfile(
-                TF_PROFILETYPE_INPUTPROCESSOR,
-                0x0411,
-                &p.clsid,
-                &p.profile,
-                HKL::default(),
-                TF_IPPMF_FORPROCESS,
-            )?,
-            None => mgr.ActivateProfile(
-                TF_PROFILETYPE_KEYBOARDLAYOUT,
-                0x0409,
-                &GUID::zeroed(),
-                &GUID::zeroed(),
-                HKL(0x0409_0409 as _),
-                TF_IPPMF_FORPROCESS,
-            )?,
-        }
+        activate(&mgr, prof.as_ref())?;
         pump(800);
-        let mut active = TF_INPUTPROCESSORPROFILE::default();
-        mgr.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut active)?;
-        if let Some(p) = &prof {
-            ensure!(
-                active.clsid == p.clsid,
-                "{} did not become this process's input method",
-                args.ime
-            );
-        }
+        ensure!(
+            is_active(&mgr, prof.as_ref())?,
+            "{} did not become this process's input method",
+            args.ime
+        );
+        // the times it had to be made this process's input method again
+        let mut reactivations = 0;
+        let mut hold = |prof: Option<&Profile>| -> Result<()> {
+            wait_front();
+            if !is_active(&mgr, prof)? {
+                reactivations += 1;
+                activate(&mgr, prof)?;
+                pump(300);
+                ensure!(
+                    is_active(&mgr, prof)?,
+                    "{} did not become this process's input method again",
+                    args.ime
+                );
+            }
+            Ok(())
+        };
         let on = |p: &Option<Profile>| {
             for &k in p.as_ref().map(|p| p.on_keys).unwrap_or(&[]) {
                 press(k, false);
@@ -694,6 +890,7 @@ pub fn run(args: Args) -> Result<()> {
         let f = new_field(top, rich, "")?;
         pump(300);
         let field_transitory = transitory();
+        hold(prof.as_ref())?;
         on(&prof);
         type_keys("korehatesutodesu");
         let _ = f.settle(quiet, Duration::from_secs(10));
@@ -719,20 +916,38 @@ pub fn run(args: Args) -> Result<()> {
                 .map_err(|c| anyhow::anyhow!("{}: cannot type {c:?}", row.id))?;
             let mut tries = 0;
             let (f, s1, s2a, s2) = loop {
-                LOST.store(false, std::sync::atomic::Ordering::SeqCst);
                 let f = new_field(top, rich, &row.context)?;
                 pump(10);
+                hold(prof.as_ref())?;
+                LOST.store(false, std::sync::atomic::Ordering::SeqCst);
                 on(&prof);
-                type_keys(&keys);
+                let (body, closing) = split_closing(&keys, args.punct_after_space);
+                type_keys(body);
                 let (_, s1) = f.settle(quiet, Duration::from_secs(5));
-                press(0x20, false);
-                let (s2a, s2) = f.settle_after(look, quiet, Duration::from_secs(8));
+                let (s2a, s2) = if args.no_space {
+                    (Duration::ZERO, Duration::ZERO)
+                } else {
+                    press(0x20, false);
+                    f.settle_after(look, quiet, Duration::from_secs(8))
+                };
+                if let Some(c) = closing {
+                    type_char(c);
+                    f.settle(quiet, Duration::from_secs(5));
+                }
                 press(0x0D, false);
                 f.settle(after_enter, Duration::from_secs(3));
                 tries += 1;
-                if LOST.load(std::sync::atomic::Ordering::SeqCst) && tries < 5 {
-                    // typed while another window was in front: again
+                // typed while another window was in front, or with the
+                // input method that window gave this one: again
+                let kept = is_active(&mgr, prof.as_ref())?;
+                if LOST.load(std::sync::atomic::Ordering::SeqCst) || !kept {
                     let _ = DestroyWindow(f.hwnd);
+                    ensure!(
+                        tries < 5,
+                        "{}: {} did not stay this process's input method",
+                        row.id,
+                        args.ime
+                    );
                     continue;
                 }
                 break (f, s1, s2a, s2);
@@ -792,28 +1007,62 @@ pub fn run(args: Args) -> Result<()> {
         // still: a key to the field's first change (the key shown) and to
         // its last (its conversion in)
         let (mut key_first, mut key_last) = (Vec::new(), Vec::new());
+        let mut key_rows = Vec::new();
         if args.latency_rows > 0 {
             let step = (rows.len() / args.latency_rows).max(1);
             let pause = Duration::from_millis(args.latency_quiet_ms);
             for row in rows.iter().step_by(step).take(args.latency_rows) {
                 let keys = crate::romaji::keys(&row.reading).unwrap_or_default();
-                let f = new_field(top, rich, &row.context)?;
-                pump(10);
-                on(&prof);
-                for c in keys.chars() {
-                    type_char(c);
-                    let (first, last) = f.settle(pause, Duration::from_secs(2));
-                    if !first.is_zero() {
-                        key_first.push(ms(first));
-                        key_last.push(ms(last));
+                let mut tries = 0;
+                let got = loop {
+                    let f = new_field(top, rich, &row.context)?;
+                    pump(10);
+                    hold(prof.as_ref())?;
+                    LOST.store(false, std::sync::atomic::Ordering::SeqCst);
+                    on(&prof);
+                    let mut got = Vec::new();
+                    for (i, c) in keys.chars().enumerate() {
+                        type_char(c);
+                        let (first, last) = f.settle_close(pause, Duration::from_secs(2));
+                        if !first.is_zero() {
+                            got.push(KeyOut {
+                                id: row.id.clone(),
+                                key: i,
+                                first_ms: ms(first),
+                                last_ms: ms(last),
+                            });
+                        }
                     }
+                    press(0x20, false);
+                    f.settle_after(look, quiet, Duration::from_secs(8));
+                    press(0x0D, false);
+                    f.settle(after_enter, Duration::from_secs(3));
+                    let _ = DestroyWindow(f.hwnd);
+                    tries += 1;
+                    let kept = is_active(&mgr, prof.as_ref())?;
+                    if LOST.load(std::sync::atomic::Ordering::SeqCst) || !kept {
+                        ensure!(
+                            tries < 5,
+                            "{}: {} did not stay this process's input method",
+                            row.id,
+                            args.ime
+                        );
+                        continue;
+                    }
+                    break got;
+                };
+                for k in got {
+                    key_first.push(k.first_ms);
+                    key_last.push(k.last_ms);
+                    key_rows.push(k);
                 }
-                press(0x20, false);
-                f.settle_after(look, quiet, Duration::from_secs(8));
-                press(0x0D, false);
-                f.settle(after_enter, Duration::from_secs(3));
-                let _ = DestroyWindow(f.hwnd);
             }
+        }
+        if reactivations > 0 {
+            eprintln!(
+                "{} made this process's input method again {reactivations} times",
+                args.ime
+            );
         }
         let storage: u64 = prof
             .as_ref()
@@ -829,6 +1078,8 @@ pub fn run(args: Args) -> Result<()> {
             quiet_ms: args.quiet_ms,
             look_ms: args.look_ms,
             latency_quiet_ms: args.latency_quiet_ms,
+            punct_after_space: args.punct_after_space,
+            no_space: args.no_space,
             minutes,
             used_processes: used.len(),
             base,
@@ -845,17 +1096,29 @@ pub fn run(args: Args) -> Result<()> {
             storage_mb: storage as f64 / 1048576.0,
             burst_ms_p50: pct(&burst, 0.5),
             burst_ms_p95: pct(&burst, 0.95),
+            burst_ms_p99: pct(&burst, 0.99),
             space_changed: space_first.len(),
             space_first_ms_p50: pct(&space_first, 0.5),
             space_first_ms_p95: pct(&space_first, 0.95),
+            space_first_ms_p99: pct(&space_first, 0.99),
             space_last_ms_p50: pct(&space_last, 0.5),
             space_last_ms_p95: pct(&space_last, 0.95),
+            space_last_ms_p99: pct(&space_last, 0.99),
             key_first_ms_p50: pct(&key_first, 0.5),
             key_first_ms_p95: pct(&key_first, 0.95),
+            key_first_ms_p99: pct(&key_first, 0.99),
             key_last_ms_p50: pct(&key_last, 0.5),
             key_last_ms_p95: pct(&key_last, 0.95),
+            key_last_ms_p99: pct(&key_last, 0.99),
             latency_keys: key_first.len(),
+            reactivations,
         };
+        let mut lat = String::new();
+        for k in &key_rows {
+            lat.push_str(&serde_json::to_string(k)?);
+            lat.push('\n');
+        }
+        std::fs::write(args.out.join("latency.jsonl"), lat).context("write latency.jsonl")?;
         std::fs::write(
             args.out.join("meta.json"),
             serde_json::to_string_pretty(&meta)?,

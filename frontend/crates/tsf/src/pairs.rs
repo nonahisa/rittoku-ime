@@ -3,7 +3,7 @@
 //! - 開き括弧を確定したら、閉じ括弧を後ろに足し、間にカーソルを置く。ライブ変換では「は
 //!   変換中の字に入るので、確定するのは「今日は のような形が多い。そこで、確定した字のうち
 //!   閉じていない開き括弧の分だけ、閉じ括弧を内側から順に足す（「」の候補を確定したときは何も足さない）
-//! - すぐ後ろにもう閉じ括弧があれば足さない（アプリが後ろの字を見せないときは、足す）
+//! - 後ろに字が続いているときは足さない（その行の終わりまで。。アプリが後ろの字を見せないときは、足す）
 //! - 間が空のまま開き括弧を Backspace で消したら、閉じ括弧も消す（Ctrl+Z は、確定と同じ1回の書き込みなので、アプリの元に戻すで両方消える）
 //! - 変換していないとき、閉じ括弧の手前の Enter は、閉じ括弧の後ろへ出てから改行（アプリへ Enter を流す。Chromium では → と Enter を送る。
 //!   「その場で改行する」へ一度替えてから、この形へ戻した）
@@ -37,6 +37,10 @@ pub fn is_closer(c: char) -> bool {
 ///
 /// rittoku（があるときに、文頭「を打ち込むと文頭で「」となる。受けるかっこがあれば、閉じないでほしい」）：
 /// 行の後ろに、受ける閉じ括弧（後ろの字の中で対になっていない閉じ括弧）があれば、その閉じ括弧は足さない
+///
+/// rittoku：確定する所の後ろ、その行の終わりまでに
+/// 字（空白・タブのほかの字）が続いているときは、閉じ括弧を足さない。上の「受ける閉じ括弧」の決まりはこれに含まれる。
+/// 後ろが空・空白だけ・アプリが後ろの字を見せないとき（None）は、今までどおり足す
 pub fn closers_for(text: &str, after: Option<&str>, line_before: Option<&str>) -> String {
     let blank = |c: char| c == ' ' || c == '\u{3000}' || c == '\t';
     let Some(before) = line_before else { return String::new() };
@@ -53,30 +57,12 @@ pub fn closers_for(text: &str, after: Option<&str>, line_before: Option<&str>) -
             at_head = false;
         }
     }
-    // 後ろの字の、対になっていない閉じ括弧（受ける閉じ括弧）
-    let mut waiting: Vec<char> = Vec::new();
-    let mut inner: Vec<char> = Vec::new();
-    for c in after.unwrap_or_default().chars() {
-        if let Some(close) = closer_of(c) {
-            inner.push(close);
-        } else if is_closer(c) {
-            if inner.last() == Some(&c) {
-                inner.pop();
-            } else {
-                waiting.push(c);
-            }
-        }
+    // 後ろに字が続いているときは足さない
+    if after.unwrap_or_default().chars().any(|c| !blank(c)) {
+        return String::new();
     }
-    // 内側の開き括弧から順に、受ける閉じ括弧を当てる
-    let mut closers = String::new();
-    for close in open.iter().rev() {
-        if let Some(i) = waiting.iter().position(|w| w == close) {
-            waiting.remove(i);
-        } else {
-            closers.push(*close);
-        }
-    }
-    closers
+    // 内側の開き括弧から順に閉じる
+    open.iter().rev().collect()
 }
 
 /// 変換していないときの Backspace・Enter を、括弧の対のために IME が受けるか
@@ -154,7 +140,6 @@ mod tests {
         assert_eq!(closers_for("「」", None, Some("")), "");
         assert_eq!(closers_for("「『", None, Some("")), "』」");
         assert_eq!(closers_for("「", Some("」"), Some("")), "");
-        assert_eq!(closers_for("「", Some("。"), Some("")), "」");
         assert_eq!(closers_for("今日は", None, Some("")), "");
         // 行の頭（字下げの全角の空白）・行の途中・行の前の字が読めない
         assert_eq!(closers_for("「", None, Some("　")), "」");
@@ -164,14 +149,18 @@ mod tests {
         assert_eq!(closers_for("「", Some("本文」"), Some("")), "");
         assert_eq!(closers_for("「", Some("本文」と言った。"), Some("")), "");
         assert_eq!(closers_for("「", Some("あ」「い」"), Some("")), "");
-        // 後ろの括弧が対になっているだけなら足す
-        assert_eq!(closers_for("「", Some("「あ」と言った"), Some("")), "」");
-        assert_eq!(closers_for("「", Some("本文"), Some("")), "」");
-        // 種類の違う閉じ括弧は受けない
-        assert_eq!(closers_for("「", Some("本文』"), Some("")), "」");
-        assert_eq!(closers_for("「『", Some("本文』"), Some("")), "」");
         assert_eq!(closers_for("「『", Some("本文』」"), Some("")), "");
-        assert_eq!(closers_for("「『", Some("本文」"), Some("")), "』");
+        // 後ろに字が続いているときは足さない
+        assert_eq!(closers_for("「", Some("本文"), Some("")), "");
+        assert_eq!(closers_for("「", Some("。"), Some("")), "");
+        assert_eq!(closers_for("「", Some("「あ」と言った"), Some("")), "");
+        assert_eq!(closers_for("「", Some("本文』"), Some("")), "");
+        assert_eq!(closers_for("「『", Some("本文」"), Some("")), "");
+        assert_eq!(closers_for("「今日は", Some("晴れだ"), Some("　")), "");
+        // 後ろが空・空白だけなら、今までどおり足す
+        assert_eq!(closers_for("「", Some(""), Some("")), "」");
+        assert_eq!(closers_for("「", Some("　 "), Some("")), "」");
+        assert_eq!(closers_for("「『", Some(""), Some("")), "』」");
     }
 
     #[test]

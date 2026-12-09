@@ -22,11 +22,12 @@ name = "rittoku-ime-sync"
 path = "src/bin/novel-ime-sync.rs"
 
 # 元の 0.3.0 の crate へ移した（core-on-0.3.0）。道は下の [workspace.dependencies] の1か所。
+# 作者の選び「丸ごと取り込む」（母艦経由）：元の main 11365a6（0.3.1 のあと47件）の crate へ移した。
 [dependencies]
 setsuna-engine = { workspace = true }
 setsuna-analyzer = { workspace = true }
 setsuna-artifact = { workspace = true }
-# engine と同じ版・同じ機能にそろえる（ONNX Runtime はプロセスに1つしか読めない）
+# zenz の並べ替えだけが使う（元のエンジンは 11365a6 で ONNX を使わなくなった。ONNX Runtime はプロセスに1つしか読めない）
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic"] }
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 serde = { version = "1", features = ["derive"] }
@@ -45,6 +46,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 [workspace]
 
 [workspace.dependencies]
+# 元の main 5117a11 の写し（安全の直し2件は元に入っている）。中身は 外部\setsuna-ime-main-5117a11\元のコミット.txt
 setsuna-engine = { path = "../frontend/crates/engine" }
 setsuna-analyzer = { path = "../frontend/crates/analyzer" }
 setsuna-artifact = { path = "../frontend/crates/artifact" }

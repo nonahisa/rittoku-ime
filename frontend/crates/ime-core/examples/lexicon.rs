@@ -18,7 +18,6 @@
 //! words it lists for a reading of one word (`word_candidates`) and, for a
 //! reading of one or two kana, its one-char words (`char_words`); `split`
 //! where each char of a kanji run starts in its reading (`split_reading`).
-//! `SETSUNA_CONNECTION_WEIGHT` weighs the connection costs otherwise.
 
 use anyhow::{bail, Context, Result};
 use setsuna_core::lexicon::{Lexicon, CLASSES};
@@ -69,7 +68,7 @@ fn main() -> Result<()> {
             let reading = &args[2];
             for surface in &args[3..] {
                 let t = std::time::Instant::now();
-                let cost = lex.cost(surface, reading);
+                let cost = lex.cost_and_shape(surface, reading);
                 let us = t.elapsed().as_micros();
                 let entries: Vec<String> = lex
                     .get(surface)
@@ -115,18 +114,57 @@ fn main() -> Result<()> {
             let starts = lex.split_reading(&args[3], &args[2]);
             println!("{} {}: {starts:?}", args[2], args[3]);
         }
+        Some("dump") if args.len() == 3 || args.len() == 4 => {
+            use std::io::Write;
+            let lex = open(&args[1])?;
+            let mut w = std::io::BufWriter::new(
+                std::fs::File::create(&args[2]).with_context(|| args[2].clone())?,
+            );
+            let id = |v: u16| {
+                if v == u16::MAX {
+                    String::new()
+                } else {
+                    v.to_string()
+                }
+            };
+            let mut failed = None;
+            lex.for_each_entry(|surface, e| {
+                let class = CLASSES.get(usize::from(e.class)).copied().unwrap_or("other");
+                if let Err(err) = writeln!(
+                    w,
+                    "{surface}\t{}\t{:.2}\t{class}\t\t{}\t{}",
+                    e.reading,
+                    e.cost,
+                    id(e.lid),
+                    id(e.rid)
+                ) {
+                    failed.get_or_insert(err);
+                }
+            })?;
+            if let Some(err) = failed {
+                return Err(err.into());
+            }
+            w.flush()?;
+            if let Some(path) = args.get(3) {
+                let (n, costs) = lex.connection_table()?;
+                let mut w =
+                    std::io::BufWriter::new(std::fs::File::create(path).with_context(|| path.clone())?);
+                writeln!(w, "{n}")?;
+                for c in costs {
+                    writeln!(w, "{c:.2}")?;
+                }
+                w.flush()?;
+            }
+            eprintln!("{} entries", lex.len());
+        }
         _ => bail!(
             "usage: lexicon build <table.tsv> [connection.txt] <out> | lexicon cost <lexicon> <reading> <surface>... \
-             | lexicon convert <lexicon> <reading>... | lexicon words <lexicon> <reading>... \n             | lexicon split <lexicon> <reading> <text>"
+             | lexicon convert <lexicon> <reading>... | lexicon words <lexicon> <reading>... \n             | lexicon split <lexicon> <reading> <text> | lexicon dump <lexicon> <table.tsv> [connection.txt]"
         ),
     }
     Ok(())
 }
 
 fn open(path: &str) -> Result<Lexicon> {
-    let mut lex = Lexicon::open(std::path::Path::new(path))?;
-    if let Ok(w) = std::env::var("SETSUNA_CONNECTION_WEIGHT") {
-        lex.set_connection_weight(w.parse().context("SETSUNA_CONNECTION_WEIGHT")?);
-    }
-    Ok(lex)
+    Lexicon::open(std::path::Path::new(path))
 }

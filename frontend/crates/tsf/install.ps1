@@ -3,12 +3,10 @@
 # Usage:
 #   pwsh -File crates\tsf\install.ps1                           # download pinned model, lexicon, analyzer + install
 #   pwsh -File crates\tsf\install.ps1 -NoDictionaries           # the model only
-#   pwsh -File crates\tsf\install.ps1 -ModelPrecision fp32      # download pinned fp32 model instead
 #   pwsh -File crates\tsf\install.ps1 -Model Bletilla-v0.1-small  # another model models.json pins
 #   pwsh -File crates\tsf\install.ps1 -Manifest <m>             # local model, no download (UAC for regsvr32)
 #   pwsh -File crates\tsf\install.ps1 -Manifest <m> -NoElevate  # files-only (CI)
 #   pwsh -File crates\tsf\install.ps1 -Manifest <m> -Force      # overwrite even if same
-#   pwsh -File crates\tsf\install.ps1 -Manifest <m> -RerankManifest <r>  # also the reranker
 #   pwsh -File crates\tsf\install.ps1 -Manifest <m> -NameDictionary <tsv>  # also mixed input's names
 #   pwsh -File crates\tsf\install.ps1 -Manifest <m> -Lexicon <file>  # also the reading lexicon
 #   pwsh -File crates\tsf\install.ps1 -Manifest <m> -Analyzer <a>  # also the analyzer (segment editing)
@@ -43,8 +41,7 @@
 # Layout produced (<dir> is %ProgramFiles%\setsuna-ime, or -InstallDir): the
 # code and the models where only administrators may write. The IME is
 # registered for the whole machine and elevated apps load it too, so neither
-# it nor what it runs and loads may be the user's to change; an elevated
-# app's IME takes those files from <dir>\installed.toml, not config.toml.
+# it nor what it runs and loads may be the user's to change.
 # Installs before this one put them in %LOCALAPPDATA%\setsuna-ime, which keeps
 # the install log and the download cache: what they left there goes once
 # nothing holds it.
@@ -56,19 +53,15 @@
 #                                  app still holds stays until a later install)
 #   <dir>\core.txt  (the IME DLL's name, written once setsuna-tsf-check saw it
 #                                  come up through the registered shim)
-#   <dir>\installed.toml  (the files below the IME runs and loads, for elevated apps)
+#   <dir>\installed.toml  (the files below the IME runs and loads)
 #   <dir>\setsuna-tsf-check.exe
 #   <dir>\setsuna-engine.exe
-#   <dir>\setsuna-engine_<sha256>.exe  (fallback when running daemons lock it;
-#                                                     config engine_exe points at it)
+#   <dir>\setsuna-engine_<sha256>.exe  (fallback when running daemons lock it)
 #   <dir>\setsuna-settings.exe  (settings GUI, when built)
 #   <dir>\setsuna-rewrite.exe  (rewriter, when built; a content-addressed
-#                                            fallback when locked, config [rewriter] exe follows)
+#                                            fallback when locked)
 #   <dir>\uninstall.ps1
-#   <dir>\models\onnx\<manifest> + the files it lists
-#   <dir>\rerank\setsuna-rerank.exe + llama.cpp's DLLs (with -RerankManifest;
-#                                  rerank_<sha256>\ when a running reranker locks them)
-#   <dir>\models\rerank\<rerank manifest> + its weights
+#   <dir>\models\converter\<manifest> + the files it lists
 #   <dir>\models\mixed\kana.tsv, latin.tsv, params.txt  (crates\ime-core\data\mixed,
 #                                  or -MixedModel <dir>)
 #   <dir>\models\names\<names dictionary>  (with -NameDictionary)
@@ -77,7 +70,6 @@
 #   <dir>\models\corrector\<its name>\<manifest> + its files  (downloaded, or -Corrector)
 #   %LOCALAPPDATA%\setsuna-ime\cache\models\<repository>\<revision>\  (fetch-model.ps1's downloads while
 #                                  installing: the files are copied from it, the cache removed)
-#   %APPDATA%\setsuna-ime\config.toml   (user-editable runtime config)
 #   HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\setsuna-ime  (Apps & Features; the
 #                                  user's HKCU one with -NoElevate, and of installs before)
 #
@@ -106,14 +98,9 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Local')]
     [ValidateNotNullOrEmpty()]
     [string]$Manifest,
-    [Parameter(ParameterSetName = 'Download')]
-    [ValidateSet('int8', 'fp32')]
-    [string]$ModelPrecision = 'int8',
     # The model models.json pins by this name (default: its own).
     [Parameter(ParameterSetName = 'Download')]
     [string]$Model,
-    # LM scorer manifest (neo-ime-lm-scorer-export-v1): install the reranker too.
-    [string]$RerankManifest,
     # Mixed input model directory (kana.tsv, latin.tsv, params.txt): English
     # words typed in romaji stay English ([frontend] mixed_model). Default:
     # the one of this repository, or mixed\ of a release zip; "" for none.
@@ -172,7 +159,6 @@ $CheckExe   = 'setsuna-tsf-check.exe'
 $EngineExe  = 'setsuna-engine.exe'
 $SettingsExe = 'setsuna-settings.exe'
 $RewriteExe = 'setsuna-rewrite.exe'
-$RerankExe  = 'setsuna-rerank.exe'
 $MachineUninstReg = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\setsuna-ime'
 $UserUninstReg    = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\setsuna-ime'
 $UninstReg  = $UserUninstReg
@@ -236,7 +222,7 @@ function Write-Utf8Lines {
 }
 
 # The Visual C++ 2015-2022 runtime (VCRUNTIME140, MSVCP140, VCOMP140) the
-# DLL, the daemons, ONNX Runtime and llama.cpp link, at least the 14.44
+# DLL and the daemons link, at least the 14.44
 # toolset they are built with: a binary may crash on an older MSVCP140 (a
 # 14.40 build's std::mutex does). Raise it with the build's toolset.
 function Test-VcRuntime {
@@ -442,6 +428,14 @@ function Set-CoreName {
         }
     }
     Write-Log INFO "core.txt names $Name"
+    foreach ($wait in 1500, 1500) {
+        Start-Sleep -Milliseconds $wait
+        try {
+            (Get-Item -LiteralPath $coreTxt).LastWriteTimeUtc = [DateTime]::UtcNow
+        } catch {
+            Write-Log WARN "core.txt not touched again: $_"
+        }
+    }
 }
 
 # fetch-model.ps1's download cache: what is installed from it is a hard link
@@ -537,7 +531,7 @@ function Install-ArtifactFile {
     return $Destination
 }
 
-# The files a model, reranker or analyzer manifest names, relative to it.
+# The files a model or analyzer manifest names, relative to it.
 function Get-ManifestFiles {
     param([string]$Path)
     try {
@@ -545,10 +539,8 @@ function Get-ManifestFiles {
     } catch {
         return @()
     }
-    @($j.proposal.path, $j.proposal.external_data, $j.proposal.native.path, $j.vocab, $j.input_vocab, $j.crf.path,
-      $j.rescore.pairs, $j.rescore.words, $j.ar_decoder.step.path, $j.ar_decoder.step.external_data,
-      $j.ar_decoder.native.path, $j.corrector.proposal.path, $j.corrector.proposal.native.path,
-      $j.weights.path, $j.tokenizer.path, $j.dictionary.path, $j.alternates) |
+    @($j.proposal.native.path, $j.vocab, $j.input_vocab, $j.ar_decoder.native.path,
+      $j.corrector.proposal.native.path, $j.dictionary.path) |
         ForEach-Object { $_ } | Where-Object { $_ -is [string] -and $_ }
 }
 
@@ -592,6 +584,10 @@ function Remove-StaleFiles {
         }
     }
 
+    # a file this install keeps that an install before left to be deleted at
+    # the restart (in use then; the same build installed again has its name)
+    $pendingDeletes = if (Test-IsAdmin) { Undo-RestartDeletes $keepSet $InstallDir } else { $null }
+
     $stale = @(Get-ChildItem -LiteralPath $InstallDir -File | Where-Object {
         $_.Name -match '^(setsuna_tsf|setsuna_tsf_shim|setsuna-tsf-check|setsuna-engine|setsuna-rewrite|onnxruntime)_[0-9a-f]{12}\.(dll|exe)$' -or
         # the ONNX Runtime an earlier engine loaded (the engine runs its own inference since 0.3)
@@ -601,9 +597,13 @@ function Remove-StaleFiles {
         (-not $NoElevate -and $_.Name -eq $DllName) -or
         $_.Extension -eq '.lexicon' })
     $stale += @(Get-ChildItem -LiteralPath $InstallDir -Directory | Where-Object { $_.Name -match '^rerank(_[0-9a-f]{12})?$' })
-    foreach ($sub in 'models\onnx', 'models\lexicon', 'models\rerank', 'models\corrector') {
+    foreach ($sub in 'models\converter', 'models\lexicon', 'models\corrector') {
         $dir = Join-Path $InstallDir $sub
         if (Test-Path -LiteralPath $dir) { $stale += @(Get-ChildItem -LiteralPath $dir -File -Recurse) }
+    }
+    foreach ($sub in 'models\onnx', 'models\rerank') {
+        $dir = Join-Path $InstallDir $sub
+        if (Test-Path -LiteralPath $dir) { $stale += @(Get-Item -LiteralPath $dir) }
     }
     foreach ($sub in 'models\analyzer', 'models\corrector') {
         $dir = Join-Path $InstallDir $sub
@@ -627,142 +627,107 @@ function Remove-StaleFiles {
             Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction Stop
             Write-Log INFO "removed unused $full"
         } catch {
-            Write-Log INFO "kept $full (in use)"
-        }
-    }
-}
-
-function Set-OrAppendConfigValue {
-    param(
-        [string[]]$Lines,
-        [string]$Section,
-        [string]$Key,
-        [string]$Value
-    )
-
-    $out = New-Object System.Collections.Generic.List[string]
-    $inSection = $false
-    $sectionSeen = $false
-    $keyWritten = $false
-
-    foreach ($line in $Lines) {
-        if ($line -match '^\s*\[(.+)\]\s*$') {
-            if ($inSection -and -not $keyWritten) {
-                $out.Add("$Key = $Value")
-                $keyWritten = $true
+            # a DLL an app still has loaded: an app keeps every version the
+            # shim loaded into it until it exits, so that they pile up while
+            # apps run for days; gone at the next restart
+            if (-not $item.PSIsContainer -and $pendingDeletes -and $pendingDeletes.Contains($full)) {
+                Write-Log INFO "in use: $full deleted at the next restart (as an install before left it)"
+            } elseif (-not $item.PSIsContainer -and (Test-IsAdmin) -and (Remove-AtRestart $full)) {
+                Write-Log INFO "in use: $full deleted at the next restart"
+            } else {
+                Write-Log INFO "kept $full (in use)"
             }
-            $inSection = ($Matches[1] -eq $Section)
-            if ($inSection) { $sectionSeen = $true }
-            $out.Add($line)
-            continue
         }
+    }
+}
 
-        if ($inSection -and $line -match "^\s*$([regex]::Escape($Key))\s*=") {
-            if (-not $keyWritten) {
-                $out.Add("$Key = $Value")
-                $keyWritten = $true
+# The deletes at the restart (`Remove-AtRestart`: PendingFileRenameOperations,
+# pairs of a path and where it goes, nothing for a delete) of the files in
+# $Keep under $Dir taken back (only there: a path config.toml names is the
+# user's to write, and another program's delete is not this install's to take
+# back); every other pair stays as it is. The paths still to be deleted (a
+# set), so that none is put in twice.
+function Undo-RestartDeletes($Keep, [string]$Dir) {
+    $pending = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $under = [IO.Path]::GetFullPath($Dir).TrimEnd('\') + '\'
+    $key = 'SYSTEM\CurrentControlSet\Control\Session Manager'
+    $name = 'PendingFileRenameOperations'
+    $k = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($key, $true)
+    if (-not $k) { return ,$pending }
+    try {
+        $ops = @($k.GetValue($name, $null, 'DoNotExpandEnvironmentNames'))
+        if ($ops.Count -lt 2 -or $ops.Count % 2) { return ,$pending }
+        $out = [Collections.Generic.List[string]]::new()
+        $undone = @()
+        for ($i = 0; $i -lt $ops.Count; $i += 2) {
+            $path = $ops[$i] -replace '^\\\?\?\\', ''
+            $delete = $ops[$i + 1] -eq '' -and $ops[$i].StartsWith('\??\')
+            if ($delete -and $Keep.Contains($path) -and $path.StartsWith($under, [StringComparison]::OrdinalIgnoreCase)) {
+                $undone += $path
+                continue
             }
-            continue
+            if ($delete) { [void]$pending.Add($path) }
+            $out.Add($ops[$i]); $out.Add($ops[$i + 1])
         }
-
-        $out.Add($line)
+        if (-not $undone) { return ,$pending }
+        if ($out.Count) {
+            $k.SetValue($name, [string[]]$out.ToArray(), [Microsoft.Win32.RegistryValueKind]::MultiString)
+        } else {
+            $k.DeleteValue($name)
+        }
+        foreach ($p in $undone) { Write-Log INFO "kept $p (its delete at the restart taken back)" }
+        return ,$pending
+    } finally {
+        $k.Close()
     }
-
-    if ($inSection -and -not $keyWritten) {
-        $out.Add("$Key = $Value")
-        $keyWritten = $true
-    }
-    if (-not $sectionSeen) {
-        $out.Add("")
-        $out.Add("[$Section]")
-        $out.Add("$Key = $Value")
-    }
-    return $out.ToArray()
 }
 
-function Remove-ConfigValue {
-    param(
-        [string[]]$Lines,
-        [string]$Section,
-        [string]$Key
-    )
-
-    $out = New-Object System.Collections.Generic.List[string]
-    $inSection = $false
-    foreach ($line in $Lines) {
-        if ($line -match '^\s*\[(.+)\]\s*$') {
-            $inSection = ($Matches[1] -eq $Section)
-        } elseif ($inSection -and $line -match "^\s*$([regex]::Escape($Key))\s*=") {
-            continue
-        }
-        $out.Add($line)
+# $Path deleted when Windows next starts (MOVEFILE_DELAY_UNTIL_REBOOT, an
+# administrator's): only under Program Files, where no user can put a link
+# for the start to delete through.
+function Remove-AtRestart([string]$Path) {
+    $programFiles = [IO.Path]::Combine([Environment]::GetFolderPath('ProgramFiles'), 'x').TrimEnd('x')
+    if (-not $Path.StartsWith($programFiles, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    if (-not ('Setsuna.Install.Native' -as [type])) {
+        Add-Type -Namespace Setsuna.Install -Name Native -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern bool MoveFileEx(string existing, string replacement, int flags);
+'@
     }
-    return $out.ToArray()
+    # [NullString]: a $null passed for a string becomes "" (no such path), not NULL
+    return [Setsuna.Install.Native]::MoveFileEx($Path, [NullString]::Value, 4)
 }
 
-function Update-ExistingConfig {
-    param(
-        [string]$ConfigPath,
-        [string]$ManifestPath,
-        [string]$EnginePath,
-        [string]$RerankManifestPath,
-        [string]$RerankExePath,
-        [string]$RewriteExePath,
-        [string]$MixedModelPath,
-        [string]$NameDictionaryPath,
-        [string]$LexiconPath,
-        [string]$AnalyzerPath,
-        [string]$CorrectorPath
-    )
-
-    $lines = @(Get-Content -LiteralPath $ConfigPath -Encoding UTF8 -ErrorAction Stop)
-    $qManifestPath = '"' + ($ManifestPath.Replace('\','/').Replace('"','\"')) + '"'
-    $qEnginePath = '"' + ($EnginePath.Replace('\','/').Replace('"','\"')) + '"'
-
-    # `model_dir` would compete with the explicit manifest.
-    $lines = Remove-ConfigValue -Lines $lines -Section 'engine' -Key 'model_dir'
-    $lines = Set-OrAppendConfigValue -Lines $lines -Section 'engine' -Key 'model_manifest' -Value $qManifestPath
-    $lines = Set-OrAppendConfigValue -Lines $lines -Section 'engine' -Key 'engine_exe' -Value $qEnginePath
-    # an earlier install's ONNX Runtime (the engine loads none since 0.3)
-    $lines = Remove-ConfigValue -Lines $lines -Section 'engine' -Key 'ort_dylib'
-    # Decode knobs are left alone: the manifest's decode_defaults carry the
-    # recipe the artifact was verified with; a knob kept in config.toml is a
-    # deliberate user override.
-    if ($RerankManifestPath) {
-        $qRerankManifest = '"' + ($RerankManifestPath.Replace('\','/').Replace('"','\"')) + '"'
-        $qRerankExe = '"' + ($RerankExePath.Replace('\','/').Replace('"','\"')) + '"'
-        $lines = Set-OrAppendConfigValue -Lines $lines -Section 'rerank' -Key 'manifest' -Value $qRerankManifest
-        $lines = Set-OrAppendConfigValue -Lines $lines -Section 'rerank' -Key 'exe' -Value $qRerankExe
+function Remove-InstallerPaths {
+    param([string]$ConfigPath, [string[]]$Roots)
+    if (-not (Test-Path -LiteralPath $ConfigPath)) { return }
+    $keys = @{
+        engine   = @('model_manifest', 'model_dir', 'engine_exe', 'analyzer_manifest', 'corrector_manifest')
+        frontend = @('mixed_model', 'name_dictionary_file')
+        lexicon  = @('file')
+        rewriter = @('exe')
     }
-    # mixed_model = "" is mixed input turned off: kept
-    if ($MixedModelPath -and -not ($lines -match '^\s*mixed_model\s*=\s*""\s*$')) {
-        $q = '"' + ($MixedModelPath.Replace('\','/').Replace('"','\"')) + '"'
-        $lines = Set-OrAppendConfigValue -Lines $lines -Section 'frontend' -Key 'mixed_model' -Value $q
+    $prefixes = @($Roots | Where-Object { $_ } | ForEach-Object { $_.Replace('\', '/').TrimEnd('/') + '/' })
+    $section = ''
+    $removed = 0
+    $lines = foreach ($line in @(Get-Content -LiteralPath $ConfigPath -Encoding UTF8)) {
+        if ($line -match '^\s*\[([^\]]+)\]\s*$') {
+            $section = $Matches[1].Trim()
+        } elseif ($keys.ContainsKey($section) -and $line -match '^\s*([A-Za-z_]+)\s*=\s*"([^"]*)"') {
+            $key = $Matches[1]
+            $value = $Matches[2].Replace('\\', '/')
+            $inside = @($prefixes | Where-Object { $value.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
+            if ($inside -and $keys[$section] -contains $key) {
+                $removed++
+                continue
+            }
+        }
+        $line
     }
-    if ($NameDictionaryPath) {
-        $q = '"' + ($NameDictionaryPath.Replace('\','/').Replace('"','\"')) + '"'
-        $lines = Set-OrAppendConfigValue -Lines $lines -Section 'frontend' -Key 'name_dictionary_file' -Value $q
+    if ($removed -gt 0) {
+        Write-Utf8Lines -Path $ConfigPath -Lines @($lines)
+        Write-Log INFO "removed $removed installer-written paths from $ConfigPath"
     }
-    if ($LexiconPath) {
-        $q = '"' + ($LexiconPath.Replace('\','/').Replace('"','\"')) + '"'
-        $lines = Set-OrAppendConfigValue -Lines $lines -Section 'lexicon' -Key 'file' -Value $q
-    }
-    if ($AnalyzerPath) {
-        $q = '"' + ($AnalyzerPath.Replace('\','/').Replace('"','\"')) + '"'
-        $lines = Set-OrAppendConfigValue -Lines $lines -Section 'engine' -Key 'analyzer_manifest' -Value $q
-    }
-    if ($CorrectorPath) {
-        $q = '"' + ($CorrectorPath.Replace('\','/').Replace('"','\"')) + '"'
-        $lines = Set-OrAppendConfigValue -Lines $lines -Section 'engine' -Key 'corrector_manifest' -Value $q
-    }
-    # The rewriter is found next to the DLL; a locked one's fallback is named.
-    if ($RewriteExePath -and ($RewriteExePath -ne (Join-Path $InstallDir $RewriteExe))) {
-        $qRewriteExe = '"' + ($RewriteExePath.Replace('\','/').Replace('"','\"')) + '"'
-        $lines = Set-OrAppendConfigValue -Lines $lines -Section 'rewriter' -Key 'exe' -Value $qRewriteExe
-    } elseif ($RewriteExePath) {
-        $lines = Remove-ConfigValue -Lines $lines -Section 'rewriter' -Key 'exe'
-    }
-    Write-Utf8Lines -Path $ConfigPath -Lines $lines
 }
 
 # ---- pre-flight ----
@@ -790,10 +755,10 @@ if ($PSCmdlet.ParameterSetName -eq 'Download') {
     # what an earlier install put in place is not downloaded again
     $Seeds = @($InstallDir, $UserDir) | ForEach-Object {
         $root = $_
-        @('onnx', 'lexicon', 'analyzer', 'corrector') | ForEach-Object { Join-Path $root "models\$_" }
+        @('converter', 'onnx', 'lexicon', 'analyzer', 'corrector') | ForEach-Object { Join-Path $root "models\$_" }
     }
     try {
-        $Manifest = & (Join-Path $PSScriptRoot 'fetch-model.ps1') -Precision $ModelPrecision -Model $Model -SeedDir $Seeds
+        $Manifest = & (Join-Path $PSScriptRoot 'fetch-model.ps1') -Model $Model -SeedDir $Seeds
     } catch {
         Write-Log ERROR "model download failed: $_ (retry, or use -Manifest for a local artifact)"; exit 30
     }
@@ -832,25 +797,10 @@ if (-not (Test-Path -LiteralPath $Manifest)) {
 }
 $ManifestItem = Get-Item -LiteralPath $Manifest
 $ManifestJson = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
-$ArtifactFiles = @($ManifestJson.proposal.path, $ManifestJson.vocab)
-if ($ManifestJson.proposal.external_data) { $ArtifactFiles += @($ManifestJson.proposal.external_data) }
+$ArtifactFiles = @($ManifestJson.proposal.native.path, $ManifestJson.vocab)
 if ($ManifestJson.input_vocab) { $ArtifactFiles += @($ManifestJson.input_vocab) }
-if ($ManifestJson.crf) { $ArtifactFiles += @($ManifestJson.crf.path) }
-# the candidates' rescoring tables
-if ($ManifestJson.rescore.pairs) { $ArtifactFiles += @($ManifestJson.rescore.pairs) }
-if ($ManifestJson.rescore.words) { $ArtifactFiles += @($ManifestJson.rescore.words) }
-# the engine's own weights; an AR decoder's step; a bundled reading corrector
-if ($ManifestJson.proposal.native) { $ArtifactFiles += @($ManifestJson.proposal.native.path) }
-if ($ManifestJson.ar_decoder) {
-    $ArtifactFiles += @($ManifestJson.ar_decoder.step.path)
-    if ($ManifestJson.ar_decoder.step.external_data) { $ArtifactFiles += @($ManifestJson.ar_decoder.step.external_data) }
-    if ($ManifestJson.ar_decoder.native) { $ArtifactFiles += @($ManifestJson.ar_decoder.native.path) }
-}
-if ($ManifestJson.corrector) {
-    $ArtifactFiles += @($ManifestJson.corrector.proposal.path)
-    if ($ManifestJson.corrector.proposal.native) { $ArtifactFiles += @($ManifestJson.corrector.proposal.native.path) }
-}
-# a graph the package leaves out (its native weights alone) is no file
+if ($ManifestJson.ar_decoder) { $ArtifactFiles += @($ManifestJson.ar_decoder.native.path) }
+if ($ManifestJson.corrector) { $ArtifactFiles += @($ManifestJson.corrector.proposal.native.path) }
 $ArtifactFiles = @($ArtifactFiles | Where-Object { $_ } | Select-Object -Unique)
 foreach ($rel in $ArtifactFiles) {
     Assert-InsideDir -Rel $rel -Dir $ManifestItem.Directory.FullName -What 'manifest'
@@ -860,33 +810,6 @@ foreach ($rel in $ArtifactFiles) {
     }
 }
 Write-Log INFO "using manifest: $($ManifestItem.FullName)"
-
-# The reranker: its exe and llama.cpp's DLLs from the build, and the LM
-# scorer artifact its manifest lists.
-$RerankItem = $null
-if ($RerankManifest) {
-    $RerankManifest = Resolve-Path-Safe $RerankManifest
-    if (-not (Test-Path -LiteralPath $RerankManifest)) {
-        Write-Log ERROR "rerank manifest not found: $RerankManifest"; exit 30
-    }
-    $RerankItem = Get-Item -LiteralPath $RerankManifest
-    $RerankJson = Get-Content -LiteralPath $RerankManifest -Raw | ConvertFrom-Json
-    # the weights, and the LM's own tokenizer when the manifest names one
-    # (not $RerankFiles: the reranker's exe and DLLs further down)
-    $RerankModelFiles = @($RerankJson.weights.path)
-    if ($RerankJson.tokenizer) { $RerankModelFiles += $RerankJson.tokenizer.path }
-    foreach ($f in $RerankModelFiles) {
-        Assert-InsideDir -Rel $f -Dir $RerankItem.Directory.FullName -What 'rerank manifest'
-        if (-not (Test-Path -LiteralPath (Join-Path $RerankItem.Directory.FullName $f))) {
-            Write-Log ERROR "rerank file not found: $f"; exit 30
-        }
-    }
-    $RerankSrc = Join-Path $SourceDir $RerankExe
-    if (-not (Test-Path -LiteralPath $RerankSrc)) {
-        Write-Log ERROR "$RerankExe not found: $RerankSrc (cargo build --release -p setsuna-rerank)"; exit 40
-    }
-    Write-Log INFO "using rerank manifest: $($RerankItem.FullName)"
-}
 
 # Mixed input: the model's three files, and the names dictionary.
 $MixedFiles = @('kana.tsv', 'latin.tsv', 'params.txt')
@@ -938,9 +861,7 @@ if ($Corrector) {
     }
     # a CTC-NAT manifest: every file it names, as the model's
     $CorrectorJson = Get-Content -LiteralPath $Corrector -Raw -Encoding UTF8 | ConvertFrom-Json
-    $CorrectorFiles = @($CorrectorJson.proposal.path, $CorrectorJson.vocab)
-    if ($CorrectorJson.proposal.external_data) { $CorrectorFiles += @($CorrectorJson.proposal.external_data) }
-    if ($CorrectorJson.proposal.native) { $CorrectorFiles += @($CorrectorJson.proposal.native.path) }
+    $CorrectorFiles = @($CorrectorJson.proposal.native.path, $CorrectorJson.vocab)
     if ($CorrectorJson.input_vocab) { $CorrectorFiles += @($CorrectorJson.input_vocab) }
     $CorrectorFiles = @($CorrectorFiles | Where-Object { $_ } | Select-Object -Unique)
     foreach ($f in $CorrectorFiles) {
@@ -966,7 +887,6 @@ if (-not (Test-IsAdmin) -and -not $NoElevate) {
         '-NoProfile','-ExecutionPolicy','Bypass','-File',(Format-Argument $PSCommandPath),
         '-SourceDir',(Format-Argument $SourceDir),'-Manifest',(Format-Argument $Manifest)
     )
-    if ($RerankManifest) { $argv += @('-RerankManifest', (Format-Argument $RerankManifest)) }
     # always: "" (none) would be the default again
     $argv += @('-MixedModel', (Format-Argument $MixedModel))
     if ($NameDictionary) { $argv += @('-NameDictionary', (Format-Argument $NameDictionary)) }
@@ -976,7 +896,7 @@ if (-not (Test-IsAdmin) -and -not $NoElevate) {
     if ($Force) { $argv += '-Force' }
     if ($PSBoundParameters.ContainsKey('InstallDir')) { $argv += @('-InstallDir', (Format-Argument $InstallDir)) }
     try {
-        $p = Start-Process $PsExe -ArgumentList $argv -Verb RunAs -Wait -PassThru
+        $p = Start-Process $PsExe -ArgumentList $argv -Verb RunAs -WindowStyle Hidden -Wait -PassThru
         Write-Log INFO "elevated install exit code: $($p.ExitCode)"
         exit $p.ExitCode
     } catch {
@@ -1003,7 +923,7 @@ if (Test-VcRuntime) {
 
 # ---- copy files ----
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-$ModelDstDir = Join-Path $InstallDir 'models\onnx'
+$ModelDstDir = Join-Path $InstallDir 'models\converter'
 New-Item -ItemType Directory -Force -Path $ModelDstDir | Out-Null
 
 $InstalledManifest = Join-Path $ModelDstDir $ManifestItem.Name
@@ -1097,46 +1017,6 @@ foreach ($c in $copies) {
     }
 }
 
-# The reranker and llama.cpp's DLLs go together into rerank\ (it loads them
-# from its own directory); when a running reranker locks them, the whole set
-# goes into rerank_<sha256 of the exe>\ and config exe follows.
-$RerankInstalled = $null
-$RerankManifestInstalled = $null
-if ($RerankItem) {
-    $RerankFiles = @(Get-Item -LiteralPath $RerankSrc) +
-                   @(Get-ChildItem -LiteralPath $SourceDir -File -Filter '*.dll' |
-                     Where-Object { $_.Name -match '^(llama|ggml)' })
-    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $RerankSrc).Hash.Substring(0, 12).ToLowerInvariant()
-    $placed = $false
-    foreach ($dir in @((Join-Path $InstallDir 'rerank'), (Join-Path $InstallDir "rerank_$hash"))) {
-        New-Item -ItemType Directory -Force -Path $dir | Out-Null
-        try {
-            foreach ($file in $RerankFiles) {
-                Copy-InstallFile -Source $file.FullName -Destination (Join-Path $dir $file.Name) | Out-Null
-            }
-            $RerankInstalled = Join-Path $dir $RerankExe
-            $placed = $true
-            break
-        } catch {
-            Write-Log WARN "rerank files in $dir are locked: $_"
-        }
-    }
-    if (-not $placed) { Write-Log ERROR 'could not place the reranker'; exit 50 }
-    $RerankModelDir = Join-Path $InstallDir 'models\rerank'
-    New-Item -ItemType Directory -Force -Path $RerankModelDir | Out-Null
-    $RerankManifestInstalled = Join-Path $RerankModelDir $RerankItem.Name
-    try {
-        Copy-InstallFile -Source $RerankItem.FullName -Destination $RerankManifestInstalled | Out-Null
-        foreach ($f in $RerankModelFiles) {
-            $dst = Join-Path $RerankModelDir $f
-            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dst) | Out-Null
-            Copy-InstallFile -Source (Join-Path $RerankItem.Directory.FullName $f) -Destination $dst | Out-Null
-        }
-    } catch {
-        Write-Log ERROR "copy failed (rerank model): $_"; exit 50
-    }
-}
-
 # Mixed input: read when the IME activates, so a file in use is not locked.
 $MixedInstalled = $null
 $NamesInstalled = $null
@@ -1204,79 +1084,11 @@ Get-ChildItem -LiteralPath $InstallDir -Recurse -File | Unblock-File -ErrorActio
 # manifest from here to name the shared engine's pipe.
 Grant-AppContainerRead -Path $InstallDir -Directory
 
-# ---- config.toml ----
-New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
 $ConfigPath = Join-Path $ConfigDir 'config.toml'
-if (-not (Test-Path -LiteralPath $ConfigPath)) {
-    $ModelConfigDir = (Join-Path $InstallDir 'models\onnx').Replace('\','/').Replace('"','\"')
-    $ModelConfigFile = (Join-Path $ModelConfigDir $ManifestItem.Name).Replace('\','/').Replace('"','\"')
-    $EngineConfigExe = $EngineInstalled.Replace('\','/').Replace('"','\"')
-    $DefaultConfig = @"
-# Setsuna TSF IME configuration. Edit and save; the IME picks up new values
-# when the next input starts.
-# Missing fields fall back to built-in defaults.
 
-[engine]
-# Model artifact manifest. Point this at another manifest to switch models.
-# Decode settings (beam width, top_k, symbol split, ...) come from the
-# manifest's decode_defaults; set a knob here only to override it.
-model_manifest = "$ModelConfigFile"
-engine_exe = "$EngineConfigExe"
-
-[ui.candidate_window]
-font_face = "Meiryo UI"
-font_pt = 16
-page_size = 10
-highlight_color = "#D77800"
-highlight_text_color = "#FFFFFF"
-bg_color = "#FFFFFF"
-border_color = "#808080"
-footer_color = "#707070"
-
-[frontend]
-live_min_dispatch_chars = 3
-force_convert_on_space = true
-# Keys that turn the IME on and off: Zenkaku (Hankaku/Zenkaku), Henkan, Muhenkan,
-# Eisu, Kana, Space, a letter, F1-F24, ... after Ctrl+ / Shift+ / Alt+.
-# Ctrl+Space is a shortcut of many apps (VS Code, Excel, Emacs): add it only
-# if you want it.
-toggle_keys = ["Zenkaku", "Alt+Zenkaku", "Alt+``"]
-# Keys that only turn it on / off (ImeOn, ImeOff: VK_IME_ON / VK_IME_OFF).
-on_keys = ["ImeOn"]
-off_keys = ["ImeOff"]
-
-[frontend.symbols]
-comma = "、"
-period = "。"
-slash = "／"
-question = "？"
-left_bracket = "「"
-right_bracket = "」"
-yen = "￥"
-shift_8 = "（"
-shift_9 = "）"
-"@
-    Write-Utf8Lines -Path $ConfigPath -Lines ($DefaultConfig -split "`r?`n")
-    if ($RerankInstalled -or $RewriteInstalled -or $MixedInstalled -or $NamesInstalled -or $LexiconInstalled -or $AnalyzerInstalled -or $CorrectorInstalled) {
-        Update-ExistingConfig -ConfigPath $ConfigPath -ManifestPath $InstalledManifest -EnginePath $EngineInstalled -RerankManifestPath $RerankManifestInstalled -RerankExePath $RerankInstalled -RewriteExePath $RewriteInstalled -MixedModelPath $MixedInstalled -NameDictionaryPath $NamesInstalled -LexiconPath $LexiconInstalled -AnalyzerPath $AnalyzerInstalled -CorrectorPath $CorrectorInstalled
-    }
-    Write-Log INFO "wrote default config: $ConfigPath"
-} else {
-    try {
-        Update-ExistingConfig -ConfigPath $ConfigPath -ManifestPath $InstalledManifest -EnginePath $EngineInstalled -RerankManifestPath $RerankManifestInstalled -RerankExePath $RerankInstalled -RewriteExePath $RewriteInstalled -MixedModelPath $MixedInstalled -NameDictionaryPath $NamesInstalled -LexiconPath $LexiconInstalled -AnalyzerPath $AnalyzerInstalled -CorrectorPath $CorrectorInstalled
-        Write-Log INFO "updated engine config: $ConfigPath"
-    } catch {
-        Write-Log WARN "config exists but engine update failed (preserved): $ConfigPath : $_"
-    }
-}
-
-# ---- installed.toml: the files for elevated apps ----
-# An elevated app's IME runs and loads what this list beside it names, which
-# only administrators may write, not what config.toml names (config.toml
-# still says which features are on).
+# ---- installed.toml ----
 function ConvertTo-TomlPath { param([string]$Path) '"' + $Path.Replace('\', '/').Replace('"', '\"') + '"' }
 $Installed = @(
-    '# Written by install.ps1: the files the IME runs and loads in an elevated app.',
     '[engine]',
     "model_manifest = $(ConvertTo-TomlPath $InstalledManifest)",
     "engine_exe = $(ConvertTo-TomlPath $EngineInstalled)"
@@ -1288,9 +1100,6 @@ if ($MixedInstalled) { $Installed += "mixed_model = $(ConvertTo-TomlPath $MixedI
 if ($NamesInstalled) { $Installed += "name_dictionary_file = $(ConvertTo-TomlPath $NamesInstalled)" }
 if ($LexiconInstalled) { $Installed += @('[lexicon]', "file = $(ConvertTo-TomlPath $LexiconInstalled)") }
 if ($RewriteInstalled) { $Installed += @('[rewriter]', "exe = $(ConvertTo-TomlPath $RewriteInstalled)") }
-if ($RerankInstalled) {
-    $Installed += @('[rerank]', "manifest = $(ConvertTo-TomlPath $RerankManifestInstalled)", "exe = $(ConvertTo-TomlPath $RerankInstalled)")
-}
 try {
     Write-Utf8Lines -Path (Join-Path $InstallDir 'installed.toml') -Lines $Installed
     Write-Log INFO "wrote $(Join-Path $InstallDir 'installed.toml')"
@@ -1334,6 +1143,11 @@ try {
 } catch {
     Write-Log ERROR "core.txt not written: $_"; exit 50
 }
+try {
+    Remove-InstallerPaths -ConfigPath $ConfigPath -Roots @($InstallDir, (Join-Path $env:LOCALAPPDATA 'setsuna-ime'))
+} catch {
+    Write-Log WARN "config.toml left as it was: $_"
+}
 
 # ---- Apps & Features entry ----
 # The machine's, as the install is (an administrator's to change: the
@@ -1367,8 +1181,8 @@ Write-Log INFO "registered Uninstall entry: $UninstReg"
 # starts the engine it names; an app left idle keeps the engine it had, with
 # the model and the analyzer that one loaded, as long as the app runs. Those
 # engines stop here, and only they (never an app): this session's
-# setsuna-engine processes from Setsuna's directories whose binary, model,
-# analyzer or ONNX Runtime is not what was installed. An app whose IME used
+# setsuna-engine processes from Setsuna's directories whose binary, model
+# or analyzer is not what was installed. An app whose IME used
 # one starts the new engine before it converts again (its client tries a
 # broken pipe once more anyway), and their files go with the rest below.
 function Stop-ReplacedEngines {
@@ -1407,9 +1221,12 @@ if (-not $NoElevate) {
 }
 
 # ---- what earlier installs left ----
-$InstalledFiles = @($CoreInstalled, $ShimInstalled, $CheckInstalled, $EngineInstalled, $RewriteInstalled, $RerankInstalled,
-                    $RerankManifestInstalled, $InstalledManifest, $LexiconInstalled, $AnalyzerInstalled, $NamesInstalled,
+$InstalledFiles = @($CoreInstalled, $ShimInstalled, $CheckInstalled, $EngineInstalled, $RewriteInstalled,
+                    $InstalledManifest, $LexiconInstalled, $AnalyzerInstalled, $NamesInstalled,
                     $CorrectorInstalled)
+# the install's own files too: an uninstall before left the settings GUI it
+# found open to be deleted at the restart, which would take the new one
+$InstalledFiles += @($SettingsExe, 'uninstall.ps1', 'core.txt', 'installed.toml' | ForEach-Object { Join-Path $InstallDir $_ })
 $InstalledFiles += @($ArtifactFiles | ForEach-Object { Join-Path $ModelDstDir $_ })
 # the reading corrector's files, one by one (an earlier package's other file beside them goes)
 if ($CorrectorInstalled) {
@@ -1434,7 +1251,7 @@ if ($UserDir -ne $InstallDir) {
     $old = @(Get-ChildItem -LiteralPath $UserDir -File -ErrorAction SilentlyContinue | Where-Object {
         $_.Name -match '^(setsuna_tsf.*\.dll|setsuna-tsf-check.*\.exe|setsuna-engine.*\.exe|setsuna-rewrite.*\.exe|setsuna-settings\.exe|onnxruntime.*\.dll|uninstall\.ps1|core\.txt\.new|.*\.lexicon)$' })
     $old += @(Get-ChildItem -LiteralPath $UserDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^rerank(_[0-9a-f]{12})?$' })
-    # models\ kind by kind (onnx, lexicon, analyzer, ...): one config.toml names keeps that kind alone
+    # models\ kind by kind (converter, lexicon, analyzer, ...): one config.toml names keeps that kind alone
     $userModels = Join-Path $UserDir 'models'
     $old += @(Get-ChildItem -LiteralPath $userModels -ErrorAction SilentlyContinue)
     foreach ($item in $old) {

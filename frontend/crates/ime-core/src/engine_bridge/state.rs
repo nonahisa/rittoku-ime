@@ -14,9 +14,7 @@ use super::{Action, KeyOutcome};
 
 /// Without a reading lexicon (or with a partial one, `Lexicon::partial`), the
 /// engine's candidates more than this below its top (log-probability) go: the lexicon drops what reads otherwise than the
-/// reading (今陽, 況日, 日 for きょう), and without it they filled the list
-/// (user 2026-11-10, the phone without the dictionaries: "今日 日 今陽 昨日
-/// 今ウ 況日 京日 のような壊れた候補が多い"). Of the golds among
+/// reading (今陽, 況日, 日 for きょう), and without it they filled the list. Of the golds among
 /// Cymbidium-v1.0-xsmall's 20 candidates, 99.47% (wiki_fresh_v2) / 98.35%
 /// (AJIMEE) stay, of what the lexicon would drop 13% (at 8: 99.77 / 98.90,
 /// 29%), the list 5.3 long; Bletilla-v0.1-small alike.
@@ -40,6 +38,12 @@ pub(super) const ANALYSIS_WAIT: Duration = Duration::from_millis(150);
 /// a conversion, and one may be in flight before it.
 pub(super) const ENTER_WAIT: Duration = Duration::from_millis(1000);
 
+/// How long a key waits for the conversion it asked for before the frontend
+/// draws it (`EngineBridge::settle_live`): the engine answers in about 1 ms
+/// and an edit of a TSF host's text takes 3 to 8, so one edit with the
+/// conversion shows it sooner than the kana and then it.
+pub const LIVE_SETTLE: Duration = Duration::from_millis(4);
+
 /// How long Space waits for the other reading's list (`await_alt`) before
 /// the list opens without it: it is added when it comes, the selection
 /// staying where it is (`apply_alt_result`), so a candidate the user's
@@ -48,17 +52,7 @@ pub(super) const ENTER_WAIT: Duration = Duration::from_millis(1000);
 /// Xeon at 2.1 GHz with AVX-512 VNNI, median of 30 (max): 2.6 ms (IMEの),
 /// 5.8 ms a reading of 18 chars, 10.4 (11.2) of 42, 17.7 (18.6) of 80; v1.0
 /// takes 33 ms a sentence on a CPU with none of its SIMD kernels (README).
-/// User 2026-11-19: 20 ms.
 pub(super) const ALT_WAIT: Duration = Duration::from_millis(20);
-
-/// How far below the reranked best (the engine's score plus lambda times the
-/// LM's log-probability) a scored candidate may be and stay in the list
-/// (user 2026-10-23: candidates as clean as Microsoft IME's). Most of the
-/// model's near-misses (でルタ, eルタ and デル多 for でるた, 続頭 for ぞくとう)
-/// score far below: with sarashina2.2's SentencePiece scores at lambda 0.8,
-/// over the engine's top 20 of wiki_fresh_v2 and AJIMEE 20 keeps 49% / 57%
-/// of the candidates and every gold among them, 15 loses one.
-pub(super) const RERANK_GAP: f64 = 20.0;
 
 pub(super) const CONTEXT_WINDOW: usize = 80;
 
@@ -88,18 +82,10 @@ pub(super) struct AltList {
     pub(super) user_words: Vec<String>,
 }
 
-/// The engine's top of what is typed, waiting for the reranked one
-/// (`[rerank] defer_ms`).
-pub(super) struct Deferred {
-    pub(super) reading: String,
-    pub(super) top: String,
-    pub(super) until: Instant,
-}
-
 /// Where the user dictionary comes from.
 pub(super) enum UserDictSource {
     None,
-    /// Given (tests, the demo).
+    /// Given (tests).
     Fixed(Arc<crate::user_dict::UserDict>),
     /// The file in the config directory, read again when it changes.
     File,
@@ -132,25 +118,6 @@ pub(super) struct RewriteJob {
     pub(super) reading: String,
     /// The rewrite, once in.
     pub(super) text: Option<String>,
-}
-
-/// A whole-reading conversion under rerank: the engine's candidates as it
-/// sent them, the first `k` of which are being (or were) scored by the LM.
-pub(super) struct RerankJob {
-    pub(super) reading: String,
-    /// The engine's reading corrector's reading (`EngineResult::corrected_reading`).
-    pub(super) corrected_reading: Option<String>,
-    pub(super) context: String,
-    pub(super) raw: Vec<String>,
-    pub(super) scores: Vec<f32>,
-    /// Per candidate, whether it spells the reading out
-    /// (`order_engine_result`): those stay above the others when reranked.
-    pub(super) spelled: Vec<bool>,
-    pub(super) reading_pos: Vec<Vec<u32>>,
-    pub(super) k: usize,
-    pub(super) req_id: u64,
-    /// When the request for the current `k` is due.
-    pub(super) due: Instant,
 }
 
 /// An F6–F10 conversion on screen: the form, the press count (F9 / F10
@@ -194,8 +161,6 @@ pub(super) struct CompositionState {
     /// The open list stands for all that is typed, pending romaji too: the
     /// user dictionary's words of a reading of letters (`w`: (笑)).
     pub(super) covers_typed: bool,
-    /// The engine's top waiting for the reranked one.
-    pub(super) deferred: Option<Deferred>,
     /// Reading the current candidate list (Composing / Converting) was
     /// produced for; empty for a provisional list. A choice is learned
     /// against it.
@@ -221,12 +186,30 @@ pub(super) struct CompositionState {
     /// The last F6–F10 conversion of a segment: (segment, form, press
     /// count, text), while that segment shows it.
     pub(super) seg_form: Option<(usize, Form, usize, String)>,
-    /// The whole-reading conversion being reranked.
-    pub(super) rerank: Option<RerankJob>,
     /// Mixed input: the other reading of the conversion open.
     pub(super) alt: Option<AltList>,
     /// The rewrite of the conversion open, asked for or in.
     pub(super) rewrite: Option<RewriteJob>,
+    /// The engine's result (as it came) whose list the preview went without
+    /// the lexicon's costs for (`apply_engine_result`): its whole list is
+    /// made when wanted (`finish_list_now`).
+    pub(super) unfinished: Option<crate::engine_client::EngineResult>,
+    pub(super) end_reveal: Option<(String, String, Instant)>,
+    /// The request and the reading of the last live conversion asked for
+    /// (`dispatch_live`), while it is on its way: what `settle_live` waits
+    /// for and Space does not ask for again. Gone once a result of it or of
+    /// a later request is taken (`take_result`: the client keeps the latest
+    /// only), or the results are dropped.
+    pub(super) live_out: Option<(u64, String)>,
+    /// Space opened the whole sentence's list before the engine's list of
+    /// it came, where it opens the last segment's (`on_last_segment`): it
+    /// does so once the list comes.
+    pub(super) last_segment_due: bool,
+    pub(super) list_scores: HashMap<String, f32>,
+    pub(super) corrected_reading: Option<String>,
+    pub(super) uncertain_due: Option<Instant>,
+    pub(super) uncertain: Option<super::uncertain::Checked>,
+    pub(super) external_shown: std::collections::HashSet<(String, String)>,
 }
 
 impl CompositionState {
@@ -261,12 +244,17 @@ pub(super) struct ContextState {
     /// marked private): its text is no context, nothing is rewritten and
     /// nothing learned (learned choices still apply).
     pub(super) private_field: bool,
+    /// rittoku: 打っている欄が縦書きか（フロントエンドが変換中の字の形で見分けた。None：まだ分からない）。
+    /// 記号の隣の数字は縦書きでは切
+    pub(super) vertical: Option<bool>,
 }
+
+pub(super) const LIVE_MIN_DISPATCH_CHARS: usize = 3;
+
+pub(super) const END_HOLD_MAX_MS: u64 = 500;
 
 /// Frontend and runtime knobs applied to conversions and key handling.
 pub(super) struct BridgeConfig {
-    pub(super) live_min_dispatch_chars: usize,
-    pub(super) force_convert_on_space: bool,
     pub(super) symbol_width: crate::config::SymbolWidth,
     /// Punctuation / middle-dot / replacement rules of the frontend config.
     pub(super) char_rules: CharRules,
@@ -290,27 +278,30 @@ pub(super) struct BridgeConfig {
     /// The digit keys pick a candidate of the open page (1–9, 0 = 10th)
     /// instead of typing; for a window that labels its candidates.
     pub(super) digit_select: bool,
+    /// `[frontend] space_converts_last_segment`.
+    pub(super) space_last_segment: bool,
+    /// rittoku: `[frontend] full_width_space`（元は消した。Rittoku では作者が決めるまで効かせる）
     pub(super) full_width_space: bool,
+    /// rittoku: `[frontend] symbol_digits`（元の 3df15d4 と同じ名前。既定は入。縦書きの欄では効かせない）
+    pub(super) symbol_digits: bool,
     /// `[frontend] sentence_case`: the punctuation typed after an English
     /// sentence is English (`mixed::english_after`).
     pub(super) sentence_case: bool,
     /// Typing shows the conversion in the preedit (else the kana, with the
     /// conversions offered by [`super::EngineBridge::suggestions`]).
     pub(super) live_conversion: bool,
-    /// `[frontend] backspace_deletes_shown` (`backspace_shown`).
-    pub(super) backspace_deletes_shown: bool,
-    /// `[frontend] escape_to_kana` (`handle_escape`).
-    pub(super) escape_to_kana: bool,
-    pub(super) rerank_cfg: crate::config::RerankCfg,
+    pub(super) mark_uncertain: bool,
+    pub(super) end_hold: Duration,
+    pub(super) external: Vec<crate::config::ExternalDictCfg>,
     /// Rewrite mode: the conversion key also asks for a rewrite.
     pub(super) rewrite_mode: bool,
 }
 
 impl BridgeConfig {
     pub(super) fn from_frontend(frontend: &crate::config::FrontendCfg) -> Self {
+        // rittoku: 記号で文節を切るか（元の 3df15d4 と同じく、segments の切り替えに渡す）
+        crate::segments::set_symbol_segments(frontend.symbol_segments);
         Self {
-            live_min_dispatch_chars: frontend.live_min_dispatch_chars,
-            force_convert_on_space: frontend.force_convert_on_space,
             symbol_width: frontend.symbol_width,
             char_rules: CharRules::from_frontend(frontend),
             drop_untyped_symbols: frontend.drop_untyped_symbols,
@@ -322,12 +313,14 @@ impl BridgeConfig {
             pass_commands: frontend.pass_through_commands,
             page_size: 10,
             digit_select: false,
+            space_last_segment: frontend.space_converts_last_segment,
             full_width_space: frontend.full_width_space,
+            symbol_digits: frontend.symbol_digits,
             sentence_case: frontend.sentence_case,
             live_conversion: frontend.live_conversion.unwrap_or(true),
-            backspace_deletes_shown: frontend.backspace_deletes_shown,
-            escape_to_kana: frontend.escape_to_kana,
-            rerank_cfg: crate::config::RerankCfg::default(),
+            mark_uncertain: frontend.mark_uncertain,
+            end_hold: Duration::from_millis(frontend.end_hold_ms.min(END_HOLD_MAX_MS)),
+            external: frontend.external_dictionaries.clone(),
             rewrite_mode: false,
         }
     }

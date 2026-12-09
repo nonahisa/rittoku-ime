@@ -24,8 +24,11 @@ pub fn hub_name(a: &Args) -> Result<String> {
     let manifest = a.manifest.clone().context("--manifest が無い")?;
     // Store 版のアプリの中ではモデルの道が見えず canonicalize が失敗する。そのときは canonicalize と同じ形（\\?\ と \ 区切り）を字の上で作る
     let m = std::fs::canonicalize(&manifest).unwrap_or_else(|_| fake_canonical(&manifest));
+    // 安全の直し（元の 3a15da4）：名前に、このログインの人（と AppContainer）だけが読める乱数を入れる。
+    // 別のログインの人が先に同じ名前を取れないように。親も中継も Store 版のアプリの外で動くので、同じ置き場の鍵を読む
+    let key = win::login_key(&user, true).context("このログインの鍵")?;
     // 名前を rittoku-ime にそろえる（前は novel-ime-hub）
-    let n = setsuna_pipe::engine_pipe_name(&user, &m, concat!("rittoku-ime-hub ", env!("CARGO_PKG_VERSION")), &a.raw_flags);
+    let n = setsuna_pipe::engine_pipe_name(&user, &key, &m, concat!("rittoku-ime-hub ", env!("CARGO_PKG_VERSION")), &a.raw_flags);
     Ok(n.replace("setsuna-engine-", "rittoku-ime-hub-"))
 }
 
@@ -73,7 +76,7 @@ impl Hub {
                     }
                     // 親が、この exe（中くらい以上の整合性）であることも確かめる。名前を先に取った別のプロセスへ、読みと文脈を渡さない
                     // （元の setsuna の客の trust_server と同じ）
-                    win::trust_server(&p, &self.exe).with_context(|| format!("{} の親を確かめられない", self.name))?;
+                    win::trust_server(&p, &self.exe, &self.name).with_context(|| format!("{} の親を確かめられない", self.name))?;
                     let mut r = BufReader::new(p);
                     let mut line = String::new();
                     if r.read_line(&mut line)? > 0 {

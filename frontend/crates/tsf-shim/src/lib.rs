@@ -46,7 +46,8 @@ mod shim;
 /// that the linker keeps it.
 #[unsafe(no_mangle)]
 #[allow(non_upper_case_globals)]
-pub static SetsunaShimVersion: [u8; 23] = *b"setsuna-shim-version:6\0";
+// rittoku: Rittoku の 6 と元の 5（52ba495 の core.txt の読み直し）を合わせて 7
+pub static SetsunaShimVersion: [u8; 23] = *b"setsuna-shim-version:7\0";
 
 #[cfg(test)]
 mod tests {
@@ -82,7 +83,7 @@ mod tests {
             .expect("setsuna-shim-version:<digits>\\0");
         assert_eq!(
             (version, format!("{digest:016x}")),
-            (6, "53723139764835b7".to_string()),
+            (7, "1046cc13d3e0dc51".to_string()),
             "the shim's sources changed: raise SetsunaShimVersion if what the shim does changed, then record both"
         );
     }

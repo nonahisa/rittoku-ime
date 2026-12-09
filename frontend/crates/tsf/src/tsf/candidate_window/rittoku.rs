@@ -43,6 +43,21 @@ impl CandidateWindow {
         }
     }
 
+    /// 六徳 IME：一覧の無い、先読みの行だけの小窓を出す（打っている間、候補の窓が無いとき。
+    /// 先読みの設定の「打っている間も出す」が入のときだけ呼ばれる）
+    pub fn show_lookahead_alone(&mut self, lines: &[String], selected: Option<usize>) {
+        if let Some(d) = self.data() {
+            d.suggest = false;
+            d.look_alone = true;
+            d.status.clear();
+            d.marks.clear();
+            d.pins.clear();
+            d.lookahead = lines.iter().take(5).map(|l| cut(l, LOOKAHEAD_CHARS)).collect();
+            d.look_sel = selected.filter(|&i| i < d.lookahead.len());
+        }
+        self.render(&[], 0);
+    }
+
     /// 六徳 IME：先読みの続きの文を、開いている一覧の下に出す（窓が閉じていれば出さない。次の show・hide で消える）
     pub fn set_lookahead(&mut self, lines: &[String], selected: Option<usize>) {
         let hwnd = self.hwnd;

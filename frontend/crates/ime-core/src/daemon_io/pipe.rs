@@ -1,5 +1,5 @@
-//! Shared Windows named-pipe helpers for the shared engine and reranker
-//! server clients (`child_daemon::pipe` and `rerank_client::pipe`).
+//! Shared Windows named-pipe helpers for the shared engine server's
+//! client (`child_daemon::pipe`).
 
 use std::ffi::OsString;
 use std::io::{self, BufReader, Write};
@@ -55,7 +55,7 @@ pub(crate) fn connect(
                 // any process of the user can add an instance of the name:
                 // the server must be the exe this client starts, not a
                 // low-integrity one
-                win::trust_server(&pipe, &target.exe)?;
+                win::trust_server(&pipe, &target.exe, &target.name)?;
                 // the server sends its ready line once its model is up
                 let mut reader = BufReader::new(pipe);
                 let mut line = String::new();
@@ -99,6 +99,18 @@ pub(crate) fn connect(
                             "{} server started pid={pid} out_of_job={own_job} args={:?}",
                             target.label, target.args
                         ));
+                        // 元（bf2ef59）：L3 のいちばん大きいコアへ寄せる。外で起こした形は pid を持たないので寄せない
+                        match win::place_on_largest_l3(pid) {
+                            Ok(Some(mask)) => crate::diagnostics::log(format!(
+                                "{} server kept to the processors {mask:#x} (the largest L3)",
+                                target.label
+                            )),
+                            Ok(None) => {}
+                            Err(e) => crate::diagnostics::log(format!(
+                                "{} server: its processors not set: {e}",
+                                target.label
+                            )),
+                        }
                         started = Some(pid);
                     }
                 }

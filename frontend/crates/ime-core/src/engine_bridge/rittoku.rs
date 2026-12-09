@@ -82,8 +82,8 @@ impl EngineBridge {
         let Some(a) = self.sakiyomi.as_ref().and_then(|c| c.take_latest()) else {
             return Vec::new();
         };
-        // 候補の窓が出ていない（打っている間で、予測の一覧も無い）ときは出さない（見えない先読みに Tab を取られないように）
-        let window = self.is_converting() || !self.suggestions().is_empty();
+        // 先読みを出す窓が無い（打っている間で、予測の一覧も無く、打っている間の小窓も切）ときは出さない（見えない先読みに Tab を取られないように）
+        let window = self.saki_window();
         if a.req_id == 0 || a.req_id != self.saki_sent || a.lines.is_empty() || !window || matches!(self.phase, Phase::Empty | Phase::Alphabet { .. }) {
             crate::diagnostics::log(format!("sakiyomi drop id={}", a.req_id));
             return Vec::new();
@@ -98,6 +98,14 @@ impl EngineBridge {
         self.show_saki(a.lines)
     }
 
+    /// 六徳 IME：先読みを出せる窓があるか。候補の窓か予測の一覧が出ているとき。打っている間（候補の窓が無いとき）は、
+    /// 先読みの設定の「打っている間も小窓を出す」が入のときだけ（フロントエンドが先読みの行だけの小窓を出す）
+    fn saki_window(&self) -> bool {
+        self.is_converting()
+            || !self.suggestions().is_empty()
+            || matches!(self.phase, Phase::Composing { .. }) && self.sakiyomi.as_ref().is_some_and(|s| s.while_typing())
+    }
+
     pub(crate) fn show_saki(&mut self, lines: Vec<String>) -> Vec<Action> {
         self.saki_show_at = None;
         self.saki_shown = Some((lines.clone(), None));
@@ -110,8 +118,7 @@ impl EngineBridge {
             return Vec::new();
         }
         let lines = self.saki_ready.take().unwrap_or_default();
-        let window = self.is_converting() || !self.suggestions().is_empty();
-        if !window || matches!(self.phase, Phase::Empty | Phase::Alphabet { .. }) {
+        if !self.saki_window() || matches!(self.phase, Phase::Empty | Phase::Alphabet { .. }) {
             crate::diagnostics::log("sakiyomi drop (no window)");
             return Vec::new();
         }
@@ -191,5 +198,61 @@ impl EngineBridge {
         if let Some(c) = self.client.as_ref() {
             c.notify_commit(text, reading);
         }
+    }
+}
+
+/// rittoku（使ったあと、付いた・外れたの数を報告に添える）：
+/// 手を止めたあとに見せた、迷う所の下線。確定したときに、下線の所を直したかを数えるために覚える。
+/// 記録（tsf.log）には数だけを書く。読みと字はメモリーに持つだけで、書かない
+#[derive(Debug, Clone)]
+pub(crate) struct ShownMarks {
+    pub(crate) reading: String,
+    pub(crate) text: String,
+    /// 区切りごとの（字の初め、終わり、下線が付いたか）
+    pub(crate) segments: Vec<(usize, usize, bool)>,
+}
+
+/// 見せた字 `shown` と確定した字 `committed` を比べ、（直した下線の区切り、そのままの下線の区切り、下線の外を直したか）を数える
+pub(crate) fn count_marks(shown: &str, segments: &[(usize, usize, bool)], committed: &str) -> (usize, usize, bool) {
+    let a: Vec<char> = shown.chars().collect();
+    let b: Vec<char> = committed.chars().collect();
+    let marked = segments.iter().filter(|s| s.2).count();
+    if a == b {
+        return (0, marked, false);
+    }
+    // 頭と尻の同じ字を除いた、見せた字の側の変わった範囲（足しただけのときは空の範囲）
+    let p = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let s = a.iter().rev().zip(b.iter().rev()).take(a.len().min(b.len()) - p).take_while(|(x, y)| x == y).count();
+    let (start, end) = (p, a.len() - s);
+    let hit = |seg: &(usize, usize, bool)| if start < end { seg.0 < end && start < seg.1 } else { seg.0 <= start && start <= seg.1 };
+    let fixed = segments.iter().filter(|s| s.2 && hit(s)).count();
+    let other = segments.iter().any(|s| !s.2 && hit(s)) || segments.is_empty();
+    (fixed, marked - fixed, other)
+}
+
+impl EngineBridge {
+    /// 手を止めたあとの見立てを覚え、区切りの数と下線の区切りの数を記録に書く
+    pub(super) fn note_marks_shown(&mut self, reading: &str, text: &str, segments: Vec<(usize, usize, bool)>) {
+        crate::diagnostics::log(format!(
+            "mark: shown segs={} marked={}",
+            segments.len(),
+            segments.iter().filter(|s| s.2).count()
+        ));
+        self.shown_marks = Some(ShownMarks { reading: reading.to_string(), text: text.to_string(), segments });
+    }
+
+    /// 確定のとき：見立てを見せた読みと同じ読みなら、下線の所を直したかを数えて記録に書く
+    pub(super) fn note_marks_committed(&mut self, reading: &str, text: &str) {
+        let Some(m) = self.shown_marks.take() else { return };
+        if m.reading != reading {
+            return;
+        }
+        let (fixed, kept, other) = count_marks(&m.text, &m.segments, text);
+        crate::diagnostics::log(format!(
+            "mark: commit segs={} marked={} fixed={fixed} kept={kept} other={}",
+            m.segments.len(),
+            fixed + kept,
+            other as u8
+        ));
     }
 }

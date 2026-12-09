@@ -46,7 +46,7 @@ pub trait Service {
 }
 
 pub struct ServeOptions {
-    /// The pipe's name (`crate::rerank_pipe_name`, `crate::engine_pipe_name`).
+    /// The pipe's name (`crate::engine_pipe_name`).
     pub pipe_name: String,
     /// The user the pipe is open to.
     pub user_sid: String,
@@ -55,7 +55,7 @@ pub struct ServeOptions {
     /// File the server's messages are appended to; else stderr (a server
     /// the IME starts has none).
     pub log: Option<PathBuf>,
-    /// What the messages start with, e.g. `setsuna-rerank serve`.
+    /// What the messages start with, e.g. `setsuna-engine serve`.
     pub label: &'static str,
 }
 
@@ -76,6 +76,13 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 static LOG: OnceLock<(&'static str, Option<Mutex<std::fs::File>>)> = OnceLock::new();
+static PROOF: OnceLock<PathBuf> = OnceLock::new();
+
+fn drop_proof() {
+    if let Some(path) = PROOF.get() {
+        win::remove_proof(path);
+    }
+}
 
 /// A message of the server: to its log file, else stderr.
 pub fn say(message: impl std::fmt::Display) {
@@ -133,6 +140,12 @@ pub fn serve<S: Service + 'static>(
     };
     let log = opts.log.as_deref().and_then(open_log);
     let _ = LOG.set((opts.label, log.map(Mutex::new)));
+    match win::write_proof(&opts.pipe_name, &opts.user_sid) {
+        Ok(path) => {
+            let _ = PROOF.set(path);
+        }
+        Err(e) => say(format!("no proof of this server for AppContainers: {e}")),
+    }
     let clients = Arc::new(Mutex::new(Clients {
         connected: 0,
         since: Instant::now(),
@@ -154,6 +167,7 @@ pub fn serve<S: Service + 'static>(
                     fn drop(&mut self) {
                         if thread::panicking() {
                             say("the worker panicked, exiting");
+                            drop_proof();
                             std::process::exit(1);
                         }
                     }
@@ -174,6 +188,7 @@ pub fn serve<S: Service + 'static>(
         Ok(Ok(line)) => line.into(),
         Ok(Err(e)) | Err(e) => {
             say(format!("{e:#}"));
+            drop_proof();
             return Err(e);
         }
     };
@@ -319,6 +334,7 @@ fn work<S: Service>(
             // a client that connects now finds the pipe gone and starts a
             // new server
             say(format!("no client for {exit_after:?}, exiting"));
+            drop_proof();
             std::process::exit(0);
         }
     }

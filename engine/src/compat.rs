@@ -119,10 +119,11 @@ impl Args {
                 "--log" => a.log = v.map(PathBuf::from),
                 "--exit-after-secs" => a.exit_after_secs = v.and_then(|x| x.parse().ok()).unwrap_or(600),
                 "--emit-alignment" => a.emit_alignment = flag_bool(v),
-                "--normalize-candidates" => a.knobs.normalize_candidates = Some(flag_bool(v)),
-                "--symbol-split" => a.knobs.symbol_split = Some(flag_bool(v)),
+                // 元の 0.3.2（55bea78）で候補の正規化・記号の分割の設定が消えた（manifest の値だけ）。前のフロントエンドが渡しても止まらないよう、読んで捨てる
+                "--normalize-candidates" | "--symbol-split" => {}
                 "--symbol-token" => a.knobs.symbol_token = Some(flag_bool(v)),
-                "--digit-split" => a.knobs.digit_split = Some(flag_bool(v)),
+                // 元の 11365a6 で数字分割（digit_split）が消えた。前のフロントエンドが渡しても止まらないよう、読んで捨てる
+                "--digit-split" => {}
                 "--beam-width" => a.knobs.beam_width = v.and_then(|x| x.parse().ok()),
                 "--top-k" => a.knobs.top_k = v.and_then(|x| x.parse().ok()),
                 "--top-k-per-step" => a.knobs.top_k_per_step = v.and_then(|x| x.parse().ok()),
@@ -275,6 +276,35 @@ impl Engine {
     }
 }
 
+/// 解析の頼みの1つ。前のフロントエンドは字だけ、元の 5117a11 からは前の文と打った読みを添えた形
+/// （`{"text","context","reading"}`。元のエンジンの Analyze と同じ受け方）
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(untagged)]
+enum AnalyzeItem {
+    Text(String),
+    In {
+        text: String,
+        #[serde(default)]
+        context: String,
+        #[serde(default)]
+        reading: Option<String>,
+    },
+}
+
+/// 解析に添える前の文の字数の上限（元のエンジンの MAX_CONTEXT_CHARS と同じ）
+const ANALYZE_CONTEXT_CHARS: usize = 4096;
+
+/// `s` の終わりの `max` 字
+fn tail(s: &str, max: usize) -> &str {
+    if max == 0 {
+        return "";
+    }
+    match s.char_indices().rev().nth(max - 1) {
+        Some((i, _)) => &s[i..],
+        None => s,
+    }
+}
+
 #[derive(Deserialize)]
 struct Request {
     #[serde(default)]
@@ -284,7 +314,7 @@ struct Request {
     reading: Option<String>,
     #[serde(default)]
     continue_beam: usize,
-    analyze: Option<Vec<String>>,
+    analyze: Option<Vec<AnalyzeItem>>,
     /// オリジナルIME の殻が足す：いま打っているアプリのプロセス名と、前面の窓の題名（題名はどこにも書かない。計画 4.1）
     #[serde(default)]
     app: Option<String>,
@@ -302,6 +332,36 @@ struct Request {
     /// 確定の知らせ（アプリ連動の口の段2。`{"commit":{"text","reading","app","private"}}`）。答えは `{"id":N,"ok":true}` だけ
     #[serde(default)]
     notice: Option<Value>,
+    /// 音訓と学年から字を探す（`{"kanji":{"yomi","min_grade","max_grade","limit"}}`）。答えは `{"id","kanji":[{"char","old","grade","on","kun","match","reading"}]}`
+    #[serde(default)]
+    kanji: Option<Value>,
+}
+
+/// 字を探す頼みの答え（`kanji` モジュール。読みの中身は頼みの記録に書かない）
+fn kanji_answer(id: u64, q: &Value, t0: Instant) -> String {
+    let grade = |k: &str| q.get(k).and_then(Value::as_u64).map(|g| g.min(7) as u8);
+    let query = crate::kanji::Query {
+        yomi: q.get("yomi").and_then(Value::as_str).unwrap_or("").to_string(),
+        min_grade: grade("min_grade"),
+        max_grade: grade("max_grade"),
+    };
+    let limit = q.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
+    let hits: Vec<Value> = crate::kanji::search(&query)
+        .into_iter()
+        .take(limit)
+        .map(|h| {
+            json!({
+                "char": h.kanji.ch.to_string(),
+                "old": h.kanji.old,
+                "grade": h.kanji.grade,
+                "on": h.kanji.on,
+                "kun": h.kanji.kun,
+                "match": match h.by { crate::kanji::Match::Exact => "exact", crate::kanji::Match::Prefix => "prefix" },
+                "reading": h.reading,
+            })
+        })
+        .collect();
+    json!({"id": id, "kanji": hits, "engine_ms": t0.elapsed().as_secs_f64() * 1000.0}).to_string()
 }
 
 impl Engine {
@@ -344,11 +404,23 @@ impl Engine {
             Err(e) => return json!({"id": 0, "candidates": [], "candidate_scores": [], "engine_ms": 0.0, "error": format!("invalid request json: {e}")}).to_string(),
         };
         if let Some(texts) = &req.analyze {
-            let a: Vec<_> = texts.iter().map(|t| self.core.base.tokens(t).unwrap_or_default()).collect();
+            let a: Vec<_> = texts
+                .iter()
+                .map(|q| match q {
+                    AnalyzeItem::Text(t) => self.core.base.tokens(t),
+                    AnalyzeItem::In { text, context, reading } => {
+                        self.core.base.tokens_in(tail(context, ANALYZE_CONTEXT_CHARS), text, reading.as_deref())
+                    }
+                })
+                .map(Option::unwrap_or_default)
+                .collect();
             return json!({"id": req.id, "analyses": a, "engine_ms": ms(t0)}).to_string();
         }
         if let Some(n) = &req.notice {
             return self.notice(req.id, n, req.trial, t0);
+        }
+        if let Some(q) = &req.kanji {
+            return kanji_answer(req.id, q, t0);
         }
         let Some(reading) = req.reading else {
             return json!({"id": req.id, "candidates": [], "candidate_scores": [], "engine_ms": 0.0, "error": "missing field `reading`"}).to_string();
@@ -418,7 +490,8 @@ impl Engine {
         }
         match ans {
             Ok((cands, pos)) => {
-                let scores = vec![0.0f32; cands.len()];
+                // 判断2：元と同じ尺度の点（前は全部 0 で、迷う所の下線がほぼ全部の区切りに引かれた）
+                let scores = self.core.scores_for(&reading, &cands);
                 let mut o = json!({"id": req.id, "candidates": cands, "candidate_scores": scores, "engine_ms": ms(t0)});
                 // エンジンが位置を決めた候補の印（フロントエンドは落とさず動かさない）
                 if self.core.last_pinned.len() == cands.len() && self.core.last_pinned.iter().any(|&p| p) {
@@ -499,6 +572,18 @@ pub fn serve(a: Args) -> Result<()> {
 mod tests {
     use super::Args;
 
+    #[test]
+    fn a_kanji_request_is_answered_from_the_table() {
+        let q = serde_json::json!({"yomi": "いき", "max_grade": 3, "limit": 3});
+        let a: serde_json::Value = serde_json::from_str(&super::kanji_answer(7, &q, std::time::Instant::now())).unwrap();
+        assert_eq!(a["id"], 7);
+        let hits = a["kanji"].as_array().unwrap();
+        assert!(!hits.is_empty() && hits.len() <= 3);
+        assert_eq!(hits[0]["char"], "息");
+        assert_eq!(hits[0]["match"], "exact");
+        assert!(hits.iter().all(|h| (1..=3).contains(&h["grade"].as_u64().unwrap())));
+    }
+
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
     }
@@ -516,5 +601,40 @@ mod tests {
         assert_eq!(b.raw_flags, s(&["--corrector", "x.json", "--corrector-threshold", "-1.5"]));
         let none = Args::parse(&s(&["--manifest=m.json"]));
         assert!(none.corrector.is_none() && none.corrector_threshold.is_none());
+    }
+
+    /// 解析の頼みは、前のフロントエンドの字だけの形と、元の 5117a11 の前の文・読みを添えた形の両方を受ける（混ざっても）
+    #[test]
+    fn reads_both_shapes_of_an_analysis_request() {
+        use super::{AnalyzeItem, Request};
+        let r: Request = serde_json::from_str(r#"{"id":5,"analyze":["今日は"]}"#).unwrap();
+        assert_eq!(r.analyze, Some(vec![AnalyzeItem::Text("今日は".into())]));
+        let r: Request = serde_json::from_str(
+            r#"{"id":6,"analyze":[{"text":"資料を作成","context":"会議の","reading":"しりょうをさくせい"},{"text":"絵"},"明日"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            r.analyze,
+            Some(vec![
+                AnalyzeItem::In { text: "資料を作成".into(), context: "会議の".into(), reading: Some("しりょうをさくせい".into()) },
+                AnalyzeItem::In { text: "絵".into(), context: String::new(), reading: None },
+                AnalyzeItem::Text("明日".into()),
+            ])
+        );
+    }
+
+    /// 前の文は終わりの字数だけを渡す
+    #[test]
+    fn the_context_is_cut_to_its_tail() {
+        assert_eq!(super::tail("あいうえお", 2), "えお");
+        assert_eq!(super::tail("あい", 5), "あい");
+        assert_eq!(super::tail("あい", 0), "");
+    }
+
+    /// 元で消えた変換の設定のフラグ（前のフロントエンドが渡すことがある）を渡されても止まらない
+    #[test]
+    fn ignores_the_decode_flags_the_engine_no_longer_reads() {
+        let a = Args::parse(&s(&["--manifest", "m.json", "--normalize-candidates=true", "--symbol-split=false", "--digit-split=1"]));
+        assert_eq!(a.manifest.as_deref(), Some(std::path::Path::new("m.json")));
     }
 }

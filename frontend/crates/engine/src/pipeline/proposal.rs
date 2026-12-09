@@ -4,8 +4,6 @@
 //! the logits are reduced to that in one pass (log-sum-exp, then a top-k of
 //! the log-probs) instead of materializing the whole (T, V) log-softmax.
 
-use std::time::Instant;
-
 use anyhow::Result;
 
 use crate::pipeline::ctc_score::TokenLogProbs;
@@ -91,9 +89,10 @@ pub fn encode(
     reading: &str,
 ) -> Result<(Vec<i64>, Vec<i64>, usize)> {
     anyhow::ensure!(seq_len >= 2, "model sequence must hold [CLS] and [SEP]");
-    let mut reading_ids: Vec<u32> = Vec::new();
-    for ch in &chars(reading) {
-        reading_ids.extend(tokenizer.encode_with_byte_fallback(ch));
+    let mut reading_ids: Vec<u32> = Vec::with_capacity(reading.len().min(seq_len));
+    let mut utf8 = [0u8; 4];
+    for ch in reading.chars() {
+        tokenizer.encode_with_byte_fallback_into(ch.encode_utf8(&mut utf8), &mut reading_ids);
     }
     anyhow::ensure!(
         reading_ids.len() <= seq_len - 2,
@@ -103,32 +102,34 @@ pub fn encode(
     );
     // every char is at least one token: the last max_context chars hold the
     // last max_context tokens
-    let ctx_chars = chars(context);
-    let mut ctx_ids: Vec<u32> = Vec::new();
-    for ch in &ctx_chars[ctx_chars.len().saturating_sub(max_context)..] {
-        ctx_ids.extend(tokenizer.encode_with_byte_fallback(ch));
-    }
     let keep = max_context.min(seq_len - 2 - reading_ids.len());
-    if ctx_ids.len() > keep {
-        ctx_ids.drain(..ctx_ids.len() - keep);
+    let mut ctx_ids: Vec<u32> = Vec::with_capacity(keep);
+    if keep > 0 && !context.is_empty() {
+        let start = context
+            .char_indices()
+            .rev()
+            .nth(max_context.saturating_sub(1))
+            .map_or(0, |(idx, _)| idx);
+        for ch in context[start..].chars() {
+            tokenizer.encode_with_byte_fallback_into(ch.encode_utf8(&mut utf8), &mut ctx_ids);
+        }
+        if ctx_ids.len() > keep {
+            ctx_ids.drain(..ctx_ids.len() - keep);
+        }
     }
     let mut ids: Vec<i64> = Vec::with_capacity(seq_len);
     ids.push(tokenizer.cls_id as i64);
-    for id in &ctx_ids {
-        ids.push(*id as i64);
+    for &id in &ctx_ids {
+        ids.push(id as i64);
     }
     ids.push(tokenizer.sep_id as i64);
-    for id in &reading_ids {
-        ids.push(*id as i64);
+    for &id in &reading_ids {
+        ids.push(id as i64);
     }
     let actual = ids.len();
     let mut mask: Vec<i64> = vec![0; seq_len];
-    for slot in mask.iter_mut().take(actual) {
-        *slot = 1;
-    }
-    while ids.len() < seq_len {
-        ids.push(tokenizer.pad_id as i64);
-    }
+    mask[..actual].fill(1);
+    ids.resize(seq_len, tokenizer.pad_id as i64);
     Ok((ids, mask, actual))
 }
 
@@ -146,30 +147,21 @@ pub fn frame_reading(
         .skip(1)
         .position(|&id| id == tokenizer.sep_id as i64)
         .map_or(actual, |i| i + 2);
-    let mut out = vec![0u32; sep.min(actual)];
+    let mut out = Vec::with_capacity(actual);
+    out.resize(sep.min(actual), 0u32);
+    let mut buf = [0u8; 4];
     for (i, ch) in reading.chars().enumerate() {
-        let mut buf = [0u8; 4];
-        let n = tokenizer
-            .encode_with_byte_fallback(ch.encode_utf8(&mut buf))
-            .len();
+        let n = tokenizer.encoded_char_len(ch.encode_utf8(&mut buf));
         out.extend(std::iter::repeat_n(i as u32, n));
     }
     out.truncate(actual);
     out
 }
 
-fn chars(s: &str) -> Vec<String> {
-    s.chars().map(|c| c.to_string()).collect()
-}
-
 /// The proposal graph's computation: the engine's own encoder (`pipeline::native_encoder`, the manifest's
 /// `proposal.native`), fed one row at its actual length.
 pub struct ProposalRunner {
     encoder: Box<NativeEncoder>,
-    /// The last `run`'s time in the encoder (its logits) and in reducing the logits to the frames' top-k, in ms (the
-    /// engine's perf split of the proposal stage; `ort_ms` in the daemon's perf, the name it has always had).
-    pub last_ort_ms: f64,
-    pub last_reduce_ms: f64,
     /// The vocabulary id of each logit column (ascending, the blank among them) when the graph writes only those
     /// (manifest `proposal.logit_ids`; a reading corrector's only); none: a column an id.
     logit_ids: Option<Vec<u32>>,
@@ -179,8 +171,6 @@ impl ProposalRunner {
     pub fn new(encoder: Box<NativeEncoder>) -> Self {
         Self {
             encoder,
-            last_ort_ms: 0.0,
-            last_reduce_ms: 0.0,
             logit_ids: None,
         }
     }
@@ -213,26 +203,103 @@ impl ProposalRunner {
         Ok(())
     }
 
-    /// Forward proposal ONNX. Beam decoding keeps each frame's top-k
+    /// The encoder's forward pass. Beam decoding keeps each frame's top-k
     /// log-probs and blank; greedy decoding needs only the argmax token ID.
-    /// Returns input_len = T (no padding rows). Dynamic ONNX artifacts
-    /// are fed at actual length. Legacy fixed-shape artifacts are fed at their
-    /// declared sequence length, then sliced back to `actual` frames after
-    /// forward.
+    /// Returns input_len = T (no padding rows).
     pub fn run(
         &mut self,
         tokenizer: &SharedCharTokenizer,
         encoded: (Vec<i64>, Vec<i64>, usize),
         vocab_blacklist: &[u32],
         top_k: usize,
-        reduce: FrameReduce,
         greedy: bool,
     ) -> Result<ProposalOutput> {
         self.whole_vocabulary()?;
+        let vocab = tokenizer.vocab_size();
+        let reduce = FrameReduce::default();
+        let (mut ids, mask, actual) = encoded;
+        anyhow::ensure!(
+            ids.len() >= actual,
+            "{} ids for an input of {actual}",
+            ids.len()
+        );
+        ids.truncate(actual);
+        anyhow::ensure!(
+            mask.len() >= actual && mask[..actual].iter().all(|&m| m == 1),
+            "the native encoder takes a row without padding"
+        );
+        anyhow::ensure!(
+            self.encoder.config().vocab == vocab && self.encoder.logit_width() == Some(vocab),
+            "native encoder logits {:?} wide over {} tokens, the tokenizer's vocabulary {} (columns {vocab})",
+            self.encoder.logit_width(),
+            self.encoder.config().vocab,
+            vocab
+        );
+        anyhow::ensure!(
+            (tokenizer.blank_id as usize) < vocab,
+            "blank_id {} out of range for vocab {vocab}",
+            tokenizer.blank_id
+        );
+        let k = top_k.max(2).min(vocab.max(1));
+        if let Some(reduced) =
+            self.encoder
+                .logits_reduced(&ids, vocab_blacklist, tokenizer.blank_id, k, greedy)?
+        {
+            if greedy {
+                let mut near_tie = false;
+                let mut frames = Vec::with_capacity(actual);
+                for (top, _, top1_id, _, top2) in &reduced {
+                    if top.is_empty() {
+                        near_tie = true;
+                        break;
+                    }
+                    let gap = -*top2;
+                    if gap > 0.0 && gap <= 1e-4 {
+                        near_tie = true;
+                        break;
+                    }
+                    frames.push(ProposalFrame {
+                        top1_id: *top1_id,
+                        top1_log_prob: 0.0,
+                        top2_log_prob: f32::NEG_INFINITY,
+                    });
+                }
+                if !near_tie {
+                    return Ok(ProposalOutput {
+                        steps: Vec::new(),
+                        frames,
+                        input_len: actual,
+                    });
+                }
+            } else {
+                let mut steps = Vec::with_capacity(actual);
+                let mut frames = Vec::with_capacity(actual);
+                for (top, blank, top1_id, top1_lp, top2_lp) in reduced {
+                    let (id1, lp1) = if top.is_empty() {
+                        (0, f32::NEG_INFINITY)
+                    } else {
+                        (top1_id, top1_lp)
+                    };
+                    let lp2 = if vocab == 1 { lp1 } else { top2_lp };
+                    frames.push(ProposalFrame {
+                        top1_id: id1,
+                        top1_log_prob: lp1,
+                        top2_log_prob: lp2,
+                    });
+                    steps.push(FrameLogProbs { top, blank });
+                }
+                return Ok(ProposalOutput {
+                    steps,
+                    frames,
+                    input_len: actual,
+                });
+            }
+        }
+        // Non-finite logits or greedy near-tie: re-run unfused fallback cleanly.
         self.forward(
             tokenizer,
-            encoded,
-            tokenizer.vocab_size(),
+            (ids, mask, actual),
+            vocab,
             |flat, actual, vocab| {
                 if greedy {
                     greedy_from_logits(
@@ -255,41 +322,6 @@ impl ProposalRunner {
                         reduce,
                     )
                 }
-            },
-        )
-    }
-
-    /// The graph run as [`Self::run`] runs it, each frame reduced to the log-probs of the blank and of `ids` (sorted,
-    /// distinct; blacklisted ones -inf) instead of its top-k: what a CTC forward over sequences of those ids reads
-    /// (`ctc_score`). The reduce time is the gathering's.
-    pub fn token_log_probs(
-        &mut self,
-        tokenizer: &SharedCharTokenizer,
-        encoded: (Vec<i64>, Vec<i64>, usize),
-        vocab_blacklist: &[u32],
-        ids: &[u32],
-        reduce: FrameReduce,
-    ) -> Result<TokenLogProbs> {
-        anyhow::ensure!(
-            ids.iter().all(|&id| (id as usize) < tokenizer.vocab_size()),
-            "a token id to score is out of the vocabulary ({} tokens)",
-            tokenizer.vocab_size()
-        );
-        self.whole_vocabulary()?;
-        self.forward(
-            tokenizer,
-            encoded,
-            tokenizer.vocab_size(),
-            |flat, actual, vocab| {
-                gather_log_probs(
-                    flat,
-                    actual,
-                    vocab,
-                    vocab_blacklist,
-                    tokenizer.blank_id,
-                    ids,
-                    reduce,
-                )
             },
         )
     }
@@ -330,8 +362,7 @@ impl ProposalRunner {
     }
 
     /// The encoder over `encoded`, its logits checked (`width` columns: the vocabulary's), and `reduce` applied to
-    /// them as (flat, frames, width); the times in the encoder and in `reduce` kept as `last_ort_ms` /
-    /// `last_reduce_ms`.
+    /// them as (flat, frames, width).
     fn forward<R>(
         &mut self,
         tokenizer: &SharedCharTokenizer,
@@ -349,10 +380,10 @@ impl ProposalRunner {
         );
         // the logits a column a vocabulary id, or (a head cut to `logit_ids`) a column an id of those
         anyhow::ensure!(
-            enc.config.vocab == tokenizer.vocab_size() && enc.logit_width() == Some(width),
+            enc.config().vocab == tokenizer.vocab_size() && enc.logit_width() == Some(width),
             "native encoder logits {:?} wide over {} tokens, the tokenizer's vocabulary {} (columns {width})",
             enc.logit_width(),
-            enc.config.vocab,
+            enc.config().vocab,
             tokenizer.vocab_size()
         );
         anyhow::ensure!(
@@ -360,23 +391,19 @@ impl ProposalRunner {
             "blank_id {} out of range for vocab {width}",
             tokenizer.blank_id
         );
-        let t0 = Instant::now();
         let flat = enc.logits(&ids)?;
         anyhow::ensure!(
             flat.len() >= actual * width,
             "proposal logits buffer {} too small for {actual}x{width}",
             flat.len()
         );
-        self.last_ort_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let reduce_t0 = Instant::now();
-        let reduced = reduce(&flat, actual, width);
-        self.last_reduce_ms = reduce_t0.elapsed().as_secs_f64() * 1000.0;
-        Ok(reduced)
+        Ok(reduce(&flat, actual, width))
     }
 }
 
 /// Per frame, the log-softmax of the blank and of `ids` (sorted, distinct; each below `vocab`), the row normalized as
 /// [`log_probs_with`] normalizes it (the blacklisted ids in its sum, themselves -inf).
+#[cfg(test)]
 pub fn gather_log_probs(
     flat: &[f32],
     actual: usize,

@@ -17,7 +17,6 @@ use crate::config::Config;
 use crate::engine_bridge::{Action, EngineBridge, KeyKind, KeyOutcome};
 use crate::engine_client::EngineClient;
 use crate::learning::Learning;
-use crate::rerank_client::RerankClient;
 use crate::rewrite_client::RewriteClient;
 
 use crate::keysym::{self as keys, Key};
@@ -43,9 +42,6 @@ pub struct View {
     /// The reading being converted (the panel's heading), empty while
     /// typing.
     pub reading: String,
-    /// `[frontend] preedit_cursor_at_start`: [`Self::cursor`] is the start
-    /// unless the caret was moved.
-    pub cursor_at_start: bool,
     /// The F6–F10 form shown, as (its name, its key).
     pub form: Option<(&'static str, &'static str)>,
     /// Conversions of what is typed, for the suggestion window beside the
@@ -57,6 +53,7 @@ pub struct View {
     /// A line under the open candidate list (書き直し中…, a rewrite's
     /// failure, a candidate forgotten); empty for none.
     pub status: String,
+    pub marks: Vec<(usize, usize)>,
 }
 
 /// What the focused field is, from fcitx5's capability flags or Android's
@@ -66,21 +63,18 @@ pub enum Field {
     Normal,
     /// No context, no rewrite, nothing learned.
     Private,
-    /// Direct input: a URL, an e-mail address, a number, a password, ...
+    /// Direct input: an e-mail address, a number, a password, ...
     /// Keys go to the app.
     Direct,
 }
 
 impl View {
     /// Byte offset of the caret in the preedit: where it was moved to, else
-    /// the start with `cursor_at_start`, else the start of the focused
+    /// the start of the focused
     /// segment (where its candidate list belongs), else the end.
     pub fn cursor(&self) -> usize {
         if let (Some(caret), [text]) = (self.caret, self.preedit.as_slice()) {
             return text.chars().take(caret).map(char::len_utf8).sum();
-        }
-        if self.cursor_at_start {
-            return 0;
         }
         let end = self.focus.unwrap_or(self.preedit.len());
         self.preedit[..end.min(self.preedit.len())]
@@ -94,21 +88,30 @@ impl View {
             Action::UpdatePreedit { text } => {
                 self.preedit = vec![text];
                 self.focus = None;
+                self.marks.clear();
             }
             Action::UpdateSegments { segments, focus } => {
                 self.preedit = segments;
                 self.focus = Some(focus);
+                self.marks.clear();
             }
             Action::Commit { text } => {
                 self.commits.push(text);
                 self.preedit.clear();
                 self.focus = None;
                 self.status.clear();
+                self.marks.clear();
             }
             Action::EndComposition => {
                 self.preedit.clear();
                 self.focus = None;
                 self.status.clear();
+                self.marks.clear();
+            }
+            Action::MarkUncertain { text, ranges } => {
+                if text == self.preedit.concat() {
+                    self.marks = ranges;
+                }
             }
             Action::ShowCandidates { list, selected }
             | Action::ShowSegmentCandidates { list, selected, .. } => {
@@ -140,7 +143,6 @@ pub struct Session {
     on_off: keys::OnOffKeys,
     /// Off: every key but the on / off keys goes to the app.
     enabled: bool,
-    page_size: usize,
     view: View,
 }
 
@@ -150,12 +152,6 @@ fn on_off_keys(cfg: &Config) -> keys::OnOffKeys {
         crate::diagnostics::log(format!("unknown on/off keys ignored: {bad:?}"));
     }
     keys
-}
-
-/// Candidates per page of the panel (`[ui.candidate_window] page_size`,
-/// 1..=10: the digit keys pick them).
-fn page_size(cfg: &Config) -> usize {
-    (cfg.ui.candidate_window.page_size as usize).clamp(1, 10)
 }
 
 /// `[frontend] live_conversion`, on unless set, as on Windows: the text
@@ -170,23 +166,20 @@ impl Session {
         crate::diagnostics::set_log_typed_text(cfg.diagnostics.log_typed_text);
         let mut bridge = EngineBridge::with_frontend(client, &cfg.frontend);
         bridge.set_learning(Learning::open(&cfg.learning));
-        bridge.set_ngram(&cfg.ngram);
         bridge.set_lexicon(&cfg.lexicon);
         bridge.set_hidden(crate::hidden::Hidden::open());
+        bridge.set_pinned(crate::pinned::Pinned::open());
+        bridge.set_saves_settings(true);
         bridge.use_user_dictionary_file();
         bridge.open_predictor(&cfg.frontend);
-        bridge.set_candidate_paging(page_size(cfg), true);
+        bridge.set_candidate_paging(crate::config::PAGE_SIZE, true);
         bridge.set_live_conversion(live_conversion(cfg));
         Self {
             bridge,
             symbols: cfg.frontend.symbols.clone(),
             on_off: on_off_keys(cfg),
             enabled: true,
-            page_size: page_size(cfg),
-            view: View {
-                cursor_at_start: cfg.frontend.preedit_cursor_at_start,
-                ..View::default()
-            },
+            view: View::default(),
         }
     }
 
@@ -206,20 +199,18 @@ impl Session {
             None => self.bridge.reset_preserving_client(&cfg.frontend),
         }
         self.bridge.set_learning(Learning::open(&cfg.learning));
-        self.bridge.set_ngram(&cfg.ngram);
         self.bridge.set_lexicon(&cfg.lexicon);
         self.bridge.set_hidden(crate::hidden::Hidden::open());
+        self.bridge.set_pinned(crate::pinned::Pinned::open());
+        self.bridge.set_saves_settings(true);
         self.bridge.use_user_dictionary_file();
         self.bridge.open_predictor(&cfg.frontend);
-        self.page_size = page_size(cfg);
-        self.bridge.set_candidate_paging(self.page_size, true);
+        self.bridge
+            .set_candidate_paging(crate::config::PAGE_SIZE, true);
         self.bridge.set_live_conversion(live_conversion(cfg));
         self.symbols = cfg.frontend.symbols.clone();
         self.on_off = on_off_keys(cfg);
-        self.view = View {
-            cursor_at_start: cfg.frontend.preedit_cursor_at_start,
-            ..View::default()
-        };
+        self.view = View::default();
     }
 
     /// How long (ms) until a deferred preedit is shown anyway (0: none).
@@ -238,6 +229,10 @@ impl Session {
         changed
     }
 
+    pub fn uncertainty(&mut self) -> Option<Vec<crate::engine_bridge::SegmentCheck>> {
+        self.bridge.uncertainty()
+    }
+
     /// Turn the IME on or off without committing (a new input context).
     pub fn set_enabled(&mut self, on: bool) {
         self.enabled = on;
@@ -245,20 +240,6 @@ impl Session {
 
     pub fn has_client(&self) -> bool {
         self.bridge.has_client()
-    }
-
-    pub fn has_reranker(&self) -> bool {
-        self.bridge.has_reranker()
-    }
-
-    /// Rerank with `reranker` (`None`: none) as `[rerank]` says.
-    pub fn set_reranker(&mut self, reranker: Option<Box<dyn RerankClient>>, cfg: &Config) {
-        self.bridge.set_reranker(reranker, &cfg.rerank);
-    }
-
-    /// New `[rerank]` settings for the reranker already running.
-    pub fn set_rerank_config(&mut self, cfg: &Config) {
-        self.bridge.set_rerank_config(&cfg.rerank);
     }
 
     pub fn has_rewriter(&self) -> bool {
@@ -312,7 +293,7 @@ impl Session {
     }
 
     pub fn page_size(&self) -> usize {
-        self.page_size
+        crate::config::PAGE_SIZE
     }
 
     /// Handle a key press in a normal field whose text cannot be read;
@@ -380,6 +361,9 @@ impl Session {
             return false;
         }
         self.apply(outcome.actions);
+        // the conversion the key asked for, drawn with it when in at once
+        let settled = self.bridge.settle_live(crate::engine_bridge::LIVE_SETTLE);
+        self.apply(settled);
         true
     }
 
@@ -491,7 +475,11 @@ impl Session {
         self.view.form = self.bridge.shown_form().map(|f| f.label());
         let suggestions = self.bridge.suggestions();
         // at most a page of the conversion, so the panel never grows past it
-        self.view.suggestions = suggestions.iter().take(self.page_size).cloned().collect();
+        self.view.suggestions = suggestions
+            .iter()
+            .take(crate::config::PAGE_SIZE)
+            .cloned()
+            .collect();
         self.view.suggestion_comments = self
             .view
             .suggestions
@@ -610,13 +598,10 @@ mod tests {
         assert_eq!(echo.last.borrow().as_ref().unwrap().2, "gboard");
     }
 
-    /// The caret where it is (`preedit_cursor_at_start` off) unless `f`
-    /// says otherwise.
     fn session_with(f: impl FnOnce(&mut Config)) -> (Session, Echo) {
         let mut cfg = Config::default();
         cfg.learning.enabled = false;
         cfg.frontend.prediction = false;
-        cfg.frontend.preedit_cursor_at_start = false;
         f(&mut cfg);
         let echo = Echo::default();
         (Session::new(&cfg, Some(Box::new(echo.clone()))), echo)
@@ -871,19 +856,8 @@ mod tests {
     }
 
     #[test]
-    fn the_caret_stays_at_the_start_when_asked() {
-        let (mut s, echo) = session_with(|c| c.frontend.preedit_cursor_at_start = true);
-        type_str(&mut s, "kyouha");
-        assert_eq!(s.view().cursor(), 0);
-        echo.answer("きょうは", &["今日は", "京は"]);
-        press(&mut s, SPACE, 0);
-        assert_eq!(s.view().cursor(), 0);
-        // segment editing: still the start
-        press(&mut s, RIGHT, 0);
-        press(&mut s, RIGHT, 0);
-        assert_eq!(s.view().cursor(), 0);
-        // a caret moved by hand is shown
-        let (mut s, _) = session_with(|c| c.frontend.preedit_cursor_at_start = true);
+    fn a_caret_moved_by_hand_is_shown() {
+        let (mut s, _) = session_with(|_| {});
         type_str(&mut s, "kana");
         press(&mut s, LEFT, 0);
         assert_eq!(s.view().cursor(), "か".len());

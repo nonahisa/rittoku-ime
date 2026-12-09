@@ -1,6 +1,47 @@
 // rittoku: Rittoku IME で足した試し（構造の整理 2.1 で元の tests から移した。中身は替えていない）
 use super::*;
 
+/// 元は 55bea78 で full_width_space を消した（Space はいつもアプリへ、Shift+Space で全角）。
+/// Rittoku では効かせ、既定は入
+#[test]
+fn full_width_space_still_makes_space_type_a_full_width_space() {
+    assert!(crate::config::FrontendCfg::default().full_width_space, "既定は入");
+    let cfg = crate::config::FrontendCfg::default();
+    let mut bridge = EngineBridge::with_frontend(None, &cfg);
+    assert!(bridge.would_consume(&KeyKind::Space));
+    assert!(!bridge.would_consume(&KeyKind::ShiftSpace));
+    assert_eq!(commits(&bridge.handle_space().actions), vec!["\u{3000}"]);
+    assert!(!bridge.handle_shift_space().consumed);
+    // composing: Shift+Space converts like Space
+    type_str(&mut bridge, "ka");
+    bridge.handle_shift_space();
+    assert!(bridge.is_converting());
+    // 切：元のまま（Space は半角でアプリへ、Shift+Space で全角）
+    let cfg = crate::config::FrontendCfg {
+        full_width_space: false,
+        ..Default::default()
+    };
+    let bridge = EngineBridge::with_frontend(None, &cfg);
+    assert!(!bridge.would_consume(&KeyKind::Space));
+    assert!(bridge.would_consume(&KeyKind::ShiftSpace));
+}
+
+/// 日本語入力以外の時は半角：/コマンドの名前をアプリへ素通ししている間（passing）は、入でも Space を取らない
+#[test]
+fn space_stays_half_width_while_a_command_name_passes_through() {
+    let cfg = crate::config::FrontendCfg {
+        pass_through_commands: true,
+        ..Default::default()
+    };
+    let mut bridge = EngineBridge::with_frontend(None, &cfg);
+    bridge.ctx.passing = true;
+    assert!(!bridge.would_consume(&KeyKind::Space), "素通しの間は半角でアプリへ");
+    assert!(!bridge.handle_space().consumed);
+    assert!(!bridge.ctx.passing, "Space でコマンドの名前は終わる");
+    assert!(bridge.would_consume(&KeyKind::Space));
+    assert_eq!(commits(&bridge.handle_space().actions), vec!["\u{3000}"]);
+}
+
 /// オリジナルIME：打っている途中に読み全体の候補をもう受けていても、スペースでは、核へ「もしかして」を確かめ直す
 /// 頼み（recheck）を送る。答えの2番目のひらがなの直し（もちろん）が窓に出て、1番目は選んだまま
 #[test]
@@ -32,6 +73,8 @@ fn space_rechecks_the_typo_fix_with_the_core() {
 #[test]
 fn a_pause_reorders_the_conversion_with_zenz() {
     let (mut bridge, mock) = bridge_with_mock();
+    // 下線の待ち（既定は入）は別の時を持つので、並べ直しの時だけを見るために切る
+    bridge.cfg.mark_uncertain = false;
     type_str(&mut bridge, "kareha");
     mock.set_result("かれは", &["枯れは", "彼は"]);
     assert_eq!(preedit(&bridge.apply_async_result()).as_deref(), Some("枯れは"));
@@ -263,7 +306,8 @@ fn each_commit_is_told_to_the_engine_but_not_from_a_private_field() {
     bridge.handle_shifted_alpha('C');
     bridge.handle_punctuation("「");
     bridge.handle_escape();
-    bridge.handle_shift_space();
+    // 何も打っていない Space（既定の full_width_space は入）で全角の空白
+    bridge.handle_space();
     let got: Vec<(String, String)> = mock.state.commits.borrow().clone();
     assert_eq!(
         got,
@@ -278,6 +322,7 @@ struct MockSaki {
     next: Rc<RefCell<Option<crate::sakiyomi::SakiAnswer>>>,
     off: Rc<std::cell::Cell<bool>>,
     warmed: Rc<std::cell::Cell<u32>>,
+    typing: Rc<std::cell::Cell<bool>>,
 }
 
 impl crate::sakiyomi::SakiyomiClient for MockSaki {
@@ -292,6 +337,41 @@ impl crate::sakiyomi::SakiyomiClient for MockSaki {
     }
     fn wake(&self) {
         self.warmed.set(self.warmed.get() + 1);
+    }
+    fn while_typing(&self) -> bool {
+        self.typing.get()
+    }
+}
+
+/// （実装の残り 88）：ライブ変換で打っている間（候補の窓が無いとき）は、先読みの設定の
+/// 「打っている間も小窓を出す」が入のときだけ先読みを出す。切（既定）なら今までどおり出さない。出たら Tab と Enter で入る
+#[test]
+fn lookahead_shows_while_typing_only_when_the_setting_says_so() {
+    for typing in [false, true] {
+        let (mut bridge, mock) = bridge_with_mock();
+        let saki = MockSaki::default();
+        saki.typing.set(typing);
+        bridge.set_sakiyomi(Some(Box::new(saki.clone())));
+        type_str(&mut bridge, "kasano");
+        mock.set_result("かさの", &["傘の"]);
+        bridge.apply_async_result();
+        assert!(!bridge.is_converting() && bridge.suggestions().is_empty(), "ライブ変換で、窓は無い");
+        bridge.saki.as_mut().expect("先読みの時").until = Instant::now();
+        bridge.tick();
+        let asked = saki.asked.borrow().clone();
+        assert_eq!(asked.len(), 1);
+        *saki.next.borrow_mut() = Some(crate::sakiyomi::SakiAnswer { req_id: asked[0].0, lines: vec!["傘の下で待った。".into(), "傘の骨が折れた。".into()] });
+        bridge.saki_show_at = Some(Instant::now());
+        let shown = lookahead(&bridge.apply_async_result());
+        if !typing {
+            assert_eq!(shown, None, "切なら出さない");
+            continue;
+        }
+        assert_eq!(shown, Some(vec!["傘の下で待った。".to_string(), "傘の骨が折れた。".to_string()]));
+        let out = bridge.lookahead_key(&KeyKind::Tab).expect("先読みへ移る");
+        assert!(out.actions.iter().any(|a| matches!(a, Action::ShowLookahead { selected: Some(0), .. })));
+        let out = bridge.lookahead_key(&KeyKind::Enter).expect("先読みを入れる");
+        assert_eq!(commits(&out.actions), vec!["傘の傘の下で待った。"]);
     }
 }
 
@@ -943,4 +1023,174 @@ fn keys_after_a_shifted_acronym_go_back_to_kana() {
             assert_eq!(commits(&out.actions).concat(), want, "{before:?} {typed}");
         }
     }
+}
+
+/// 元の 11365a6 の取り込み：下線が切のときは前の動きのまま、打っている途中の Tab は予測を開き、
+/// ↓は変換する（元の新しい動きでは Tab が迷う区切りへ、↓が予測）。既定は入なので、切にして見る
+#[test]
+fn without_underlines_tab_opens_predictions_and_down_converts_as_before() {
+    let path = std::env::temp_dir().join(format!(
+        "rittoku-bridge-predict-tab-{}.jsonl",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let (mut bridge, mock) = bridge_with_mock();
+    assert!(bridge.cfg.mark_uncertain, "2026-12-06 から既定は入");
+    bridge.cfg.mark_uncertain = false;
+    bridge.cfg.live_conversion = true;
+    bridge.set_predictor(Some(crate::predict::Predictor::at(path.clone())));
+    type_str(&mut bridge, "kasanoshita");
+    mock.set_result("かさのした", &["傘の下"]);
+    bridge.apply_async_result();
+    assert_eq!(commits(&bridge.handle_enter().actions), vec!["傘の下"]);
+    type_str(&mut bridge, "kasanos");
+    assert_eq!(bridge.predictions().len(), 1);
+    let out = bridge.handle_tab(false);
+    assert_eq!(preedit(&out.actions).as_deref(), Some("傘の下"));
+    bridge.handle_escape();
+    // ↓は予測を開かず、変換を頼む（Space と同じ）
+    let n = mock.dispatched_readings().len();
+    bridge.handle_down();
+    assert!(mock.dispatched_readings().len() >= n);
+    assert!(bridge.comp.prediction.is_none());
+    let _ = std::fs::remove_file(&path);
+}
+
+/// 記号の隣の数字は、縦書きと分かった欄では効かせない。
+/// 分からないときは横として入。欄が替われば（forget_context）測り直す
+#[test]
+fn symbol_digits_are_off_in_a_vertical_field() {
+    let (mut bridge, _mock) = bridge_with_mock();
+    assert!(bridge.cfg.symbol_digits, "既定は入");
+    assert!(bridge.symbol_digits(), "分からないときは入");
+    bridge.set_vertical_hint(Some(false));
+    assert!(bridge.symbol_digits(), "横は入");
+    bridge.set_vertical_hint(Some(true));
+    assert!(!bridge.symbol_digits(), "縦は切");
+    bridge.forget_context();
+    assert_eq!(bridge.vertical_hint(), None, "欄が替われば測り直す");
+    bridge.cfg.symbol_digits = false;
+    assert!(!bridge.symbol_digits(), "設定が切なら切");
+    // 後処理：縦では漢数字のまま、横では数字に
+    assert_eq!(crate::postprocess::apply("ごじゅう%おふ", vec!["五十%オフ".into()], crate::config::SymbolWidth::AsTyped, "", false), ["五十%オフ"]);
+    assert_eq!(crate::postprocess::apply("ごじゅう%おふ", vec!["五十%オフ".into()], crate::config::SymbolWidth::AsTyped, "", true), ["50%オフ"]);
+}
+
+/// 日付になる読みの一覧で、
+/// 日付の形は、漢字の候補（昨日・今日・明日…）より上に置かない。答えの1番目がかなのときも同じ
+#[test]
+fn a_date_never_comes_above_the_word_of_its_reading() {
+    for (typed, reading, word, other) in [
+        ("kinou", "きのう", "昨日", "機能"),
+        ("kyou", "きょう", "今日", "京"),
+        ("ashita", "あした", "明日", "朝"),
+    ] {
+        // 1番目が漢字：漢字、かな、日付の順（前から同じ）
+        let (mut bridge, mock) = bridge_with_mock();
+        type_str(&mut bridge, typed);
+        mock.set_result(reading, &[word, other]);
+        bridge.apply_async_result();
+        let out = bridge.handle_space();
+        let (list, _) = shown(&out.actions).unwrap();
+        let date = crate::date_time::candidates(reading, &bridge.comp.date_time_now.unwrap());
+        let first_date = list.iter().position(|c| date.contains(c)).unwrap();
+        assert_eq!(preedit(&out.actions).as_deref(), Some(word), "{typed}");
+        assert!(list.iter().position(|c| c == word).unwrap() < first_date, "{typed} {list:?}");
+        // 1番目がかな：前は「かな・日付…・漢字」だった
+        let (mut bridge, mock) = bridge_with_mock();
+        type_str(&mut bridge, typed);
+        mock.set_result(reading, &[reading, word, other]);
+        bridge.apply_async_result();
+        let out = bridge.handle_space();
+        let (list, _) = shown(&out.actions).unwrap();
+        let first_date = list.iter().position(|c| date.contains(c)).unwrap();
+        assert!(list.iter().position(|c| c == word).unwrap() < first_date, "{typed} {list:?}");
+        assert!(date.iter().all(|c| list.contains(c)), "{typed} 日付は消さない");
+    }
+}
+
+/// 同じ決まり、エンジンの答えが届く前に Space を押したとき：日付の読みは答えを待たずに一覧を開く。
+/// 前は「きのう・キノウ・日付…・昨日」で、辞書の語（昨日）が日付の後ろだった
+#[test]
+fn a_date_listed_before_the_engine_answers_comes_after_the_lexicon_s_word() {
+    let table = "昨日\tきのう\t8.0\tnoun\n機能\tきのう\t9.0\tnoun\n";
+    let path = std::env::temp_dir().join(format!("rittoku-date-word-{}.lexicon", std::process::id()));
+    std::fs::write(&path, crate::lexicon::Lexicon::build(table, None).unwrap()).unwrap();
+    let lexicon = crate::config::LexiconCfg { file: Some(path.to_string_lossy().into_owned()) };
+    let (mut bridge, mock) = bridge_with_mock();
+    bridge.set_lexicon(&lexicon);
+    type_str(&mut bridge, "kinou");
+    let out = bridge.handle_space();
+    let (list, _) = shown(&out.actions).unwrap();
+    let date = crate::date_time::candidates("きのう", &bridge.comp.date_time_now.unwrap());
+    let first_date = list.iter().position(|c| date.contains(c)).unwrap();
+    for word in ["昨日", "機能"] {
+        assert!(list.iter().position(|c| c == word).unwrap() < first_date, "{word} {list:?}");
+    }
+    assert!(date.iter().all(|c| list.contains(c)), "日付は消さない");
+    // 答えが届いたあとも、漢字が先
+    mock.answer_last(&["昨日", "機能", "帰納"]);
+    let actions = bridge.apply_async_result();
+    let (list, _) = shown(&actions).unwrap();
+    let first_date = list.iter().position(|c| date.contains(c)).unwrap();
+    assert_eq!(list[0], "昨日", "{list:?}");
+    assert!(list.iter().position(|c| c == "機能").unwrap() < first_date, "{list:?}");
+    let _ = std::fs::remove_file(&path);
+}
+/// 下線の「付いた・外れた」を数える：見せた字と確定した字から、
+/// 直した下線の区切り・そのままの下線の区切り・下線の外を直したか、を数える
+#[test]
+fn marks_shown_are_counted_against_what_was_committed() {
+    use crate::engine_bridge::rittoku::count_marks;
+    let segs = [(0, 2, true), (2, 3, false), (3, 5, false)];
+    // そのまま確定：下線はそのまま（正しかったのに付いた）
+    assert_eq!(count_marks("今日は晴れ", &segs, "今日は晴れ"), (0, 1, false));
+    // 下線の所を直した
+    assert_eq!(count_marks("今日は晴れ", &segs, "京は晴れ"), (1, 0, false));
+    assert_eq!(count_marks("今日は晴れ", &segs, "教は晴れ"), (1, 0, false));
+    // 下線の外を直した（見逃し）
+    assert_eq!(count_marks("今日は晴れ", &segs, "今日は腫れ"), (0, 1, true));
+    // 両方にまたがって直した
+    assert_eq!(count_marks("今日は晴れ", &segs, "京派晴れ"), (1, 0, true));
+    // 下線が無い見立て
+    let none = [(0, 2, false), (2, 3, false)];
+    assert_eq!(count_marks("今日は", &none, "今日は"), (0, 0, false));
+    assert_eq!(count_marks("今日は", &none, "京は"), (0, 0, true));
+    // 下線が2つ、1つだけ直した
+    let two = [(0, 2, true), (2, 3, false), (3, 5, true)];
+    assert_eq!(count_marks("今日は晴れ", &two, "今日は腫れ"), (1, 1, false));
+    // 後ろに字を足しただけ（足した所に接する区切りを直したと数える）
+    assert_eq!(count_marks("今日は晴れ", &two, "今日は晴れだ"), (1, 1, false));
+}
+
+/// 同じ数え方、橋を通して：手を止めて下線が付くと見立てを覚え、確定で数えて忘れる
+#[test]
+fn a_pause_s_marks_are_kept_until_the_commit_counts_them() {
+    use crate::engine_bridge::rittoku::count_marks;
+    // そのまま確定
+    let (mut bridge, _mock) = live_kisha_scored(&[-1.0, -1.5, -9.0]);
+    assert!(bridge.shown_marks.is_none());
+    bridge.comp.uncertain_due = Some(Instant::now());
+    assert_eq!(marks(&bridge.tick()), Some(("記者の記者".to_string(), vec![(3, 5)])));
+    let m = bridge.shown_marks.clone().expect("見立てを覚える");
+    assert_eq!(m.text, "記者の記者");
+    assert_eq!(m.segments.iter().filter(|s| s.2).count(), 1);
+    assert_eq!(count_marks(&m.text, &m.segments, "記者の記者"), (0, 1, false));
+    assert_eq!(count_marks(&m.text, &m.segments, "記者の汽車"), (1, 0, false));
+    assert_eq!(commits(&bridge.handle_enter().actions), vec!["記者の記者"]);
+    assert!(bridge.shown_marks.is_none(), "確定で数えて忘れる");
+    // 下線の所を Tab で直して確定
+    let (mut bridge, _mock) = live_kisha_scored(&[-1.0, -1.5, -9.0]);
+    bridge.comp.uncertain_due = Some(Instant::now());
+    bridge.tick();
+    assert!(bridge.shown_marks.is_some());
+    bridge.handle_tab(false);
+    assert_eq!(commits(&bridge.handle_enter().actions), vec!["記者の汽車"]);
+    assert!(bridge.shown_marks.is_none(), "直して確定しても数えて忘れる");
+    // 下線が切なら覚えない
+    let (mut bridge, _mock) = live_kisha_scored(&[-1.0, -1.5, -9.0]);
+    bridge.cfg.mark_uncertain = false;
+    bridge.comp.uncertain_due = Some(Instant::now());
+    bridge.tick();
+    assert!(bridge.shown_marks.is_none());
 }

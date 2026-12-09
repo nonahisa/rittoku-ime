@@ -25,7 +25,7 @@ enum Isa {
 
 impl Isa {
     fn detect() -> Isa {
-        // the engine's level (`crate::cpu`; SETSUNA_CPU_LEVEL caps it)
+        // the engine's level (`crate::cpu`)
         if crate::cpu::avx512() {
             return Isa::Avx512;
         }
@@ -204,14 +204,14 @@ mod tests {
         let mut isas = vec![Isa::Plain];
         #[cfg(target_arch = "x86_64")]
         {
-            use crate::cpu::{hardware, Level};
-            if hardware() >= Level::Avx2 {
+            use crate::cpu::{level, Level};
+            if level() >= Level::Avx2 {
                 isas.push(Isa::Avx2);
             }
-            if hardware() >= Level::Avx {
+            if level() >= Level::Avx {
                 isas.push(Isa::Avx);
             }
-            if hardware() == Level::Avx512 {
+            if level() == Level::Avx512 {
                 isas.push(Isa::Avx512);
             }
         }

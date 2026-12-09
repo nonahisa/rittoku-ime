@@ -7,27 +7,43 @@ use crate::engine_client::EngineResult;
 use super::state::{AltList, ALT_EARLY, ALT_MAX, NO_LEXICON_MARGIN};
 use super::EngineBridge;
 
-/// The IME's order of the engine's candidates (`lexicon` and `ngram` as
-/// the bridge has them; public for evaluations): those that spell the
-/// reading out first, by their scores with the character n-gram terms
-/// added (`[ngram]`: those sums become their scores, which the LM reranker
-/// then adds to) and, below the first of them, their lexicon costs taken
+/// The IME's order of the engine's candidates (`lexicon` as the bridge
+/// has it; public for evaluations): those that spell the
+/// reading out first, by their scores
+/// and, below the first of them, their lexicon costs taken
 /// off (`[lexicon]`, which also adds its own conversions and drops those far
 /// above the cheapest), then those that do not, in the
 /// engine's order and scored no higher than the others. A candidate that
 /// does not has lost a char or put a kana out of place (ゼロプラモデル for
-/// ぜろせんぷらもでる): never the gold over wiki_fresh_v2 and AJIMEE,
-/// and one the n-gram would favour, with fewer pairs to lose points on.
-pub fn order_candidates(
+/// ぜろせんぷらもでる): never the gold over wiki_fresh_v2 and AJIMEE.
+pub fn order_candidates(lexicon: Option<&crate::lexicon::Lexicon>, result: &mut EngineResult) {
+    order_candidates_with(lexicon, result, Order::Whole);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Order {
+    Quick,
+    Whole,
+    Segment,
+}
+
+/// `order_candidates`, with the lexicon's costs and conversions
+/// (`lexicon_costs`) or without them: the same first candidate either way
+/// (the lexicon's step keeps the one before it first), the others in the
+/// engine's order and none added or dropped. The lexicon's part is most of
+/// the ordering's time (3 ms of a reading of 20 to 30 kana, 8 to 19 of a
+/// longer one), which a live conversion's preview, showing the first only,
+/// need not wait for.
+pub(super) fn order_candidates_with(
     lexicon: Option<&crate::lexicon::Lexicon>,
-    ngram: Option<(&crate::char_ngram::CharNgram, f32, f32)>,
     result: &mut EngineResult,
+    mode: Order,
 ) {
     use unicode_normalization::UnicodeNormalization;
     // the lexicon that judges the engine's candidates: not a partial one,
     // whose missing words are no slips (Lexicon::partial)
     let ranking = lexicon.filter(|l| !l.partial());
-    if ranking.is_none() {
+    if ranking.is_none() || mode == Order::Segment {
         drop_far_below_top(result);
     }
     let mut n = result.candidates.len();
@@ -61,7 +77,7 @@ pub fn order_candidates(
         .map(|c| scored && crate::postprocess::mixes_numerals(c))
         .collect();
     let any_mixed = mixed.iter().any(|&m| m);
-    if rest.is_empty() && !any_mixed && !(scored && (ngram.is_some() || ranking.is_some())) {
+    if rest.is_empty() && !any_mixed && !(scored && ranking.is_some()) {
         return;
     }
     let mut scores = result.scores.clone();
@@ -73,47 +89,52 @@ pub fn order_candidates(
     if any_mixed {
         order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
     }
-    if let (Some((table, w2, w3)), true) = (ngram, scored && order.len() >= 2) {
-        let cands: Vec<String> = order
-            .iter()
-            .map(|&i| result.candidates[i].clone())
-            .collect();
-        let own: Vec<f32> = order.iter().map(|&i| scores[i]).collect();
-        let (by, total) = table.rescore(&result.context, &cands, &own, w2, w3);
-        for (k, &i) in order.iter().enumerate() {
-            scores[i] = total[k];
-        }
-        order = by.iter().map(|&k| order[k]).collect();
-    }
-    if let (Some(lex), true) = (ranking, scored) {
+    if let (Some(lex), true) = (ranking.filter(|_| mode != Order::Quick), scored) {
         // the model's top as ordered so far stays first: the lexicon's costs
         // read no context, and putting their cheapest first lost more than
         // it won (Cymbidium-v1.1-xsmall's top 20, EM1: AJIMEE v2-fix2 77.9
         // -> 74.8, its homophones 77.1 -> 73.7, probe_v6's 83.3 -> 75.0;
         // wiki_fresh_v4 82.3 -> 83.2). What the lexicon adds and orders below
         // it put more golds in the first 20 (AJIMEE 87.9 -> 91.2, its proper
-        // nouns 78.3 -> 83.3) either way (user 2026-11-15: それでok).
+        // nouns 78.3 -> 83.3) either way.
         let model_top = order.first().copied();
         let r: String = reading.iter().collect();
         let fixed: Option<String> = corrected.as_ref().map(|r| r.iter().collect());
-        let mut costs: Vec<Option<f32>> = result
+        let judged: Vec<Option<(f32, usize, usize)>> = result
             .candidates
             .iter()
             .map(|c| {
                 let c: String = c.nfkc().collect();
-                lex.cost(&c, &r)
-                    .or_else(|| fixed.as_deref().and_then(|f| lex.cost(&c, f)))
+                lex.cost_and_shape(&c, &r)
+                    .or_else(|| fixed.as_deref().and_then(|f| lex.cost_and_shape(&c, f)))
             })
             .collect();
+        let mut costs: Vec<Option<f32>> = judged.iter().map(|j| j.map(|(c, _, _)| c)).collect();
+        let mut shapes: Vec<Option<(usize, usize)>> =
+            judged.iter().map(|j| j.map(|(_, p, b)| (p, b))).collect();
+        let cheapest = costs.iter().flatten().fold(f32::INFINITY, |a, &b| a.min(b));
+        let near = cheapest + crate::lexicon::PIECES_OVER;
+        let first = model_top.and_then(|t| shapes[t]);
+        let plain = |shape: Option<(usize, usize)>, c: Option<f32>| {
+            let (Some((m, mb)), Some((p, b))) = (first, shape) else {
+                return true;
+            };
+            let m = m.max(1);
+            (p <= m || m > 1 && p == m + 1 && c.is_some_and(|c| c <= near)) && (mb > 0 || b == 0)
+        };
         // the lexicon's own conversions the engine missed (大島村 for
         // おおしまむら, where it gave おおしま村) and the homophones
         // of its words (検収担当者 for 研修担当者), those no more than
         // `ADDED_OVER` dearer than the engine's cheapest candidate,
-        // scored `ADDED_BELOW` under its top: the lexicon's cost and the
-        // reranker place them
+        // scored `ADDED_BELOW` under its top: the lexicon's cost places
+        // them
         let top = result.scores[0];
-        let cheapest = costs.iter().flatten().fold(f32::INFINITY, |a, &b| a.min(b));
-        for (surface, cost) in lex.convert(&r, crate::lexicon::CONVERSIONS) {
+        let conversions = if mode == Order::Whole {
+            lex.convert(&r, crate::lexicon::CONVERSIONS)
+        } else {
+            Vec::new()
+        };
+        for (surface, cost) in conversions {
             if cost > cheapest + crate::lexicon::ADDED_OVER
                 || result
                     .candidates
@@ -122,10 +143,15 @@ pub fn order_candidates(
             {
                 continue;
             }
+            let shape = lex.cost_and_shape(&surface, &r).map(|(_, p, b)| (p, b));
+            if !plain(shape, Some(cost)) {
+                continue;
+            }
             order.push(result.candidates.len());
             result.candidates.push(surface);
             scores.push(top - crate::lexicon::ADDED_BELOW);
             costs.push(Some(cost));
+            shapes.push(shape);
             if result.reading_pos.len() == n {
                 result.reading_pos.push(Vec::new());
             }
@@ -140,7 +166,7 @@ pub fn order_candidates(
             let keep = |i: &usize| {
                 *i == 0
                     || Some(*i) == model_top
-                    || costs[*i].is_some_and(|c| c <= worst)
+                    || costs[*i].is_some_and(|c| c <= worst) && plain(shapes[*i], costs[*i])
                     // オリジナルIME：エンジンの「もしかして」のひらがなの直し（読みとは読めないが落とさない）
                     || crate::kana_candidates::is_typo_fix_of(&r, &result.candidates[*i])
                     || chars
@@ -226,39 +252,14 @@ fn drop_far_below_top(result: &mut EngineResult) {
     }
 }
 
-/// The first candidates by the engine's score plus lambda times the LM's,
-/// those that spell the reading out above those that do not (the LM lifted
-/// おしま村 for おおしまむら over おおしま村; kept below, EM1 over the top 20
-/// of wiki_fresh_v2 79.21 -> 79.27, AJIMEE 81.0 -> 81.5).
-pub(super) fn rerank_order(
-    scores: &[f32],
-    logp: &[f64],
-    lambda: f32,
-    spelled: &[bool],
-) -> Vec<usize> {
-    let total = |i: usize| rerank_total(scores[i], logp[i], lambda);
-    let first = |i: usize| spelled.get(i).copied().unwrap_or(true);
-    let mut order: Vec<usize> = (0..scores.len().min(logp.len())).collect();
-    order.sort_by(|&a, &b| first(b).cmp(&first(a)).then(total(b).total_cmp(&total(a))));
-    order
-}
-
-/// `converter + lambda * LM`, or minus infinity where that is not a finite
-/// number (a score the converter or the LM could not give), so that it
-/// sorts last and the order is total.
-pub(super) fn rerank_total(score: f32, logp: f64, lambda: f32) -> f64 {
-    let t = f64::from(score) + f64::from(lambda) * logp;
-    if t.is_finite() {
-        t
-    } else {
-        f64::NEG_INFINITY
-    }
-}
-
 impl EngineBridge {
     /// The engine's candidates in the IME's order (`order_candidates`),
-    /// with this bridge's lexicon and n-gram.
+    /// with this bridge's lexicon.
     pub(super) fn order_engine_result(&self, result: &mut EngineResult) {
+        self.order_engine_result_with(result, Order::Whole);
+    }
+
+    pub(super) fn order_engine_result_with(&self, result: &mut EngineResult, order: Order) {
         // オリジナルIME：エンジンが位置を決めた候補は外しておき、並べ直したあとで元の位置へ戻す（落とさない）
         let n0 = result.candidates.len();
         if result.pinned.len() == n0 && result.pinned.iter().any(|&p| p) {
@@ -274,7 +275,7 @@ impl EngineBridge {
                     kept.push((i, c, p, s));
                 }
             }
-            self.order_engine_result(result);
+            self.order_engine_result_with(result, order);
             let mut at_of: Vec<usize> = vec![];
             for (i, c, p, s) in kept.into_iter().rev() {
                 result.candidates.retain(|x| *x != c);
@@ -292,11 +293,13 @@ impl EngineBridge {
             result.pinned = (0..result.candidates.len()).map(|k| at_of.contains(&k)).collect();
             return;
         }
-        let ngram = self
-            .ngram
-            .as_ref()
-            .map(|(t, w2, w3)| (t.as_ref(), *w2, *w3));
-        order_candidates(self.lexicon.as_deref(), ngram, result);
+        order_candidates_with(self.lexicon.as_deref(), result, order);
+    }
+
+    /// Whether the lexicon's costs would change the order of a result: a
+    /// whole lexicon is loaded (`order_candidates`).
+    pub(super) fn lexicon_ranks(&self) -> bool {
+        self.lexicon.as_deref().is_some_and(|l| !l.partial())
     }
 
     /// Space: the other reading to offer, or `None`: with English in the
@@ -460,7 +463,7 @@ impl EngineBridge {
         pins: &[(usize, String)],
     ) -> Vec<String> {
         let processed =
-            crate::postprocess::apply(reading, raw, self.cfg.symbol_width, &self.ctx.context);
+            crate::postprocess::apply(reading, raw, self.cfg.symbol_width, &self.ctx.context, self.symbol_digits());
         let processed = if self.cfg.drop_untyped_symbols {
             crate::postprocess::drop_untyped_symbols(reading, processed)
         } else {
@@ -491,13 +494,19 @@ impl EngineBridge {
             .any(|c| crate::postprocess::to_half(c).is_ascii_alphabetic());
         if let (Some(lex), false) = (&self.lexicon, english) {
             use unicode_normalization::UnicodeNormalization;
+            let at = crate::lexicon::WORDS_AT.min(arranged.len());
             let words: Vec<String> = lex
                 .word_candidates(reading)
                 .into_iter()
                 .map(|(w, _)| w)
-                .filter(|w| !arranged.iter().any(|c| c.nfkc().eq(w.nfkc())))
+                .filter(|w| !arranged[..at].iter().any(|c| c.nfkc().eq(w.nfkc())))
                 .collect();
-            let at = crate::lexicon::WORDS_AT.min(arranged.len());
+            let mut i = 0;
+            arranged.retain(|c| {
+                let keep = i < at || !words.iter().any(|w| c.nfkc().eq(w.nfkc()));
+                i += 1;
+                keep
+            });
             arranged.splice(at..at, words);
             // a reading of a kana or two: its one-char words however dear
             // (阿 吾 唖 for あ), after the first page
@@ -516,7 +525,7 @@ impl EngineBridge {
         if self.cfg.date_time_enabled && crate::date_time::is_reading(reading) {
             self.comp.date_time_now.get_or_insert_with(Local::now);
             arranged =
-                crate::date_time::insert(reading, arranged, self.date_time_candidates(reading));
+                crate::date_time::insert_after_words(reading, arranged, self.date_time_candidates(reading));
         }
         if self.cfg.numbers_enabled {
             arranged =
@@ -527,15 +536,33 @@ impl EngineBridge {
         if self.cfg.emoji_enabled {
             list = crate::emoji::insert(reading, list);
         }
+        if let Some(dict) = self.external_dict() {
+            for w in dict.words(reading) {
+                self.comp
+                    .external_shown
+                    .insert((reading.to_string(), w.clone()));
+            }
+            list = dict.insert(reading, list);
+        }
+        // rittoku: 外の辞書の語を足したあとで、エンジンが位置を決めた候補をその位置へ戻す
         let mut list = super::repin(list, pins);
         if let Some(dict) = self.user_dict() {
-            list = dict.apply(reading, list);
+            list = dict.apply(reading, list, self.lexicon.as_deref());
         }
         if rerank {
             list = self.rerank_learned(reading, list);
         }
+        if let Some(pinned) = self.pinned.as_mut() {
+            list = pinned.apply(reading, list);
+        }
         if let Some(hidden) = self.hidden.as_mut() {
             list = hidden.filter(reading, list);
+        }
+        let commands = self.command_candidates(reading);
+        if !commands.is_empty() {
+            list.retain(|c| !commands.contains(c));
+            let at = list.len().min(1);
+            list.splice(at..at, commands);
         }
         // what Backspace left of the conversion shown stays first
         if let Some((_, text, _)) = self.comp.kept.as_ref().filter(|(r, _, _)| r == reading) {

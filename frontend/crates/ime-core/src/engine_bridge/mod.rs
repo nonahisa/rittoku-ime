@@ -27,6 +27,7 @@
 //! Japanese; the rewrite comes first in the open list once it is in.
 
 mod async_jobs;
+mod commands;
 mod handlers;
 mod live_cache;
 mod ranking;
@@ -41,6 +42,7 @@ pub use rittoku::*;
 // rittoku: 再変換
 mod reconvert;
 pub use reconvert::{MenuRequest, ReadingFrom, RECONVERT_MAX_CHARS, RECONVERT_MENU};
+mod uncertain;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -51,10 +53,11 @@ use crate::char_forms::Form;
 use crate::composing_text::ComposingText;
 use crate::engine_client::EngineClient;
 use crate::learning::Learning;
-use crate::rerank_client::RerankClient;
 use crate::rewrite_client::RewriteClient;
 
 pub use ranking::order_candidates;
+pub use state::LIVE_SETTLE;
+pub use uncertain::SegmentCheck;
 
 use state::{
     BridgeConfig, CompositionState, ContextState, FormShown, Phase, UserDictSource, CONTEXT_WINDOW,
@@ -104,6 +107,10 @@ pub enum Action {
         lines: crate::sakiyomi::Lookahead,
         selected: Option<usize>,
     },
+    MarkUncertain {
+        text: String,
+        ranges: Vec<(usize, usize)>,
+    },
 }
 
 impl Action {
@@ -132,6 +139,7 @@ impl Action {
             Action::ShowLookahead { lines, selected } => {
                 format!("ShowLookahead({}, selected {selected:?})", lines.0.len())
             }
+            Action::MarkUncertain { ranges, .. } => format!("MarkUncertain({})", ranges.len()),
         }
     }
 
@@ -172,8 +180,7 @@ pub enum KeyKind {
     /// Tab / Shift+Tab: open the candidates, then step through them.
     Tab,
     ShiftTab,
-    /// Shift+Space: Space, but a full-width space when nothing is composed
-    /// (the other width than `full_width_space` gives).
+    /// Shift+Space: Space, but a full-width space when nothing is composed.
     ShiftSpace,
     /// Ctrl+Delete while converting: forget or hide the candidate selected.
     ForgetCandidate,
@@ -195,27 +202,31 @@ pub struct EngineBridge {
     req_counter: AtomicU64,
     /// Results older than this belong to a previous composition.
     result_floor: u64,
+    /// The engine's round trip lately (ms, a moving average of its results';
+    /// 0 before one): `settle_live` waits only for an engine that answers
+    /// within the wait (a phone's may take longer a conversion).
+    live_rtt_ms: f64,
     /// Conversion backend. `None` in hosts where the engine daemon failed
     /// to spawn — live conversion then degrades to a raw-hiragana preedit.
     client: Option<Box<dyn EngineClient>>,
-    /// The reranker; `None` when reranking is off.
-    reranker: Option<Box<dyn RerankClient>>,
     /// The rewriter; `None` when rewriting is off.
     rewriter: Option<Box<dyn RewriteClient>>,
-    /// The character n-gram table and its bigram and trigram weights
-    /// (`[ngram]`); `None` when off.
-    ngram: Option<(Arc<crate::char_ngram::CharNgram>, f32, f32)>,
     /// The reading lexicon (`[lexicon]`): off without a file.
     lexicon: Option<Arc<crate::lexicon::Lexicon>>,
+    // rittoku: 手を止めたあとに見せた下線（確定のとき、直したかを数える。rittoku.rs）
+    shown_marks: Option<rittoku::ShownMarks>,
     /// `None`: `[frontend] symbol_dictionary = false`.
     symbol_dict: Option<Arc<crate::symbol_dict::SymbolDict>>,
     /// The user dictionary.
     user_dict: UserDictSource,
+    external_fixed: Option<Arc<crate::external_dict::ExternalDicts>>,
     /// Learned candidate choices; `None` when learning is off.
     // rittoku: 作品・アプリごとに分けた学習（learning/rittoku.rs の Learnings）
     learning: Option<crate::learning::Learnings>,
     /// Candidates hidden with Ctrl+Delete.
     hidden: Option<crate::hidden::Hidden>,
+    pinned: Option<crate::pinned::Pinned>,
+    saves_settings: bool,
     /// Prediction from the commits (`predict`).
     predictor: Option<std::cell::RefCell<crate::predict::Predictor>>,
     // rittoku: Rittoku IME で足した欄（0.3.1 で元の欄が comp・cfg へ分かれたので、手元の欄はここにまとめて置く）
@@ -236,6 +247,9 @@ pub struct EngineBridge {
     english_punctuation: bool,
     /// rittoku: 再変換の元の字と、確定した字と読みの組（reconvert.rs）
     reconv: reconvert::Reconv,
+    analyses: std::cell::RefCell<
+        HashMap<crate::engine_client::AnalyzeRequest, Vec<crate::engine_client::Word>>,
+    >,
 }
 
 impl EngineBridge {
@@ -255,17 +269,21 @@ impl EngineBridge {
             cfg: BridgeConfig::from_frontend(frontend),
             req_counter: AtomicU64::new(0),
             result_floor: 1,
+            live_rtt_ms: 0.0,
             client,
-            reranker: None,
+            analyses: Default::default(),
             rewriter: None,
-            ngram: None,
             lexicon: None,
+            shown_marks: None,
             symbol_dict: frontend
                 .symbol_dictionary
                 .then(|| crate::symbol_dict::shared(frontend.symbol_dictionary_file.as_deref())),
             user_dict: UserDictSource::None,
+            external_fixed: None,
             learning: None,
             hidden: None,
+            pinned: None,
+            saves_settings: false,
             predictor: None,
             reorder: None,
             reorder_sent: 0,
@@ -321,22 +339,6 @@ impl EngineBridge {
 
     fn next_req_id(&self) -> u64 {
         self.req_counter.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    /// Rerank the conversions with `reranker` (an LM), as `cfg` says.
-    pub fn set_reranker(
-        &mut self,
-        reranker: Option<Box<dyn RerankClient>>,
-        cfg: &crate::config::RerankCfg,
-    ) {
-        self.reranker = reranker;
-        self.cfg.rerank_cfg = cfg.clone();
-        self.comp.rerank = None;
-    }
-
-    /// A reranker whose backend is still up.
-    pub fn has_reranker(&self) -> bool {
-        self.reranker.as_ref().is_some_and(|r| r.is_alive())
     }
 
     /// Rewrite with `rewriter` in rewrite mode (`None`: off, and the mode
@@ -400,15 +402,19 @@ impl EngineBridge {
     /// The conversions of what is typed, for a suggestion window beside a
     /// kana preedit: the typing phase's candidates when they are for the
     /// whole reading. Empty otherwise, and with live conversion on: no
-    /// window comes up while typing, the predictions open with Tab only
-    /// (user 2026-10-23).
+    /// window comes up while typing, the predictions open with Tab only.
     pub fn suggestions(&self) -> Vec<String> {
         match &self.phase {
             Phase::Composing { candidates }
                 if !self.cfg.live_conversion
                     && !candidates.is_empty()
                     && self.composing.cursor_at_end()
-                    && self.comp.list_reading == self.composing.live_reading() =>
+                    && self.comp.list_reading == self.composing.live_reading()
+                    // the reading typed so far is the one converted (not
+                    // げんだいぶんめいお and a pending k, read
+                    // げんだいぶんめいOK: one clicked opened that list and
+                    // took its candidate at the same place)
+                    && !self.composing.reads_otherwise_when_done() =>
             {
                 candidates.clone()
             }
@@ -481,13 +487,81 @@ impl EngineBridge {
         self.hidden = hidden;
     }
 
+    pub fn set_pinned(&mut self, pinned: Option<crate::pinned::Pinned>) {
+        self.pinned = pinned;
+    }
+
+    pub fn pinned_indices(&self) -> Vec<usize> {
+        let (Some(pinned), Some(reading)) = (self.pinned.as_ref(), self.list_reading_shown())
+        else {
+            return Vec::new();
+        };
+        if self.comp.prediction.is_some() {
+            return Vec::new();
+        }
+        let Some(first) = pinned.first_of(&reading) else {
+            return Vec::new();
+        };
+        let list = match &self.phase {
+            Phase::Converting { seg: Some(s), .. } => &s.segs[s.focus].cands,
+            Phase::Converting { candidates, .. } => candidates,
+            _ => return Vec::new(),
+        };
+        list.iter().position(|c| c == first).into_iter().collect()
+    }
+
     pub fn is_active(&self) -> bool {
         !matches!(self.phase, Phase::Empty)
     }
 
-    /// An engine client whose backend is still up: false after the daemon
-    /// exited (killed by an install, crashed), so that the frontend starts
-    /// a new one instead of dispatching to it forever.
+    pub(super) fn analysis(
+        &self,
+        text: &str,
+        reading: &str,
+    ) -> Option<Vec<crate::engine_client::Word>> {
+        let request = crate::engine_client::AnalyzeRequest {
+            text: text.to_string(),
+            context: self.ctx.context.clone(),
+            reading: (!reading.is_empty()).then(|| reading.to_string()),
+        };
+        if let Some(words) = self.analyses.borrow().get(&request) {
+            return Some(words.clone());
+        }
+        let words = self
+            .client
+            .as_ref()?
+            .analyze(std::slice::from_ref(&request), state::ANALYSIS_WAIT)?
+            .pop()?;
+        let mut cache = self.analyses.borrow_mut();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(request, words.clone());
+        Some(words)
+    }
+
+    pub(super) fn aligned(&self, reading: &str, text: &str) -> Option<crate::alignment::Aligned> {
+        let given = self
+            .comp
+            .kept
+            .as_ref()
+            .filter(|(r, t, _)| r == reading && t == text)
+            .map(|(_, _, s)| s.clone())
+            .or_else(|| {
+                (self.comp.list_reading == reading)
+                    .then(|| self.comp.list_starts.get(text).cloned())
+                    .flatten()
+            });
+        let words = self.analysis(text, reading);
+        crate::alignment::align(
+            reading,
+            text,
+            given.as_deref(),
+            words.as_deref(),
+            self.lexicon.as_deref(),
+        )
+    }
+
     pub fn has_client(&self) -> bool {
         self.client.as_ref().is_some_and(|c| c.is_alive())
     }
@@ -495,9 +569,6 @@ impl EngineBridge {
     pub fn reset_preserving_client(&mut self, frontend: &crate::config::FrontendCfg) {
         let counter = self.req_counter.load(Ordering::Relaxed);
         let client = self.client.take();
-        let reranker = self.reranker.take();
-        let rerank_cfg = self.cfg.rerank_cfg.clone();
-        let ngram = self.ngram.take();
         let rewriter = self.rewriter.take();
         let rewrite_mode = self.cfg.rewrite_mode;
         let (page_size, digit_select, live) = (
@@ -512,29 +583,11 @@ impl EngineBridge {
         self.req_counter.store(counter, Ordering::Relaxed);
         self.invalidate_engine_results();
         self.set_candidate_paging(page_size, digit_select);
-        self.set_reranker(reranker, &rerank_cfg);
-        self.ngram = ngram;
         self.rewriter = rewriter;
         self.cfg.rewrite_mode = rewrite_mode && self.rewriter.is_some();
         if frontend.live_conversion.is_none() {
             self.cfg.live_conversion = live;
         }
-    }
-
-    /// New rerank settings for the reranker already running.
-    pub fn set_rerank_config(&mut self, cfg: &crate::config::RerankCfg) {
-        self.cfg.rerank_cfg = cfg.clone();
-    }
-
-    /// Reorder the engine's candidates by character n-gram scores as
-    /// `[ngram]` says (off without a table, or when it does not load).
-    pub fn set_ngram(&mut self, cfg: &crate::config::NgramCfg) {
-        self.ngram = cfg
-            .table
-            .as_deref()
-            .filter(|p| !p.is_empty())
-            .and_then(crate::char_ngram::shared)
-            .map(|t| (t, cfg.bigram_weight, cfg.trigram_weight));
     }
 
     /// Score the engine's candidates by the reading lexicon as `[lexicon]`
@@ -556,6 +609,37 @@ impl EngineBridge {
             UserDictSource::Fixed(d) => Some(d.clone()),
             UserDictSource::File => crate::user_dict::shared(),
         }
+    }
+
+    fn external_dict(&self) -> Option<Arc<crate::external_dict::ExternalDicts>> {
+        if self.ctx.private_field {
+            return None;
+        }
+        self.external_fixed
+            .clone()
+            .or_else(|| crate::external_dict::shared(&self.cfg.external))
+    }
+
+    fn is_external_word(&self, reading: &str, text: &str) -> bool {
+        self.comp
+            .external_shown
+            .contains(&(reading.to_string(), text.to_string()))
+            || self.external_dict().is_some_and(|d| d.has(reading, text))
+    }
+
+    fn list_reading_shown(&self) -> Option<String> {
+        match &self.phase {
+            Phase::Converting { seg: Some(s), .. } => Some(s.reading_of(s.focus)),
+            Phase::Converting { .. } if !self.comp.list_reading.is_empty() => {
+                Some(self.comp.list_reading.clone())
+            }
+            Phase::Converting { .. } => Some(self.composing.full_reading()),
+            _ => None,
+        }
+    }
+
+    pub fn set_external_dict(&mut self, dict: Option<crate::external_dict::ExternalDicts>) {
+        self.external_fixed = dict.map(Arc::new);
     }
 
     /// Use the user dictionary file of the config directory
@@ -622,6 +706,28 @@ impl EngineBridge {
         self.ctx.raw_context.clear();
         self.ctx.context.clear();
         self.composing.set_before(&self.ctx.context);
+        // rittoku: 欄が替わったかもしれないので、縦書きの見分けも測り直す
+        self.ctx.vertical = None;
+    }
+
+    /// rittoku: 打っている欄が縦書きか（None：まだ分からない）。フロントエンドが、変換中の字の画面の形で見分けて渡す
+    pub fn vertical_hint(&self) -> Option<bool> {
+        self.ctx.vertical
+    }
+
+    /// rittoku: 変換中に見せている字の数（書く向きの見立てで、1字のうちは決めないために使う）
+    pub fn shown_chars(&self) -> usize {
+        self.live_preedit().chars().count()
+    }
+
+    pub fn set_vertical_hint(&mut self, vertical: Option<bool>) {
+        self.ctx.vertical = vertical;
+    }
+
+    /// rittoku: 記号の隣の漢数字を数字にするか（設定が入で、縦書きと分かっていない欄。分からないときは横として入。
+    ///）
+    pub(super) fn symbol_digits(&self) -> bool {
+        self.cfg.symbol_digits && self.ctx.vertical != Some(true)
     }
 
     /// The text before the caret as the app holds it, read as a composition
@@ -697,7 +803,9 @@ impl EngineBridge {
             | KeyKind::Exclaim
             | KeyKind::Question
             | KeyKind::Punctuation(_) => true,
-            KeyKind::Space => self.is_active() || self.cfg.full_width_space,
+            // rittoku: 何も打っていないときは、全角の空白を打つ側の Space だけを取る（full_width_space。元は消した）
+            // コマンドの名前を素通ししている間（passing）は半角のままアプリへ（handle_space と同じ見分け）
+            KeyKind::Space => self.is_active() || (self.cfg.full_width_space && !self.ctx.passing),
             KeyKind::ShiftSpace => self.is_active() || !self.cfg.full_width_space,
             KeyKind::Backspace
             | KeyKind::Enter
@@ -723,20 +831,28 @@ impl EngineBridge {
     /// Predictions for what is typed: commits whose reading starts with it
     /// (`predict`), up to `PREDICTIONS`.
     pub fn predictions(&self) -> Vec<crate::predict::Prediction> {
-        let Some(p) = self.predictor.as_ref() else {
-            return Vec::new();
-        };
         if !matches!(self.phase, Phase::Composing { .. })
             || !self.composing.cursor_at_end()
             || self.ctx.private_field
         {
             return Vec::new();
         }
-        p.borrow_mut().complete(
-            &self.composing.live_reading(),
-            &self.ctx.last_commit,
-            PREDICTIONS,
-        )
+        let reading = self.composing.live_reading();
+        let mut out = self.predictor.as_ref().map_or_else(Vec::new, |p| {
+            p.borrow_mut()
+                .complete(&reading, &self.ctx.last_commit, PREDICTIONS)
+        });
+        if let Some(d) = self.external_dict() {
+            for (reading, surface) in d.completions(&reading, PREDICTIONS) {
+                if out.len() >= PREDICTIONS {
+                    break;
+                }
+                if !out.iter().any(|p| p.surface == surface) {
+                    out.push(crate::predict::Prediction { reading, surface });
+                }
+            }
+        }
+        out
     }
 
     /// Predict from the commits of the config directory when `[frontend]
@@ -749,20 +865,29 @@ impl EngineBridge {
         });
     }
 
-    /// How long until the deferred preedit is shown anyway (`tick`), if one
-    /// waits: the frontend sets a timer.
+    /// How long until `tick` has something to do, if anything waits: the
+    /// list the preview went without (at once: the frontend's timer runs it
+    /// once no key waits), or the deferred preedit, shown anyway at its
+    /// deadline. The frontend sets a timer.
     pub fn deferred_for(&self) -> Option<Duration> {
+        if self.comp.unfinished.is_some() {
+            return Some(Duration::ZERO);
+        }
+        // rittoku: 並べ直し・先読みの時計と、元の端を見せる時計・迷う区切りの下線の時計の早いほう
         let now = Instant::now();
-        let d = self.comp.deferred.as_ref().map(|d| d.until);
         let r = self.reorder.as_ref().map(|r| r.until);
         let s = self.saki.as_ref().map(|s| s.until);
         let show = self.saki_show_at.filter(|_| self.saki_ready.is_some());
-        d.into_iter()
-            .chain(r)
+        let mine = r
+            .into_iter()
             .chain(s)
             .chain(show)
             .min()
-            .map(|t| t.saturating_duration_since(now))
+            .map(|t| t.saturating_duration_since(now));
+        [mine, self.end_reveal_for(), self.uncertain_for()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Predict from `predictor` (`None`: no prediction).

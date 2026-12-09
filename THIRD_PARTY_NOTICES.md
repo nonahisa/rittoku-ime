@@ -8,10 +8,11 @@ Rittoku IME のソースそのものの許諾は [LICENSE](LICENSE)（MIT）で�
 | もの | 入り方 | 許諾 |
 |---|---|---|
 | setsuna-ime（画面の側・設定のアプリ・シムの元。エンジンの土台の crate） | Rittoku IME の部品に組み込み | MIT（Copyright (c) 2026 esehehelp。全文は下） |
-| karukan-tsf・Mozc・Mozkey・azooKey・Unicode CLDR・vibrato ほか（setsuna-ime が使っているもの） | setsuna-ime と同じ | 元の setsuna-ime の THIRD_PARTY_NOTICES のとおり（下に写した） |
+| karukan-tsf・Mozc・Mozkey（ローマ字表の一式を含む）・azooKey・Unicode CLDR・vibrato ほか（setsuna-ime が使っているもの） | setsuna-ime と同じ | 元の setsuna-ime の THIRD_PARTY_NOTICES のとおり（下に写した） |
 | 英日混在のモデルのデータ（mixed） | インストーラーに同梱 | Open Data Commons Attribution License（ODC-By）v1.0（下の Mixed input model data） |
 | カタカナ英語の表（JMdict から作ったもの） | インストーラーに同梱（data\カタカナ英語.json） | CC BY-SA 4.0。JMdict（Electronic Dictionary Research and Development Group、http://www.edrdg.org/）から作った。この表はこのファイルと同じ CC BY-SA 4.0 で使えます |
 | 新字と旧字の組 | エンジンに組み込み | 常用漢字表（平成22年内閣告示第2号）から作った。告示は著作権の目的とならない |
+| 字の音訓と学年の表 | エンジンに組み込み | 常用漢字表（平成22年内閣告示第2号）の字・旧字・音・訓と、学年別漢字配当表（小学校学習指導要領 平成29年告示）の学年から作った。告示は著作権の目的とならない |
 | 同音語の組・方言・ジャンル用語の表 | インストーラーに同梱（data） | Rittoku IME のもの（MIT） |
 | Diphylleia-v1.0-flash（変換のモデル） | 入れるときに Hugging Face（esehe/Diphylleia-v1.0-flash）から取る。同梱しない | Apache-2.0 |
 | Nandina-v1.0-tiny（読みの直し役） | 入れるときに Hugging Face（esehe/Nandina-v1.0-tiny）から取る。同梱しない | Apache-2.0 |
@@ -46,6 +47,8 @@ SOFTWARE.
 ```
 
 ## 元の setsuna-ime の THIRD_PARTY_NOTICES（写し）
+
+元の setsuna-ime の main `11365a6`（2026-12-03）の THIRD_PARTY_NOTICES.md の写し（見出しの深さだけ替えた）。
 
 ## karukan-tsf
 
@@ -92,7 +95,9 @@ scopes (`crates/tsf`, as Mozc's `win32/tip`), Ctrl+Delete on a candidate
 dictionary's text format and parts of speech (`crates/ime-core/src/user_dict.rs`).
 `crates/ime-core/data/emoji.tsv` is Mozc's emoji and emoticon data
 (`src/data/emoji/emoji_data.tsv`, `src/data/emoticon/emoticon.tsv`), its
-hiragana readings only.
+hiragana readings only. Part of the names of `crates/ime-core/data/names.tsv`
+(those spelled with the letters typed) are Mozkey's English spelling presets
+(`src/config/english_preset_catalog.inc`).
 
 ```
 Copyright 2010-2018, Google Inc.
@@ -173,6 +178,92 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 
+SOFTWARE.
+```
+
+### Romaji table presets of Mozkey
+
+`crates/ime-core/data/romaji/simplified_azik.tsv`, `shingetsu.tsv`, `seoto.tsv`
+and `seoto_plus.tsv` are the romaji table presets Mozkey carries
+(<https://github.com/koyasi777/mozkey>, `src/gui/config_dialog/roman_table_presets`,
+v1.2.0), unchanged.
+
+Simplified-AZIK (`simplified_azik.tsv`), under the MIT License:
+
+```
+MIT License
+
+Copyright (c) 2022 tawara
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+新月配列 / Shingetsu (`shingetsu.tsv`), under the MIT License:
+
+```
+MIT License
+
+Copyright (c) 2026 nagamine-git
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+せおと配列 / Seoto and Seoto Plus (`seoto.tsv`, `seoto_plus.tsv`), under the MIT
+License, with the BSD 3-Clause notice of Google Inc. above (Mozc):
+
+```
+MIT License
+
+Copyright (c) 2026 koyasi777
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 

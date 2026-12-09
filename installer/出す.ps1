@@ -84,7 +84,25 @@ $card = [ordered]@{ product = "rittoku-ime"; version = $Version; date = (Get-Dat
 $cardPath = Join-Path $Out "update.json"
 $json = $card | ConvertTo-Json -Depth 5
 [IO.File]::WriteAllText($cardPath, $json, (New-Object Text.UTF8Encoding $false))
-$cardSha = (Get-FileHash -LiteralPath $cardPath -Algorithm SHA256).Hash.ToLower()
+# 札の形の検査（統合の 。Discord のボットの validateManifest と同じ決まり）。書いたファイルを読み直して見る。
+# ボットが 0.9.0-beta.5 の札を「形が決まりと違う」と言ったのは、札ではなく、ボットがベータの版の形を知らなかったため（ボットの側で直した）
+$raw = [IO.File]::ReadAllText($cardPath, [Text.Encoding]::UTF8)
+$c = $raw | ConvertFrom-Json
+$verRe = '^\d+(?:\.\d+){1,3}(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$'
+$bad = @()
+if ([IO.File]::ReadAllBytes($cardPath)[0] -ne 0x7B) { $bad += "頭が { でない（BOM など）" }
+if ($c.product -ne "rittoku-ime") { $bad += "product" }
+if (-not ($c.version -is [string] -and $c.version -match $verRe)) { $bad += "version" }
+if (-not ($c.date -is [string] -and $c.date -match '^\d{4}-\d{2}-\d{2}$')) { $bad += "date" }
+if ($raw -notmatch '"summary":\s*\[') { $bad += "summary が配列でない" }
+if (@($c.summary | Where-Object { -not ($_ -is [string]) -or -not $_.Trim() }).Count) { $bad += "summary に空の行" }
+if ($raw -notmatch '"assets":\s*\[') { $bad += "assets が配列でない" }
+foreach ($a in @($c.assets)) {
+  if (-not ($a.platform -and $a.name -and $a.url -and ($a.sha256 -match '^[0-9a-f]{64}$') -and ($a.bytes -is [int] -or $a.bytes -is [long]))) { $bad += "assets の項目：$($a.name)" }
+}
+if ($raw -notmatch '"minimumFrom":\s*(null|"[^"]+")') { $bad += "minimumFrom" }
+if ($bad.Count) { Say "更新の札の形が決まりと違います：$($bad -join '・')"; exit 1 }
+$cardSha =(Get-FileHash -LiteralPath $cardPath -Algorithm SHA256).Hash.ToLower()
 $note = Join-Path $Out "Releaseノートの末尾.txt"
 [IO.File]::WriteAllText($note, "SHA-256：$cardSha`n", (New-Object Text.UTF8Encoding $false))
 Say "更新の札：$cardPath"

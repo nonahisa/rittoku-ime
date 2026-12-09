@@ -15,8 +15,6 @@ use windows::Win32::Foundation::HMODULE;
 /// registered in this DLL's place: `setsuna_tsf_reg::IME`).
 #[cfg(target_os = "windows")]
 pub const CLSID_SETSUNA_TEXT_SERVICE: GUID = setsuna_tsf_reg::IME.clsid;
-#[cfg(target_os = "windows")]
-pub const GUID_SETSUNA_PROFILE: GUID = setsuna_tsf_reg::IME.profile;
 
 /// Preedit input display attribute (dotted underline).
 /// `{849A1339-948F-4836-96EB-7E87FFBE2051}`
@@ -29,6 +27,10 @@ pub const GUID_DISPLAY_ATTRIBUTE_INPUT: GUID =
 #[cfg(target_os = "windows")]
 pub const GUID_DISPLAY_ATTRIBUTE_CONVERTED: GUID =
     GUID::from_u128(0x21cc_c3c2_35de_4f7f_984d_e1ca_1b29_2d46);
+
+#[cfg(target_os = "windows")]
+pub const GUID_DISPLAY_ATTRIBUTE_UNCERTAIN: GUID =
+    GUID::from_u128(0x9020_4e76_3198_4179_a13c_ae01_d542_7054);
 
 /// PreservedKey GUID of the keys that turn the IME on or off
 /// (`[frontend] toggle_keys`: Hankaku/Zenkaku by default).
@@ -83,6 +85,9 @@ pub const WM_APP_CONVERT_DONE: u32 = 0x8000 + 1;
 /// clicked. `wparam` carries its index in the list.
 #[cfg(target_os = "windows")]
 pub const WM_APP_CANDIDATE_CLICK: u32 = 0x8000 + 2;
+
+#[cfg(target_os = "windows")]
+pub const WM_APP_CANDIDATE_PIN: u32 = 0x8000 + 9;
 
 /// Posted to the same window when the taskbar's mode item is clicked: turn
 /// the IME on or off.

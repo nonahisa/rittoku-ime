@@ -38,6 +38,10 @@ pub trait SakiyomiClient {
     /// 打ったとき（エンジンの答えのたび、先読みを入れているときだけ）に呼ぶ。係が起きていなければ起こし、モデルを温める
     /// （作者の選び B、母艦経由：係はそのアプリで初めて打ったときに起こす。起きていれば何もしない）
     fn wake(&self) {}
+    /// 六徳 IME：打っている間（候補の窓が無いとき）も先読みの小窓を出すか（先読みの設定の while_typing。既定は入）
+    fn while_typing(&self) -> bool {
+        false
+    }
 }
 
 /// 係の exe の名前（エンジンと同じフォルダーに置く）
@@ -77,6 +81,14 @@ pub fn read_settings(p: &std::path::Path) -> Option<Duration> {
         return None;
     }
     Some(Duration::from_millis(v["wait_ms"].as_u64().unwrap_or(1200).max(300)))
+}
+
+/// 六徳 IME：先読みの設定の「打っている間も小窓を出す」（while_typing。無ければ入）
+pub fn read_while_typing(p: &std::path::Path) -> bool {
+    std::fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s.trim_start_matches('\u{feff}')).ok())
+        .is_none_or(|v| v["while_typing"].as_bool() != Some(false))
 }
 
 /// 係の答えの1行から、続きの文のある答え
@@ -251,6 +263,11 @@ impl SakiyomiClient for SakiyomiChild {
                 w
             }
         }
+    }
+
+    fn while_typing(&self) -> bool {
+        // 答えを出す時だけ読む（打つたびには読まない）
+        read_while_typing(&self.settings)
     }
 
     fn dispatch(&self, req_id: u64, before: &str, reading: &str) {

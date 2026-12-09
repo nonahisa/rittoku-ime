@@ -11,7 +11,8 @@ fn the_about_card_names_where_the_parts_come_from() {
         "setsuna-ime（MIT）を元に、小説を書く人向けに作った IME",
         "MIT、github.com/esehehelp/setsuna-ime",
         // 公開の準備：いまの中身（0.3.1 の作り・Diphylleia・Nandina）に合わせ、作者の文章で学習した zenz の行は外した
-        "setsuna-ime 0.3.1",
+        // 元の main 11365a6、12-06 に 5117a11 を取り込んだ
+        "setsuna-ime の main 5117a11",
         "Diphylleia-v1.0-flash・Nandina-v1.0-tiny（Apache-2.0",
         "setsuna-ime-dict（CC BY-SA 4.0",
         "JMdict（EDRDG）から作った表。CC BY-SA 4.0",
@@ -138,7 +139,7 @@ fn lookahead_settings_round_trip_and_default_off() {
     let d = std::env::temp_dir().join(format!("rittoku-saki-settings-{}", std::process::id()));
     let p = d.join("先読み.json");
     let r = saki_in(&p, "saki_load", &json!({}));
-    assert_eq!(r, json!({"type": "saki", "enabled": false, "model": "gemma4:e4b", "lines": 3, "wait_ms": 1200, "mode": "lines", "words": 5, "status": null}), "無ければ既定（切・文の形）");
+    assert_eq!(r, json!({"type": "saki", "enabled": false, "model": "gemma4:e4b", "lines": 3, "wait_ms": 1200, "mode": "lines", "words": 5, "while_typing": true, "status": null}), "無ければ既定（切・文の形・打っている間も小窓を出す）");
     std::fs::create_dir_all(&d).unwrap();
     std::fs::write(&p, r#"{"enabled":false,"host":"localhost","model":"x"}"#).unwrap();
     let r = saki_in(&p, "saki_save", &json!({"enabled": true, "model": " qwen3:8b ", "lines": 9, "wait_ms": 10}));
@@ -157,5 +158,26 @@ fn lookahead_settings_round_trip_and_default_off() {
     assert_eq!(r["mode"], "lines");
     let saved: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
     assert_eq!((saved["mode"].clone(), saved["host"].clone()), (json!("lines"), json!("localhost")));
+    // 打っている間の小窓（で既定は入）：切を送ったときだけ切、送られなければ入
+    let r = saki_in(&p, "saki_save", &json!({"enabled": true, "model": "x", "lines": 2, "wait_ms": 800, "while_typing": false}));
+    assert_eq!(r["while_typing"], false);
+    let r = saki_in(&p, "saki_save", &json!({"enabled": true, "model": "x", "lines": 2, "wait_ms": 800}));
+    assert_eq!(r["while_typing"], true);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// ［辞書］のページに「字を探す」欄があり、画面が頼みを送り、答えを描く
+#[test]
+fn the_dictionary_page_has_the_kanji_search() {
+    let i = INDEX.find("<section class=\"page\" data-page=\"dict\">").expect("辞書のページ");
+    let j = i + INDEX[i..].find("</section>").expect("辞書のページの終わり");
+    let dict = &INDEX[i..j];
+    for want in ["<h2>字を探す</h2>", "id=\"kanji_yomi\"", "id=\"kanji_min\"", "id=\"kanji_max\"", "id=\"kanji_go\"", "id=\"kanji_rows\""] {
+        assert!(dict.contains(want), "{want}");
+    }
+    assert!(INDEX.contains("type: \"kanji\""));
+    assert!(INDEX.contains("msg.type === \"kanji\""));
+    // 本物の設定を読まないよう、Page を通さずに答えの作りを呼ぶ
+    let r = setsuna_settings::kanji::answer(&json!({"type": "kanji", "yomi": "いき", "max_grade": 1}));
+    assert!(r["rows"].as_array().unwrap().iter().any(|x| x["char"] == "生"));
 }

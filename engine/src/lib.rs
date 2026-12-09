@@ -10,6 +10,8 @@
 pub mod compat;
 pub mod convert;
 pub mod data;
+/// 音訓と学年から字を探す
+pub mod kanji;
 pub mod link;
 pub mod paths;
 /// エンジンのパイプの受け口（元の setsuna_pipe::server を手元で包み直し、サンドボックスの客の確定の知らせを止める）
@@ -109,7 +111,9 @@ impl Base {
         init_ort(ort_dylib);
         let manifest = CtcNatManifest::load(aster_manifest)
             .with_context(|| format!("Aster の manifest {}", aster_manifest.display()))?;
-        let session = EngineSession::from_manifest_with_corrector(&manifest, knobs, corrector, corrector_threshold)?;
+        // 元の 0.3.2（55bea78）から、変換の設定（beam の幅など）は manifest の値だけ。殻が渡した値（knobs）は使わない
+        let _ = knobs;
+        let session = EngineSession::from_manifest_with_corrector(&manifest, corrector, corrector_threshold)?;
         let analyzer = match analyzer_manifest {
             Some(p) => Some(Analyzer::from_manifest_path(p).with_context(|| format!("解析器 {}", p.display()))?),
             None => None,
@@ -126,7 +130,7 @@ impl Base {
     pub fn candidates_more(&mut self, reading: &str, context: &str, continue_beam: usize) -> Result<Vec<Candidate>> {
         if reading.is_empty() {
             self.last_corrected = None;
-            return Ok(vec![Candidate { text: String::new(), score: 0.0, source: CandidateSource::Fallback, reading_pos: vec![], parts: None }]);
+            return Ok(vec![Candidate { text: String::new(), score: 0.0, source: CandidateSource::Fallback, reading_pos: vec![] }]);
         }
         let set = self.session.convert(ConversionRequest { context, reading, continue_beam })?;
         self.last_corrected = set.correction.as_ref().filter(|x| x.changed).map(|x| x.reading.clone());
@@ -137,7 +141,6 @@ impl Base {
                 score: 0.0,
                 source: CandidateSource::Fallback,
                 reading_pos: setsuna_engine::candidate::identity_pos(reading),
-                parts: None,
             });
         }
         if self.session.config.beam_width <= 1 && continue_beam == 0 {
@@ -149,6 +152,11 @@ impl Base {
     /// 解析器の語をそのまま（setsuna-engine の analyze の返事と同じ形）。
     pub fn tokens(&self, text: &str) -> Option<Vec<setsuna_analyzer::Token>> {
         self.analyzer.as_ref().map(|a| a.analyze(text))
+    }
+
+    /// 前の文（`context`）と打った読み（`reading`）を添えた解析（元の 5117a11 の analyze_in。前の文は語に含めない）
+    pub fn tokens_in(&self, context: &str, text: &str, reading: Option<&str>) -> Option<Vec<setsuna_analyzer::Token>> {
+        self.analyzer.as_ref().map(|a| a.analyze_in(context, text, reading))
     }
 
     /// 語に切って読みを付ける（試しの画面の analyze と同じ形。読みの無い語は表記をひらがなにしたもの）。

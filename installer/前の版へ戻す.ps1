@@ -52,6 +52,12 @@ $changed = Install-Parts -From $prev -Root $Root -Parts @($parts | Where-Object 
 Set-Content -LiteralPath (Join-Path $Root "版.txt") -Value $to -Encoding UTF8
 Set-Content -LiteralPath (Join-Path $UserRoot "版.txt") -Value $to -Encoding UTF8
 Set-Content -LiteralPath (Join-Path $Root "部品.txt") -Value $parts -Encoding UTF8
+# 入れる前の設定（丸ごと）があれば置き直す。いまの設定は、戻したあとの「前の版」に残す（もう一度戻すと元へ戻る）
+if (Test-Path -LiteralPath (Join-Path $prev "設定の控え\一覧.json")) {
+  $null = Save-ConfigCopies -Roaming $Roaming -To $swap
+  $nr = Restore-ConfigCopies -Roaming $Roaming -From $prev
+  if ($nr -gt 0) { Say "設定（$nr 個）を、$now を入れる前のものへ戻しました（$now を入れたあとに変えた設定は、$to では元のままです）" }
+}
 if ($prevCfg) {
   Write-ModelConfig -Roaming $Roaming -Values $prevCfg; Say "設定のモデルの道を前の版のものへ戻しました"
   # 管理者のアプリが読む一覧も、戻した道へ（最初の設定の値）

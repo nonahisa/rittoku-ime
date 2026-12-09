@@ -211,6 +211,47 @@ function Write-ModelConfig([string]$Roaming, $Values) {
   }
 }
 
+# 設定（config.toml）の丸ごとの控え（元の setsuna-ime の main を取り込んだ版は、新しい鍵を設定に書く。
+# 前の版はその鍵を知らないと設定を丸ごと読めず、既定に落ちてモデルの道も無くなる。前の版へ戻すときは、入れる前の設定を置き直す）。
+# $To の下に 設定の控え\<番号>.toml と 設定の控え\一覧.json（名前・元の道・控えのファイル）を書く。前の控えは消す
+function Save-ConfigCopies([string]$Roaming, [string]$To) {
+  $dir = Join-Path $To "設定の控え"
+  if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+  New-Item -ItemType Directory -Force $dir | Out-Null
+  $list = @()
+  $i = 0
+  foreach ($c in Get-ConfigFiles -Roaming $Roaming) {
+    $i++
+    $file = "$i.toml"
+    Copy-Item -LiteralPath $c.Path (Join-Path $dir $file) -Force
+    $list += [ordered]@{ name = $c.Name; path = $c.Path; file = $file }
+  }
+  [IO.File]::WriteAllText((Join-Path $dir "一覧.json"), (ConvertTo-Json -InputObject @($list) -Depth 3), (New-Object Text.UTF8Encoding $false))
+  $i
+}
+
+# Save-ConfigCopies の控えを元の道へ置き直す。置き直した数を返す（控えが無ければ 0）。
+# 元の道が -Roaming の親の下（%APPDATA% と、Store 版のアプリの写しのある %LOCALAPPDATA%\Packages の親）にあるときだけ置き直す。
+# 試しでは -Roaming が一時のフォルダーなので、本物の置き場へは書かない
+function Restore-ConfigCopies([string]$Roaming, [string]$From) {
+  $dir = Join-Path $From "設定の控え"
+  $idx = Join-Path $dir "一覧.json"
+  if (-not (Test-Path -LiteralPath $idx)) { return 0 }
+  $base = Split-Path -Parent ([IO.Path]::GetFullPath($Roaming))
+  $n = 0
+  foreach ($e in @(Get-Content -LiteralPath $idx -Raw -Encoding UTF8 | ConvertFrom-Json)) {
+    $src = Join-Path $dir $e.file
+    if (-not (Test-Path -LiteralPath $src)) { continue }
+    $dest = [IO.Path]::GetFullPath($e.path)
+    if (-not $dest.StartsWith($base, [StringComparison]::OrdinalIgnoreCase)) { continue }
+    $parent = Split-Path -Parent $dest
+    if (-not (Test-Path -LiteralPath $parent)) { continue }
+    Copy-Item -LiteralPath $src $dest -Force
+    $n++
+  }
+  $n
+}
+
 # 部品の一覧.json の config（models からの道）を、置き場の道にして返す。一覧に config が無ければ $null
 function Get-ListModelConfig([string]$List, [string]$Root) {
   if (-not (Test-Path -LiteralPath $List)) { return $null }

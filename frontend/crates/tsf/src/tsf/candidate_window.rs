@@ -9,7 +9,7 @@
 //! click on a candidate calls the window's `on_select`.
 
 use crate::placement::Rect;
-use setsuna_core::config::{CandidateWindowCfg, Config};
+use setsuna_core::config::CandidateWindowCfg;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -31,11 +31,7 @@ const LABEL_GAP: i32 = 6;
 const NOTE_GAP: i32 = 16;
 const MIN_WIDTH: i32 = 180;
 
-/// Candidates per page (`[ui.candidate_window] page_size`, 1-10: the digit
-/// keys pick them).
-pub(crate) fn page_size(cfg: &Config) -> usize {
-    (cfg.ui.candidate_window.page_size as usize).clamp(1, 10)
-}
+pub(crate) const FONT_FACE: &str = "Meiryo UI";
 
 /// The colors a theme draws with.
 #[derive(Clone, Copy)]
@@ -51,8 +47,8 @@ pub(crate) struct Palette {
     pub hl_text: COLORREF,
     /// オリジナルIME：「もしかして」の行の字（橙。選んだ行は hl_text のまま）
     pub typo: COLORREF,
-    /// The strip along the top, left to right; none for `classic`.
-    pub accent: Option<[COLORREF; 3]>,
+    /// The strip along the top, left to right.
+    pub accent: [COLORREF; 3],
 }
 
 fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -81,7 +77,7 @@ pub(crate) fn dark_apps() -> bool {
 
 pub(crate) fn palette(cfg: &CandidateWindowCfg) -> Palette {
     // amber (the old highlight) through coral to violet, as fcitx5's themes
-    let accent = Some([rgb(255, 176, 59), rgb(255, 112, 102), rgb(171, 120, 255)]);
+    let accent = [rgb(255, 176, 59), rgb(255, 112, 102), rgb(171, 120, 255)];
     let theme = match cfg.theme.as_str() {
         "auto" if dark_apps() => "setsuna-dark",
         "auto" => "setsuna",
@@ -101,22 +97,6 @@ pub(crate) fn palette(cfg: &CandidateWindowCfg) -> Palette {
             typo: rgb(255, 160, 64),
             accent,
         },
-        "classic" => {
-            let c = |s: &str| COLORREF(Config::parse_color(s));
-            Palette {
-                panel_top: c(&cfg.bg_color),
-                panel_bottom: c(&cfg.bg_color),
-                border: c(&cfg.border_color),
-                text: rgb(0, 0, 0),
-                muted: c(&cfg.footer_color),
-                hl_top: c(&cfg.highlight_color),
-                hl_bottom: c(&cfg.highlight_color),
-                hl_border: c(&cfg.highlight_color),
-                hl_text: c(&cfg.highlight_text_color),
-                typo: rgb(0xd0, 0x5a, 0x00),
-                accent: None,
-            }
-        }
         _ => Palette {
             panel_top: rgb(255, 255, 255),
             panel_bottom: rgb(246, 243, 255),
@@ -145,6 +125,8 @@ struct RenderData {
     lookahead: Vec<String>,
     /// 六徳 IME：Tab で移った先読みの行（None：選んでいない）
     look_sel: Option<usize>,
+    /// 六徳 IME：一覧の無い、先読みの行だけの小窓（打っている間）
+    look_alone: bool,
     /// Suggestions while typing (live conversion off: the conversions of
     /// the kana shown): none highlighted.
     suggest: bool,
@@ -157,6 +139,9 @@ struct RenderData {
     /// The window's settings: `auto` resolves its palette at each show.
     cfg: CandidateWindowCfg,
     on_select: Option<Box<dyn Fn(usize)>>,
+    on_pin: Option<Box<dyn Fn(usize)>>,
+    /// 元の右クリックの固定（「固」）の行
+    pins: Vec<usize>,
     /// Laid out by `show` (device pixels).
     layout: Layout,
 }
@@ -187,7 +172,7 @@ impl CandidateWindow {
         register_class();
         let hwnd = create_window();
         if hwnd.0 as usize != 0 {
-            let mut face: Vec<u16> = cfg.font_face.encode_utf16().collect();
+            let mut face: Vec<u16> = FONT_FACE.encode_utf16().collect();
             face.push(0);
             let data = Box::new(RenderData {
                 candidates: Vec::new(),
@@ -196,6 +181,7 @@ impl CandidateWindow {
                 status: String::new(),
                 lookahead: Vec::new(),
                 look_sel: None,
+                look_alone: false,
                 suggest: false,
                 selected: 0,
                 page_size: page_size.max(1),
@@ -205,6 +191,8 @@ impl CandidateWindow {
                 palette: palette(cfg),
                 cfg: cfg.clone(),
                 on_select: None,
+                on_pin: None,
+                pins: Vec::new(),
                 layout: Layout::default(),
             });
             unsafe {
@@ -241,9 +229,22 @@ impl CandidateWindow {
         }
     }
 
+    pub fn set_on_pin(&mut self, f: Box<dyn Fn(usize)>) {
+        if let Some(d) = self.data() {
+            d.on_pin = Some(f);
+        }
+    }
+
+    pub fn set_pins(&mut self, pins: &[usize]) {
+        if let Some(d) = self.data() {
+            d.pins = pins.to_vec();
+        }
+    }
+
     pub fn show(&mut self, candidates: &[String], selected: usize) {
         if let Some(d) = self.data() {
             d.suggest = false;
+            d.look_alone = false;
             d.lookahead.clear();
         }
         self.render(candidates, selected);
@@ -254,8 +255,10 @@ impl CandidateWindow {
     pub fn show_suggestions(&mut self, list: &[String]) {
         if let Some(d) = self.data() {
             d.suggest = true;
+            d.look_alone = false;
             d.status.clear();
             d.marks.clear();
+            d.pins.clear();
             d.lookahead.clear();
         }
         self.render(list, 0);
@@ -275,7 +278,17 @@ impl CandidateWindow {
         }
         let radius = d.cfg.corner_radius.min(24) as i32;
         d.candidates = candidates.to_vec();
-        d.notes = notes_for(candidates, &d.marks);
+        // rittoku: 右の欄は「もしかして」か字の形（notes_for）。元の固定の行は頭に「固」
+        let pins = d.pins.clone();
+        d.notes = notes_for(candidates, &d.marks)
+            .into_iter()
+            .enumerate()
+            .map(|(i, note)| match (pins.contains(&i), note.is_empty()) {
+                (true, true) => "固".to_string(),
+                (true, false) => format!("固 {note}"),
+                (false, _) => note,
+            })
+            .collect();
         d.selected = selected.min(candidates.len().saturating_sub(1));
         d.layout = unsafe { layout(hwnd, d) };
         let Layout { width, height, .. } = d.layout;
@@ -330,6 +343,7 @@ impl CandidateWindow {
     pub fn hide(&mut self) {
         if let Some(d) = self.data() {
             d.lookahead.clear();
+            d.look_alone = false;
         }
         if self.hwnd.0 as usize == 0 {
             return;
@@ -481,6 +495,10 @@ fn heading(d: &RenderData) -> String {
     if d.suggest {
         return "予測候補  Tab で選択".to_string();
     }
+    // 六徳 IME：先読みの行だけの小窓
+    if d.look_alone {
+        return "先読み  Tab で選択・Enter で入力".to_string();
+    }
     let mut h = format!("[{}/{}]", d.selected + 1, d.candidates.len());
     if !d.status.is_empty() {
         h.push_str("  ");
@@ -529,13 +547,10 @@ unsafe fn layout(hwnd: HWND, d: &RenderData) -> Layout {
             .max(pad_x + heading_w + pad_x)
             .max(pad_x + look_w + pad_x)
             .max(sc(MIN_WIDTH, s));
-        let accent = if d.palette.accent.is_some() {
-            sc(ACCENT, s)
-        } else {
-            0
-        };
+        let accent = sc(ACCENT, s);
         let rows_top = accent + sc(PAD_TOP, s) + stm.tmHeight + sc(4, s);
-        let rows_end = rows_top + d.page_size as i32 * row_h;
+        // 六徳 IME：先読みの行だけの小窓には一覧の行を取らない
+        let rows_end = if d.look_alone { rows_top } else { rows_top + d.page_size as i32 * row_h };
         // 六徳 IME：先読みの行は、一覧の下に細い線を引いて、その下に小さい字で
         let look_h = if d.lookahead.is_empty() { 0 } else { stm.tmHeight + sc(4, s) };
         let look_top = if d.lookahead.is_empty() { 0 } else { rows_end + sc(8, s) };
@@ -579,7 +594,7 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
         WM_ERASEBKGND => LRESULT(1),
         // a click picks a candidate without taking the focus from the app
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_LBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
             let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RenderData;
             if let Some(d) = unsafe { ptr.as_ref() } {
@@ -588,7 +603,12 @@ unsafe fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -
                     let row = ((y - l.rows_top) / l.row_h) as usize;
                     let index = d.selected / d.page_size * d.page_size + row;
                     if row < d.page_size && index < d.candidates.len() {
-                        if let Some(f) = &d.on_select {
+                        let f = if msg == WM_LBUTTONDOWN {
+                            &d.on_select
+                        } else {
+                            &d.on_pin
+                        };
+                        if let Some(f) = f {
                             f(index);
                         }
                     }
@@ -694,7 +714,8 @@ unsafe fn render(hdc: HDC, d: &RenderData) {
             p.panel_bottom,
             true,
         );
-        if let Some([a, b, c]) = p.accent {
+        {
+            let [a, b, c] = p.accent;
             let h = sc(ACCENT, s);
             let mid = l.width / 2;
             gradient(
@@ -731,11 +752,11 @@ unsafe fn render(hdc: HDC, d: &RenderData) {
         let _ = SetBkMode(hdc, TRANSPARENT);
         let (big, small) = fonts(d, s);
         let pad_x = sc(PAD_X, s);
-        let accent = if p.accent.is_some() { sc(ACCENT, s) } else { 0 };
+        let accent = sc(ACCENT, s);
 
         // where the selection is, as fcitx5's aux line
         let old = SelectObject(hdc, small);
-        if !d.candidates.is_empty() {
+        if !d.candidates.is_empty() || d.look_alone {
             draw_text(hdc, &heading(d), pad_x, accent + sc(PAD_TOP, s), p.muted);
         }
 
@@ -874,7 +895,7 @@ mod tests {
     fn render_preview() {
         let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local");
         std::fs::create_dir_all(&out).unwrap();
-        for theme in ["setsuna", "setsuna-dark", "classic"] {
+        for theme in ["setsuna", "setsuna-dark"] {
             let cfg = CandidateWindowCfg {
                 theme: theme.into(),
                 ..Default::default()
@@ -909,6 +930,18 @@ mod tests {
             // 六徳 IME：Tab で2本目へ移った形
             d.look_sel = Some(1);
             unsafe { save_bmp(d, &out.join(format!("candidate-window-{theme}-lookahead-picked.bmp"))) };
+            d.look_sel = None;
+            // 六徳 IME：打っている間の、先読みの行だけの小窓
+            d.candidates.clear();
+            d.notes.clear();
+            d.marks.clear();
+            d.look_alone = true;
+            d.selected = 0;
+            d.layout = unsafe { layout(hwnd, d) };
+            unsafe { save_bmp(d, &out.join(format!("candidate-window-{theme}-lookahead-alone.bmp"))) };
+            d.look_sel = Some(0);
+            unsafe { save_bmp(d, &out.join(format!("candidate-window-{theme}-lookahead-alone-picked.bmp"))) };
+            d.look_alone = false;
             d.look_sel = None;
         }
     }

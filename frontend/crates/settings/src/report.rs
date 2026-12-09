@@ -1256,7 +1256,8 @@ fn environment(doc: &mut Doc, id: &str, places: &Places) {
     let switches: [(&'static str, bool); 7] = [
         ("先読み", saki),
         ("読みの直し役", corrector),
-        ("並べ直し", cfg.rerank.manifest.is_some()),
+        // 元の 11365a6 で並べ直し（LM 再ランク）が消えたので、代わりに新しく入った迷う区切りの下線の入り切りを書く
+        ("下線", cfg.frontend.mark_uncertain),
         ("ライブ変換", cfg.frontend.live_conversion.unwrap_or(false)),
         ("書き直し", cfg.rewriter.enabled),
         ("学習", cfg.learning.enabled),

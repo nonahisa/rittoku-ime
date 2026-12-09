@@ -45,9 +45,6 @@ pub struct EngineResult {
     pub engine_ms: Option<f64>,
     /// From dispatch to the result arriving, queueing included.
     pub round_trip_ms: f64,
-    /// The model's output frame by frame, as the engine sent it, when asked
-    /// for (`EngineCfg::emit_frames`).
-    pub frames: Option<serde_json::Value>,
 }
 
 /// A word of the engine's analysis of a text (`--analyzer`).
@@ -72,6 +69,24 @@ pub struct Word {
     /// The analysis's cost from the text's start through this word.
     #[serde(default)]
     pub cost: i32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize)]
+pub struct AnalyzeRequest {
+    pub text: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub context: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reading: Option<String>,
+}
+
+impl AnalyzeRequest {
+    pub fn of(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            ..Self::default()
+        }
+    }
 }
 
 /// Backend the `EngineBridge` dispatches conversions to.
@@ -120,7 +135,11 @@ pub trait EngineClient {
     /// The engine's analysis of each of `texts`, waiting at most `timeout`
     /// (it goes before any queued conversion). `None` when the engine has
     /// no analyzer, is not ready, or does not answer in time.
-    fn analyze(&self, texts: &[String], timeout: std::time::Duration) -> Option<Vec<Vec<Word>>> {
+    fn analyze(
+        &self,
+        texts: &[AnalyzeRequest],
+        timeout: std::time::Duration,
+    ) -> Option<Vec<Vec<Word>>> {
         let _ = (texts, timeout);
         None
     }

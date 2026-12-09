@@ -23,9 +23,11 @@ pub struct ActionEditSession {
     composition_sink: ITfCompositionSink,
     atom_input: u32,
     atom_converted: u32,
+    atom_uncertain: u32,
     /// Where the caret goes in a typing preedit, as a char offset; `None`
     /// for the end.
     caret: Option<usize>,
+    preedit_attrs: Rc<Cell<bool>>,
     /// Set when the session panicked (the composition is then ended where
     /// it stood): the caller drops what the engine was composing too.
     pub(crate) panicked: Rc<Cell<bool>>,
@@ -47,9 +49,9 @@ impl ActionEditSession {
         actions: Vec<Action>,
         composition: Rc<RefCell<Option<ITfComposition>>>,
         composition_sink: ITfCompositionSink,
-        atom_input: u32,
-        atom_converted: u32,
+        (atom_input, atom_converted, atom_uncertain): (u32, u32, u32),
         caret: Option<usize>,
+        preedit_attrs: Rc<Cell<bool>>,
     ) -> Self {
         Self {
             context,
@@ -58,7 +60,9 @@ impl ActionEditSession {
             composition_sink,
             atom_input,
             atom_converted,
+            atom_uncertain,
             caret,
+            preedit_attrs,
             panicked: Rc::new(Cell::new(false)),
             pair_caret: Rc::new(RefCell::new(None)),
             pair_arrows: Rc::new(Cell::new(None)),
@@ -99,6 +103,11 @@ impl ActionEditSession {
                 }
                 Action::UpdateSegments { segments, focus } => {
                     self.update_segments(ec, segments, *focus)?
+                }
+                Action::MarkUncertain { text, ranges } => {
+                    if let Err(e) = self.mark_uncertain(ec, text, ranges) {
+                        setsuna_core::diagnostics::log(format!("mark uncertain failed: {e:?}"));
+                    }
                 }
                 Action::Commit { text } => self.commit_text(ec, text)?,
                 Action::EndComposition => self.discard_composition(ec)?,
@@ -147,6 +156,7 @@ impl ActionEditSession {
     }
 
     fn end_composition(&self, ec: u32) -> Result<()> {
+        self.preedit_attrs.set(false);
         let Ok(mut comp) = self.composition.try_borrow_mut() else {
             return Ok(());
         };
@@ -186,20 +196,55 @@ impl ActionEditSession {
         if let Some(ref composition) = *comp {
             unsafe {
                 let range = composition.GetRange()?;
-                let wide: Vec<u16> = text.encode_utf16().collect();
-                range.SetText(ec, 0, &wide)?;
-
-                // Apply display attribute (dotted underline) across the full
-                // composition range so the user can see what is still in IME
-                // composition vs already-committed document text. Non-fatal
-                // if the property lookup fails — the composition just goes
-                // un-styled.
-                if self.atom_input != 0 {
-                    let _ = self.apply_display_attribute(ec, &range, self.atom_input);
+                let was: Vec<char> = String::from_utf16_lossy(&range_text(ec, &range)?)
+                    .chars()
+                    .collect();
+                let now: Vec<char> = text.chars().collect();
+                let part = if self.preedit_attrs.get() {
+                    changed_span(&was, &now)
+                } else {
+                    Some((0, was.len(), now.len()))
+                };
+                match part {
+                    None => {}
+                    Some((0, old_end, new_end)) if old_end == was.len() && new_end == now.len() => {
+                        let wide: Vec<u16> = text.encode_utf16().collect();
+                        range.SetText(ec, 0, &wide)?;
+                        if self.atom_input != 0 {
+                            let _ = self.apply_display_attribute(ec, &range, self.atom_input);
+                        }
+                    }
+                    Some((start, old_end, new_end)) => {
+                        let span = composition.GetRange()?;
+                        let mut moved = 0i32;
+                        span.Collapse(ec, TF_ANCHOR_START)?;
+                        span.ShiftEnd(
+                            ec,
+                            utf16_len(&was[..old_end]),
+                            &mut moved,
+                            core::ptr::null(),
+                        )?;
+                        span.ShiftStart(
+                            ec,
+                            utf16_len(&was[..start]),
+                            &mut moved,
+                            core::ptr::null(),
+                        )?;
+                        let wide: Vec<u16> = now[start..new_end]
+                            .iter()
+                            .collect::<String>()
+                            .encode_utf16()
+                            .collect();
+                        span.SetText(ec, 0, &wide)?;
+                        if self.atom_input != 0 {
+                            let _ = self.apply_display_attribute(ec, &span, self.atom_input);
+                        }
+                    }
                 }
+                self.preedit_attrs.set(true);
 
                 // Put the caret at the end of the composition.
-                let caret_range = range.Clone()?;
+                let caret_range = composition.GetRange()?;
                 caret_range.Collapse(ec, TF_ANCHOR_END)?;
                 self.select(ec, caret_range)?;
             }
@@ -244,7 +289,9 @@ impl ActionEditSession {
     /// Show segment editing: the whole preedit as input text, the focused
     /// segment as converted text.
     fn update_segments(&self, ec: u32, segments: &[String], focus: usize) -> Result<()> {
+        self.preedit_attrs.set(false);
         self.update_preedit(ec, &segments.concat())?;
+        self.preedit_attrs.set(false);
         if self.atom_converted == 0 {
             return Ok(());
         }
@@ -262,6 +309,41 @@ impl ActionEditSession {
                 focused.Collapse(ec, TF_ANCHOR_START)?;
                 focused.ShiftEnd(ec, len as i32, &mut moved, core::ptr::null())?;
                 let _ = self.apply_display_attribute(ec, &focused, self.atom_converted);
+            }
+        }
+        Ok(())
+    }
+
+    fn mark_uncertain(&self, ec: u32, text: &str, ranges: &[(usize, usize)]) -> Result<()> {
+        if self.atom_uncertain == 0 {
+            return Ok(());
+        }
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let comp = self.composition.borrow();
+        let Some(ref composition) = *comp else {
+            return Ok(());
+        };
+        let utf16 = |chars: usize| -> i32 {
+            text.chars().take(chars).map(char::len_utf16).sum::<usize>() as i32
+        };
+        unsafe {
+            let whole = composition.GetRange()?;
+            let mut buf = vec![0u16; wide.len() + 1];
+            let mut got = 0u32;
+            whole.GetText(ec, 0, &mut buf, &mut got)?;
+            if buf[..got as usize] != wide[..] {
+                return Ok(());
+            }
+            if self.preedit_attrs.get() && self.atom_input != 0 {
+                let _ = self.apply_display_attribute(ec, &whole, self.atom_input);
+            }
+            for &(a, b) in ranges {
+                let r = composition.GetRange()?;
+                let mut moved = 0i32;
+                r.Collapse(ec, TF_ANCHOR_START)?;
+                r.ShiftEnd(ec, utf16(b), &mut moved, core::ptr::null())?;
+                r.ShiftStart(ec, utf16(a), &mut moved, core::ptr::null())?;
+                let _ = self.apply_display_attribute(ec, &r, self.atom_uncertain);
             }
         }
         Ok(())
@@ -459,6 +541,71 @@ pub(crate) fn end_composition(
     let hr =
         unsafe { context.RequestEditSession(client_id, &session, TF_ES_SYNC | TF_ES_READWRITE) };
     setsuna_core::diagnostics::log(format!("composition ended after a panic: {hr:?}"));
+}
+
+unsafe fn range_text(ec: u32, range: &ITfRange) -> Result<Vec<u16>> {
+    let rest = unsafe { range.Clone()? };
+    let mut out = Vec::new();
+    loop {
+        let mut buf = [0u16; 256];
+        let mut got = 0u32;
+        unsafe { rest.GetText(ec, TF_TF_MOVESTART, &mut buf, &mut got)? };
+        out.extend_from_slice(&buf[..got as usize]);
+        if (got as usize) < buf.len() {
+            return Ok(out);
+        }
+    }
+}
+
+fn utf16_len(chars: &[char]) -> i32 {
+    chars.iter().map(|c| c.len_utf16()).sum::<usize>() as i32
+}
+
+fn changed_span(was: &[char], now: &[char]) -> Option<(usize, usize, usize)> {
+    if was == now {
+        return None;
+    }
+    let mut start = was.iter().zip(now).take_while(|(a, b)| a == b).count();
+    let room = was.len().min(now.len()) - start;
+    let mut same_end = was
+        .iter()
+        .rev()
+        .zip(now.iter().rev())
+        .take(room)
+        .take_while(|(a, b)| a == b)
+        .count();
+    if start + same_end == was.len() {
+        if start > 0 {
+            start -= 1;
+        } else if same_end > 0 {
+            same_end -= 1;
+        } else {
+            return Some((0, was.len(), now.len()));
+        }
+    }
+    Some((start, was.len() - same_end, now.len() - same_end))
+}
+
+// rittoku: Rittoku の試しの mod tests（上）と名前が重なるので、元の試しの mod の名前を替えた
+#[cfg(test)]
+mod span_tests {
+    use super::changed_span;
+
+    fn span(a: &str, b: &str) -> Option<(usize, usize, usize)> {
+        let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+        changed_span(&a, &b)
+    }
+
+    #[test]
+    fn only_what_changed_is_replaced_and_never_nothing_of_the_old() {
+        assert_eq!(span("会社の", "会社の"), None);
+        assert_eq!(span("会社の思慮", "会社の資料"), Some((3, 5, 5)));
+        assert_eq!(span("会社のし", "会社のしr"), Some((3, 4, 5)));
+        assert_eq!(span("会社のしr", "会社のし"), Some((4, 5, 4)));
+        assert_eq!(span("かい", "会社"), Some((0, 2, 2)));
+        assert_eq!(span("", "か"), Some((0, 0, 1)));
+        assert_eq!(span("の", "会社の"), Some((0, 1, 3)));
+    }
 }
 
 // rittoku: Rittoku IME で足した項目は rittoku.rs（構造の整理 2.1）

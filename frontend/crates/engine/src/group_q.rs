@@ -11,14 +11,9 @@
 //! Each row of `x` is quantized to u8 (asymmetric, `moe_op::quantize_row`: x ~= sx (q - zx)), and
 //!     y = sx * ( sum_g [ s_g acc_g - s_g z_g A_g ] - zx * T ),  T = sum_g s_g (C_g - g z_g)
 //! with acc_g = sum_i q_i c_i, A_g = sum_i q_i, C_g = sum_i c_i over the group (sum_i sx (q_i - zx) s_g (c_i - z_g)
-//! expanded). With AVX-512 VNNI one kernel keeps each group's integer sums of a tile of 6 rows x 64 outputs in
-//! registers, by u8 x i8 dot products of four on the codes unpacked to a byte each when the session loads (the file
-//! keeps the nibbles), and at the group's end turns them to float and scales them into the output's running sums (a
-//! multiply and an add each: no fused multiply-add since 2026-11-19, which AVX alone lacks); the AVX-VNNI, AVX2 and AVX
-//! kernels and the plain Rust do the same arithmetic in the same order, so every path gives the same bits. (The first
-//! version called the experts' int4 GEMM once a group and
-//! scaled its sums from memory: the 4M's 43 Linears 0.47 ms slower than ONNX Runtime's dynamic int8 MatMuls on a
-//! conversion; ONNX Runtime 1.28's MatMulNBits 1.9 ms slower.)
+//! expanded). AVX-512 VNNI tiles of up to six rows keep their integer sums in registers. Paired nibbles
+//! expand directly to two full vectors with no lane shuffles. Each group updates the running float sums
+//! with separate multiply and add operations, in the same order on every path (no fused multiply-add).
 
 // the x86 kernels and what only they read are unused elsewhere
 #![cfg_attr(
@@ -26,7 +21,9 @@
     allow(dead_code, unused_imports, unused_mut, unused_variables)
 )]
 
-use crate::moe_op::{add_routed, gelu, quantize_row, route};
+#[cfg(test)]
+use crate::moe_op::quantize_row;
+use crate::moe_op::{add_routed, gelu, quantize_row_scalar, route, span};
 
 /// A `GroupMoe` on the experts' nibble codes `w1` (E, d / g, f, g / 2) and `w2` (E, f / g, d, g / 2) with their
 /// scales and zero points (E, out, in / g) and biases (each expert's codes copied: `GroupWeights::in_place`).
@@ -112,16 +109,103 @@ pub(crate) struct GroupMoeScratch {
     xq: Vec<u8>,
     xs: Vec<(f32, i32)>,
     xa: Vec<f32>,
-    /// an expert's frames' of them
+    out: Vec<f32>,
+    expert: ExpertRunScratch,
+}
+
+/// Private working buffers for one worker running experts.
+#[derive(Default)]
+pub(crate) struct ExpertRunScratch {
+    /// The expert's gathered inputs.
     gq: Vec<u8>,
     gxs: Vec<(f32, i32)>,
     ga: Vec<f32>,
     h: Vec<f32>,
-    out: Vec<f32>,
     lin: GroupScratch,
 }
 
 impl GroupMoe {
+    pub(crate) fn num_experts(&self) -> usize {
+        self.e
+    }
+    pub(crate) fn d(&self) -> usize {
+        self.d
+    }
+    pub(crate) fn f(&self) -> usize {
+        self.f
+    }
+    pub(crate) fn g(&self) -> usize {
+        self.experts[0].0.g()
+    }
+
+    pub(crate) fn route_rows(&self, x: &[f32], rows: &mut Vec<Vec<(usize, f32)>>) {
+        route(x, &self.router, self.num_experts(), self.d(), self.k, rows);
+    }
+
+    /// Unweighted outputs, in routed-list order. Weights and quantized inputs are shared;
+    /// each caller supplies its own output and scratch. Accumulate in expert order for identical bits.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_expert(
+        &self,
+        ex: usize,
+        routed: &[(usize, f32)],
+        xq: &[u8],
+        xs: &[(f32, i32)],
+        xa: &[f32],
+        out: &mut Vec<f32>,
+        scratch: &mut ExpertRunScratch,
+    ) {
+        let (l1, l2) = &self.experts[ex];
+        let (d, m) = (self.d(), routed.len());
+        out.resize(span(m, d), 0.0);
+        if m == 0 {
+            return;
+        }
+        self.expert_l1(ex, l1, routed, xq, xs, xa, scratch);
+        let ExpertRunScratch { h, lin, .. } = scratch;
+        l2.gelu_and_quantize_rows(h, &mut lin.q, &mut lin.xs, &mut lin.a);
+        l2.codes_with(
+            &lin.q,
+            &lin.a,
+            &lin.xs,
+            m,
+            out,
+            Some(&self.b2[ex * d..(ex + 1) * d]),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn expert_l1(
+        &self,
+        ex: usize,
+        l1: &GroupWeights,
+        routed: &[(usize, f32)],
+        xq: &[u8],
+        xs: &[(f32, i32)],
+        xa: &[f32],
+        s: &mut ExpertRunScratch,
+    ) {
+        let (d, f, m) = (self.d(), self.f(), routed.len());
+        let groups = d / self.g();
+        s.gq.clear();
+        s.gxs.clear();
+        s.ga.clear();
+        for &(r, _) in routed {
+            s.gq.extend_from_slice(&xq[r * d..(r + 1) * d]);
+            s.gxs.push(xs[r]);
+            s.ga.extend_from_slice(&xa[r * groups..(r + 1) * groups]);
+        }
+        s.h.resize(span(m, f), 0.0);
+        l1.codes_with(
+            &s.gq,
+            &s.ga,
+            &s.gxs,
+            m,
+            &mut s.h,
+            Some(&self.b1[ex * f..(ex + 1) * f]),
+        );
+    }
+
     pub(crate) fn forward(&self, x: &[f32], y: &mut [f32], s: &mut GroupMoeScratch) {
         // the layer's own code (routing, quantization, GELU, sums) compiled for the experts' kernel's level
         #[cfg(target_arch = "x86_64")]
@@ -153,141 +237,109 @@ impl GroupMoe {
         self.forward_body(x, y, s)
     }
 
-    #[inline(always)]
-    fn forward_body(&self, x: &[f32], y: &mut [f32], s: &mut GroupMoeScratch) {
-        let (d, f) = (self.d, self.f);
-        y.fill(0.0);
-        route(x, &self.router, self.e, d, self.k, &mut s.rows);
-        // every frame's row quantized once, as each first Linear quantizes its rows (5bdc190: each expert's rows
-        // quantized anew, a third of the experts' time with about 4 rows an expert)
-        let Some((l1_0, _)) = self.experts.first() else {
-            return;
-        };
-        l1_0.quantize_rows(x, &mut s.xq, &mut s.xs, &mut s.xa);
-        let groups = d / l1_0.g;
-        for (ex, (l1, l2)) in self.experts.iter().enumerate() {
-            let routed = &s.rows[ex];
-            if routed.is_empty() {
-                continue;
-            }
-            let m = routed.len();
-            s.gq.clear();
-            s.gxs.clear();
-            s.ga.clear();
-            for &(r, _) in routed {
-                s.gq.extend_from_slice(&s.xq[r * d..(r + 1) * d]);
-                s.gxs.push(s.xs[r]);
-                s.ga.extend_from_slice(&s.xa[r * groups..(r + 1) * groups]);
-            }
-            // the biases added by the kernels (the same additions as a pass after them)
-            s.h.resize(m * f, 0.0);
-            l1.codes_with(
-                &s.gq,
-                &s.ga,
-                &s.gxs,
-                m,
-                &mut s.h,
-                Some(&self.b1[ex * f..(ex + 1) * f]),
-            );
-            for hv in s.h.iter_mut() {
-                *hv = gelu(*hv);
-            }
-            s.out.resize(m * d, 0.0);
-            l2.forward_bias(
-                &s.h,
-                &mut s.out,
-                Some(&self.b2[ex * d..(ex + 1) * d]),
-                &mut s.lin,
-            );
-            add_routed(y, routed, &s.out, d);
-        }
-    }
-}
-
-#[cfg(test)]
-impl GroupMoe {
-    /// Research timing (`native_encoder`'s `time_the_encoder`): us a forward of `x` in the routing, the experts'
-    /// gathers and first Linears, their GELU, their second Linears and the weighted sums, over `reps` forwards.
-    pub(crate) fn time_parts(&self, x: &[f32], reps: usize) -> [f64; 5] {
+    /// Forward using pre-quantized inputs `(xq, xs, xa)` shared with the layer's dense FFN.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_quantized(
+        &self,
+        x: &[f32],
+        xq: &[u8],
+        xs: &[(f32, i32)],
+        xa: &[f32],
+        y: &mut [f32],
+        s: &mut GroupMoeScratch,
+    ) {
         #[cfg(target_arch = "x86_64")]
-        if self
-            .experts
-            .first()
-            .is_some_and(|(l1, _)| l1.path == Path::Vnni512)
-        {
-            // SAFETY: the CPU has the features (`detect`)
-            return unsafe { self.time_parts_avx512(x, reps) };
+        match self.experts.first().map(|(l1, _)| l1.path) {
+            Some(Path::Vnni512) => {
+                return unsafe { self.forward_quantized_avx512(x, xq, xs, xa, y, s) }
+            }
+            Some(Path::Vnni256 | Path::Avx2) => {
+                return unsafe { self.forward_quantized_avx2(x, xq, xs, xa, y, s) }
+            }
+            Some(Path::Avx) => return unsafe { self.forward_quantized_avx1(x, xq, xs, xa, y, s) },
+            _ => {}
         }
-        self.time_parts_body(x, reps)
+        self.forward_quantized_body(x, xq, xs, xa, y, s)
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma")]
-    unsafe fn time_parts_avx512(&self, x: &[f32], reps: usize) -> [f64; 5] {
-        self.time_parts_body(x, reps)
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn forward_quantized_avx512(
+        &self,
+        x: &[f32],
+        xq: &[u8],
+        xs: &[(f32, i32)],
+        xa: &[f32],
+        y: &mut [f32],
+        s: &mut GroupMoeScratch,
+    ) {
+        self.forward_quantized_body(x, xq, xs, xa, y, s)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn forward_quantized_avx2(
+        &self,
+        x: &[f32],
+        xq: &[u8],
+        xs: &[(f32, i32)],
+        xa: &[f32],
+        y: &mut [f32],
+        s: &mut GroupMoeScratch,
+    ) {
+        self.forward_quantized_body(x, xq, xs, xa, y, s)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx,ssse3,sse4.1")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn forward_quantized_avx1(
+        &self,
+        x: &[f32],
+        xq: &[u8],
+        xs: &[(f32, i32)],
+        xa: &[f32],
+        y: &mut [f32],
+        s: &mut GroupMoeScratch,
+    ) {
+        self.forward_quantized_body(x, xq, xs, xa, y, s)
     }
 
     #[inline(always)]
-    fn time_parts_body(&self, x: &[f32], reps: usize) -> [f64; 5] {
-        use std::time::Instant;
-        let (d, f) = (self.d, self.f);
-        let mut s = GroupMoeScratch::default();
-        let mut y = vec![0f32; x.len()];
-        let mut ns = [0u128; 5];
-        for _ in 0..reps {
-            let t0 = Instant::now();
-            y.fill(0.0);
-            route(x, &self.router, self.e, d, self.k, &mut s.rows);
-            let l1_0 = &self.experts[0].0;
-            l1_0.quantize_rows(x, &mut s.xq, &mut s.xs, &mut s.xa);
-            let groups = d / l1_0.g;
-            ns[0] += t0.elapsed().as_nanos();
-            for (ex, (l1, l2)) in self.experts.iter().enumerate() {
-                let routed = s.rows[ex].clone();
-                if routed.is_empty() {
-                    continue;
-                }
-                let m = routed.len();
-                let t0 = Instant::now();
-                s.gq.clear();
-                s.gxs.clear();
-                s.ga.clear();
-                for &(r, _) in &routed {
-                    s.gq.extend_from_slice(&s.xq[r * d..(r + 1) * d]);
-                    s.gxs.push(s.xs[r]);
-                    s.ga.extend_from_slice(&s.xa[r * groups..(r + 1) * groups]);
-                }
-                s.h.resize(m * f, 0.0);
-                l1.codes_with(
-                    &s.gq,
-                    &s.ga,
-                    &s.gxs,
-                    m,
-                    &mut s.h,
-                    Some(&self.b1[ex * f..(ex + 1) * f]),
-                );
-                let t1 = Instant::now();
-                for hv in s.h.iter_mut() {
-                    *hv = gelu(*hv);
-                }
-                let t2 = Instant::now();
-                s.out.resize(m * d, 0.0);
-                l2.forward_bias(
-                    &s.h,
-                    &mut s.out,
-                    Some(&self.b2[ex * d..(ex + 1) * d]),
-                    &mut s.lin,
-                );
-                let t3 = Instant::now();
-                add_routed(&mut y, &routed, &s.out, d);
-                let t4 = Instant::now();
-                ns[1] += (t1 - t0).as_nanos();
-                ns[2] += (t2 - t1).as_nanos();
-                ns[3] += (t3 - t2).as_nanos();
-                ns[4] += (t4 - t3).as_nanos();
+    fn forward_quantized_body(
+        &self,
+        x: &[f32],
+        xq: &[u8],
+        xs: &[(f32, i32)],
+        xa: &[f32],
+        y: &mut [f32],
+        s: &mut GroupMoeScratch,
+    ) {
+        y.fill(0.0);
+        self.route_rows(x, &mut s.rows);
+        for (ex, routed) in s.rows.iter().enumerate() {
+            if !routed.is_empty() {
+                self.forward_expert(ex, routed, xq, xs, xa, &mut s.out, &mut s.expert);
+                add_routed(y, routed, &s.out, self.d);
             }
         }
-        ns.map(|v| v as f64 / reps as f64 / 1000.0)
+    }
+
+    #[inline(always)]
+    fn forward_body(&self, x: &[f32], y: &mut [f32], s: &mut GroupMoeScratch) {
+        y.fill(0.0);
+        self.route_rows(x, &mut s.rows);
+        self.experts[0]
+            .0
+            .quantize_rows(x, &mut s.xq, &mut s.xs, &mut s.xa);
+        for (ex, routed) in s.rows.iter().enumerate() {
+            if !routed.is_empty() {
+                self.forward_expert(ex, routed, &s.xq, &s.xs, &s.xa, &mut s.out, &mut s.expert);
+                add_routed(y, routed, &s.out, self.d);
+            }
+        }
     }
 }
 
@@ -304,17 +356,86 @@ enum Path {
     Plain,
 }
 
-/// The codes in the layout the active execution path reads (never both unless tile mode 5 needs both).
+#[inline(always)]
+fn gelu_and_quantize(
+    h: &mut [f32],
+    q: &mut [u8],
+    xs: &mut [(f32, i32)],
+    a: &mut [f32],
+    k: usize,
+    g: usize,
+) {
+    for (r, hr) in h.chunks_exact_mut(k).enumerate() {
+        for v in hr.iter_mut() {
+            *v = gelu(*v);
+        }
+        let groups = k / g;
+        xs[r] =
+            GroupWeights::quantize_one(hr, &mut q[r * k..][..k], &mut a[r * groups..][..groups], g);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gelu_and_quantize_avx2(
+    h: &mut [f32],
+    q: &mut [u8],
+    xs: &mut [(f32, i32)],
+    a: &mut [f32],
+    k: usize,
+    g: usize,
+) {
+    gelu_and_quantize(h, q, xs, a, k, g);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn gelu_and_quantize_avx(
+    h: &mut [f32],
+    q: &mut [u8],
+    xs: &mut [(f32, i32)],
+    a: &mut [f32],
+    k: usize,
+    g: usize,
+) {
+    gelu_and_quantize(h, q, xs, a, k, g);
+}
+
 enum Codes {
-    /// Two 4-bit codes a byte (N * K / 2 bytes): default x86_64 (`TILE_MODE_DEFAULT = 6`) and `Path::Plain`.
     Packed(Vec<u8>),
-    /// One byte per code, 64-byte blocks (N * K bytes): ARMv8.2 UDOT (`Path::Dot`) and x86_64 tile modes 0..=4.
     Unpacked(Vec<i8>),
-    /// Both layouts: x86_64 tile mode 5 (packed for fewer than 6 rows, unpacked for 6 or more) and multi-mode tests.
-    Both { packed: Vec<u8>, unpacked: Vec<i8> },
+}
+
+fn paired(path: Path, g: usize) -> bool {
+    path == Path::Vnni512 && g % 8 == 0
 }
 
 impl Codes {
+    fn for_path(w: &[u8], path: Path, paired: bool) -> Self {
+        match path {
+            Path::Dot => Codes::Unpacked(Codes::unpack(w)),
+            _ => Codes::Packed(Codes::pack(w, paired)),
+        }
+    }
+
+    fn pack(w: &[u8], paired: bool) -> Vec<u8> {
+        if !paired {
+            return w.to_vec();
+        }
+        // Each pair is read by one ZMM load; don't split it across cache lines.
+        let mut packed = Vec::<u8>::with_capacity(w.len() + 63);
+        packed.resize(packed.as_ptr().align_offset(64), 0);
+        for p in w.chunks_exact(64) {
+            for i in 0..64 {
+                let shift = (i / 32) * 4;
+                let a = (p[i % 32] >> shift) & 0xf;
+                let b = (p[32 + i % 32] >> shift) & 0xf;
+                packed.push(a | (b << 4));
+            }
+        }
+        packed
+    }
+
     fn unpack(w: &[u8]) -> Vec<i8> {
         // each 32-byte block: the low nibbles are values 0-31, the high ones 32-63
         w.chunks(32)
@@ -329,15 +450,16 @@ impl Codes {
     #[inline(always)]
     fn packed(&self) -> &[u8] {
         match self {
-            Codes::Packed(p) | Codes::Both { packed: p, .. } => p,
+            Codes::Packed(p) => p,
             Codes::Unpacked(_) => panic!("packed codes requested on an unpacked-only weight"),
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     fn unpacked(&self) -> &[i8] {
         match self {
-            Codes::Unpacked(u) | Codes::Both { unpacked: u, .. } => u,
+            Codes::Unpacked(u) => u,
             Codes::Packed(_) => panic!("unpacked codes requested on a packed-only weight"),
         }
     }
@@ -349,6 +471,8 @@ pub(crate) struct GroupWeights {
     k: usize,
     g: usize,
     codes: Codes,
+    /// Packed nibbles hold two consecutive steps at each lane, not two halves of one step.
+    paired: bool,
     /// (K / g, N): s_g, and -s_g z_g
     scale: Vec<f32>,
     scale_zero: Vec<f32>,
@@ -364,7 +488,28 @@ pub(crate) struct GroupScratch {
     a: Vec<f32>,
 }
 
+#[derive(Clone, Copy)]
+struct Cols {
+    y: *mut f32,
+    stride: usize,
+    start: usize,
+    end: usize,
+}
+
 impl GroupWeights {
+    pub(crate) fn n(&self) -> usize {
+        self.n
+    }
+    pub(crate) fn k(&self) -> usize {
+        self.k
+    }
+    pub(crate) fn g(&self) -> usize {
+        self.g
+    }
+    pub(crate) fn blocks(&self) -> usize {
+        self.n / 16
+    }
+
     /// The weights of the codes `w` ((K / g) groups of (N, g) blocked codes, g / 2 bytes a row), copied into the
     /// layout the active path reads; `scales` and `zeros` (N, K / g).
     pub(crate) fn in_place(
@@ -375,7 +520,7 @@ impl GroupWeights {
         k: usize,
         g: usize,
     ) -> Result<Self, String> {
-        Self::in_place_for(w, scales, zeros, n, k, g, detect(), tile_mode())
+        Self::in_place_for(w, scales, zeros, n, k, g, detect())
     }
 
     fn in_place_for(
@@ -386,7 +531,6 @@ impl GroupWeights {
         k: usize,
         g: usize,
         path: Path,
-        mode: u8,
     ) -> Result<Self, String> {
         if n == 0 || k == 0 || n % 16 != 0 || g % 4 != 0 || g == 0 || k % g != 0 {
             return Err(format!(
@@ -403,23 +547,14 @@ impl GroupWeights {
                 zeros.len()
             ));
         }
-        let codes = match path {
-            Path::Plain => Codes::Packed(w.to_vec()),
-            Path::Dot => Codes::Unpacked(Codes::unpack(w)),
-            Path::Vnni512 | Path::Vnni256 | Path::Avx2 | Path::Avx => match mode {
-                6 => Codes::Packed(w.to_vec()),
-                5 => Codes::Both {
-                    packed: w.to_vec(),
-                    unpacked: Codes::unpack(w),
-                },
-                _ => Codes::Unpacked(Codes::unpack(w)),
-            },
-        };
+        let paired = paired(path, g);
+        let codes = Codes::for_path(w, path, paired);
         let mut weights = GroupWeights {
             n,
             k,
             g,
             codes,
+            paired,
             scale: vec![0f32; groups * n],
             scale_zero: vec![0f32; groups * n],
             t: vec![0f32; n],
@@ -439,11 +574,30 @@ impl GroupWeights {
         Ok(weights)
     }
 
+    #[inline(always)]
+    fn packed(&self) -> &[u8] {
+        let p = self.codes.packed();
+        if self.paired {
+            &p[p.as_ptr().align_offset(64)..]
+        } else {
+            p
+        }
+    }
+
     /// The code of output `o`, input `i` from whichever layout `self.codes` holds.
     fn code(&self, o: usize, i: usize) -> u8 {
         match &self.codes {
-            Codes::Packed(p) | Codes::Both { packed: p, .. } => {
-                Self::packed_code(p, self.n, self.g, o, i)
+            Codes::Packed(_) => {
+                let p = self.packed();
+                if self.paired {
+                    let (g, n) = (self.g, self.n);
+                    let (gi, ii) = (i / g, i % g);
+                    let pair = (o / 16) * (g / 8) + ii / 8;
+                    let v = (o % 16) * 4 + ii % 4;
+                    (p[gi * (n * g / 2) + pair * 64 + v] >> ((ii % 8) / 4 * 4)) & 0xf
+                } else {
+                    Self::packed_code(p, self.n, self.g, o, i)
+                }
             }
             Codes::Unpacked(u) => {
                 let (g, n) = (self.g, self.n);
@@ -525,27 +679,96 @@ impl GroupWeights {
         xs: &mut Vec<(f32, i32)>,
         a: &mut Vec<f32>,
     ) {
-        let (k, g) = (self.k, self.g);
-        let groups = k / g;
-        let rows = x.len() / k;
+        self.resize_quantized(x.len(), q, xs, a);
+        self.quantize_rows_into(x, q, xs, a);
+    }
+
+    fn resize_quantized(
+        &self,
+        len: usize,
+        q: &mut Vec<u8>,
+        xs: &mut Vec<(f32, i32)>,
+        a: &mut Vec<f32>,
+    ) {
+        let k = self.k();
+        let rows = len / k;
         q.resize(rows * k, 0);
-        xs.clear();
-        for r in 0..rows {
-            xs.push(quantize_row(
-                &x[r * k..(r + 1) * k],
-                &mut q[r * k..(r + 1) * k],
-            ));
+        xs.resize(rows, (0.0, 0));
+        a.resize(rows * (k / self.g()), 0.0);
+    }
+
+    /// Quantize into caller-owned row slices. No allocation or shared mutable scratch.
+    #[inline(always)]
+    pub(crate) fn quantize_rows_into(
+        &self,
+        x: &[f32],
+        q: &mut [u8],
+        xs: &mut [(f32, i32)],
+        a: &mut [f32],
+    ) {
+        let (k, g) = (self.k, self.g);
+        let rows = x.len() / k;
+        let (q, xs, a) = (
+            &mut q[..rows * k],
+            &mut xs[..rows],
+            &mut a[..rows * (k / g)],
+        );
+        #[cfg(target_arch = "x86_64")]
+        if self.path == Path::Vnni512 {
+            return unsafe { x86::quantize_rows_avx512(x, q, xs, a, k, g) };
         }
-        a.clear();
-        for r in 0..rows {
-            for gi in 0..groups {
-                let sum: u32 = q[r * k + gi * g..r * k + (gi + 1) * g]
-                    .iter()
-                    .map(|&v| v as u32)
-                    .sum();
-                a.push(sum as f32);
+        for (r, xr) in x.chunks_exact(k).enumerate() {
+            let groups = k / g;
+            xs[r] = Self::quantize_one(xr, &mut q[r * k..][..k], &mut a[r * groups..][..groups], g);
+        }
+    }
+
+    #[inline(always)]
+    fn quantize_one(x: &[f32], q: &mut [u8], a: &mut [f32], g: usize) -> (f32, i32) {
+        let params = quantize_row_scalar(x, q);
+        for (sum, group) in a.iter_mut().zip(q.chunks_exact(g)) {
+            *sum = group.iter().map(|&v| v as u32).sum::<u32>() as f32;
+        }
+        params
+    }
+
+    /// Apply GELU in-place to `h` (rows, K), quantize, and run `codes_with` into `y` (rows, N).
+    pub(crate) fn forward_after_gelu_bias(
+        &self,
+        h: &mut [f32],
+        y: &mut [f32],
+        bias: Option<&[f32]>,
+        s: &mut GroupScratch,
+    ) {
+        let rows = h.len() / self.k;
+        self.gelu_and_quantize_rows(h, &mut s.q, &mut s.xs, &mut s.a);
+        self.codes_with(&s.q, &s.a, &s.xs, rows, y, bias);
+    }
+
+    /// Run GELU and immediately quantize that row while its values are still hot.
+    pub(crate) fn gelu_and_quantize_rows(
+        &self,
+        h: &mut [f32],
+        q: &mut Vec<u8>,
+        xs: &mut Vec<(f32, i32)>,
+        a: &mut Vec<f32>,
+    ) {
+        self.resize_quantized(h.len(), q, xs, a);
+        let (k, g) = (self.k, self.g);
+        #[cfg(target_arch = "x86_64")]
+        match self.path {
+            Path::Vnni512 => {
+                return unsafe { x86::gelu_and_quantize_rows_avx512(h, q, xs, a, k, g) };
             }
+            Path::Vnni256 | Path::Avx2 if crate::cpu::avx2() => {
+                return unsafe { gelu_and_quantize_avx2(h, q, xs, a, k, g) };
+            }
+            Path::Avx if crate::cpu::level() >= crate::cpu::Level::Avx => {
+                return unsafe { gelu_and_quantize_avx(h, q, xs, a, k, g) };
+            }
+            _ => {}
         }
+        gelu_and_quantize(h, q, xs, a, k, g);
     }
 
     /// `forward_bias` of `rows` rows quantized by `quantize_rows`.
@@ -559,9 +782,47 @@ impl GroupWeights {
         y: &mut [f32],
         bias: Option<&[f32]>,
     ) {
+        let n = self.n();
+        assert!(y.len() >= span(rows, n));
+        // SAFETY: this slice exclusively owns the full output rectangle.
+        unsafe {
+            self.codes_with_cols_ptr(q, a, xs, rows, y.as_mut_ptr(), n, bias, 0, self.blocks())
+        };
+    }
+
+    /// Write the given 16-column blocks, at their original column offsets in each output row.
+    /// # Safety
+    /// `y + r * y_stride + ob_start * 16` must be valid for writes of all the requested columns
+    /// for each row. These cells must not alias inputs, references, or cells touched by other
+    /// workers; disjoint column ranges can share the same raw base pointer.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub(crate) unsafe fn codes_with_cols_ptr(
+        &self,
+        q: &[u8],
+        a: &[f32],
+        xs: &[(f32, i32)],
+        rows: usize,
+        y: *mut f32,
+        y_stride: usize,
+        bias: Option<&[f32]>,
+        ob_start: usize,
+        ob_end: usize,
+    ) {
         let n = self.n;
+        assert!(ob_start <= ob_end && ob_end <= self.blocks() && y_stride >= ob_end * 16);
+        assert!(bias.is_none_or(|b| b.len() == n));
+        if rows == 0 || ob_start == ob_end {
+            return;
+        }
+        span(rows, y_stride);
+        let cols = Cols {
+            y,
+            stride: y_stride,
+            start: ob_start,
+            end: ob_end,
+        };
         // checked in release too: the kernels read q, a and xs by raw pointers
-        let span = crate::moe_op::span;
         assert!(
             q.len() >= span(rows, self.k)
                 && a.len() >= span(rows, self.k / self.g)
@@ -572,45 +833,36 @@ impl GroupWeights {
             xs.len(),
             self.k
         );
-        let y = &mut y[..span(rows, n)];
-        // the kernels scale the rows and add the bias themselves
-        // SAFETY (each): the CPU has the path's features (`detect`)
+        // SAFETY (each): the CPU has the path's features (`detect`).
         #[cfg(target_arch = "x86_64")]
         match self.path {
-            Path::Vnni512 => return unsafe { x86::inner(self, q, a, xs, bias, rows, y) },
-            Path::Vnni256 => return unsafe { x86::inner_vnni256(self, q, a, xs, bias, rows, y) },
-            Path::Avx2 => return unsafe { x86::inner_avx2(self, q, a, xs, bias, rows, y) },
-            Path::Avx => return unsafe { x86::inner_avx(self, q, a, xs, bias, rows, y) },
+            Path::Vnni512 => return x86::inner(self, q, a, xs, bias, rows, cols),
+            Path::Vnni256 => return x86::inner_vnni256(self, q, a, xs, bias, rows, cols),
+            Path::Avx2 => return x86::inner_avx2(self, q, a, xs, bias, rows, cols),
+            Path::Avx => return x86::inner_avx(self, q, a, xs, bias, rows, cols),
             Path::Dot | Path::Plain => {}
         }
         #[cfg(target_arch = "aarch64")]
         if self.path == Path::Dot {
-            unsafe { arm::inner(self, q, a, rows, y) }
-        } else {
-            self.inner_plain(q, a, rows, y);
+            arm::inner(self, q, a, xs, bias, rows, cols);
+            return;
         }
-        #[cfg(not(target_arch = "aarch64"))]
-        self.inner_plain(q, a, rows, y);
-        for r in 0..rows {
-            let (sx, zx) = xs[r];
-            let zx = zx as f32;
-            for (yv, &tv) in y[r * n..(r + 1) * n].iter_mut().zip(&self.t) {
-                *yv = (*yv - zx * tv) * sx;
-            }
-            if let Some(b) = bias {
-                for (yv, &bv) in y[r * n..(r + 1) * n].iter_mut().zip(b) {
-                    *yv += bv;
-                }
-            }
-        }
+        self.inner_plain(q, a, &xs[..rows], bias, cols);
     }
 
-    /// The running sums sum_g [ s_g acc_g - s_g z_g A_g ] in plain Rust, as the VNNI kernel orders them.
-    fn inner_plain(&self, q: &[u8], a: &[f32], rows: usize, y: &mut [f32]) {
+    /// Accumulate and scale in plain Rust, in the same order as the VNNI kernel.
+    unsafe fn inner_plain(
+        &self,
+        q: &[u8],
+        a: &[f32],
+        xs: &[(f32, i32)],
+        bias: Option<&[f32]>,
+        cols: Cols,
+    ) {
         let (n, k, g) = (self.n, self.k, self.g);
         let groups = k / g;
-        for r in 0..rows {
-            for o in 0..n {
+        for (r, &(sx, zx)) in xs.iter().enumerate() {
+            for o in cols.start * 16..cols.end * 16 {
                 let mut f = 0f32;
                 for gi in 0..groups {
                     let acc: i32 = (0..g)
@@ -619,7 +871,11 @@ impl GroupWeights {
                     f = acc as f32 * self.scale[gi * n + o] + f;
                     f = self.scale_zero[gi * n + o] * a[r * groups + gi] + f;
                 }
-                y[r * n + o] = f;
+                f = (f - zx as f32 * self.t[o]) * sx;
+                if let Some(b) = bias {
+                    f += b[o];
+                }
+                cols.y.add(r * cols.stride + o).write(f);
             }
         }
     }
@@ -631,41 +887,14 @@ impl GroupWeights {
     }
 
     #[cfg(test)]
-    fn with_both_codes(mut self, w: &[u8]) -> Self {
-        self.codes = Codes::Both {
-            packed: w.to_vec(),
-            unpacked: Codes::unpack(w),
-        };
-        self
+    fn set_layout(&mut self, w: &[u8], path: Path) {
+        self.path = path;
+        self.paired = paired(path, self.g);
+        self.codes = Codes::for_path(w, path, self.paired);
     }
 }
 
-/// The VNNI kernel's tiles (`x86::inner`'s modes 0-6; `TILE_MODE_DEFAULT` unless SETSUNA_TILE_MODE names another, a
-/// research comparison; the tests set it). The same bits whichever; the timing (`time_the_encoder`) compares them.
-pub(crate) static TILE_MODE: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(u8::MAX);
-
-/// 6: 6 rows x 2 blocks with the groups' running sums in registers for 6 rows or more, else 4 x 3, the codes read
-/// packed.
-pub(crate) const TILE_MODE_DEFAULT: u8 = 6;
-
-/// The tiles' mode (`TILE_MODE`, set from SETSUNA_TILE_MODE at the first use).
-pub(crate) fn tile_mode() -> u8 {
-    use std::sync::atomic::Ordering::Relaxed;
-    let m = TILE_MODE.load(Relaxed);
-    if m != u8::MAX {
-        return m;
-    }
-    let m = std::env::var("SETSUNA_TILE_MODE")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .filter(|&m: &u8| m <= 6)
-        .unwrap_or(TILE_MODE_DEFAULT);
-    TILE_MODE.store(m, Relaxed);
-    m
-}
-
-/// The kernel for the engine's level (`crate::cpu`; SETSUNA_CPU_LEVEL caps it).
+/// The kernel for the engine's level (`crate::cpu`).
 fn detect() -> Path {
     #[cfg(target_arch = "x86_64")]
     {
@@ -686,7 +915,7 @@ fn detect() -> Path {
 
 #[cfg(target_arch = "aarch64")]
 mod arm {
-    use super::GroupWeights;
+    use super::{Cols, GroupWeights};
     use std::arch::aarch64::*;
 
     /// UDOT: each lane of `acc` plus the dot product of its four u8 of `w` and of `x` (the intrinsic is not stable).
@@ -713,6 +942,7 @@ mod arm {
         a: *const f32,
         ob: usize,
         y: *mut f32,
+        stride: usize,
     ) {
         let (n, k, g) = (w.n, w.k, w.g);
         let (groups, steps, gstride) = (k / g, g / 4, n * g);
@@ -742,8 +972,13 @@ mod arm {
                 let s2 = vld1q_f32(sz.add(gi * n + ob * 16 + v * 4));
                 for (r, ar) in acc.iter().enumerate() {
                     let av = vdupq_n_f32(*a.add(r * groups + gi));
-                    let yp = y.add(r * n + ob * 16 + v * 4);
-                    let f = vaddq_f32(vmulq_f32(vcvtq_f32_u32(ar[v]), s1), vld1q_f32(yp));
+                    let yp = y.add(r * stride + ob * 16 + v * 4);
+                    let prev = if gi == 0 {
+                        vdupq_n_f32(0.0)
+                    } else {
+                        vld1q_f32(yp)
+                    };
+                    let f = vaddq_f32(vmulq_f32(vcvtq_f32_u32(ar[v]), s1), prev);
                     vst1q_f32(yp, vaddq_f32(vmulq_f32(s2, av), f));
                 }
             }
@@ -752,25 +987,45 @@ mod arm {
 
     /// `GroupWeights::inner_plain` with UDOT: tiles of up to 4 rows, block by block.
     #[target_feature(enable = "neon,dotprod")]
-    pub(super) unsafe fn inner(w: &GroupWeights, q: &[u8], a: &[f32], rows: usize, y: &mut [f32]) {
-        let (n, k, groups) = (w.n, w.k, w.k / w.g);
-        y[..rows * n].fill(0.0);
-        for ob in 0..n / 16 {
+    pub(super) unsafe fn inner(
+        w: &GroupWeights,
+        q: &[u8],
+        a: &[f32],
+        xs: &[(f32, i32)],
+        bias: Option<&[f32]>,
+        rows: usize,
+        cols: Cols,
+    ) {
+        let (k, groups, stride) = (w.k, w.k / w.g, cols.stride);
+        for ob in cols.start..cols.end {
             let mut r0 = 0;
             while r0 < rows {
                 let rt = (rows - r0).min(4);
                 let (qp, ap, yp) = (
                     q.as_ptr().add(r0 * k),
                     a.as_ptr().add(r0 * groups),
-                    y.as_mut_ptr().add(r0 * n),
+                    cols.y.add(r0 * stride),
                 );
                 match rt {
-                    1 => tile::<1>(w, qp, ap, ob, yp),
-                    2 => tile::<2>(w, qp, ap, ob, yp),
-                    3 => tile::<3>(w, qp, ap, ob, yp),
-                    _ => tile::<4>(w, qp, ap, ob, yp),
+                    1 => tile::<1>(w, qp, ap, ob, yp, stride),
+                    2 => tile::<2>(w, qp, ap, ob, yp, stride),
+                    3 => tile::<3>(w, qp, ap, ob, yp, stride),
+                    _ => tile::<4>(w, qp, ap, ob, yp, stride),
                 }
                 r0 += rt;
+            }
+        }
+        let range = cols.start * 16..cols.end * 16;
+        for (r, &(sx, zx)) in xs[..rows].iter().enumerate() {
+            let row =
+                std::slice::from_raw_parts_mut(cols.y.add(r * stride + range.start), range.len());
+            for (v, &t) in row.iter_mut().zip(&w.t[range.clone()]) {
+                *v = (*v - zx as f32 * t) * sx;
+            }
+            if let Some(b) = bias {
+                for (v, &b) in row.iter_mut().zip(&b[range.clone()]) {
+                    *v += b;
+                }
             }
         }
     }
@@ -778,8 +1033,65 @@ mod arm {
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::GroupWeights;
+    use super::{Cols, GroupWeights};
     use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx512f,avx512bw")]
+    pub(super) unsafe fn quantize_rows_avx512(
+        x: &[f32],
+        q: &mut [u8],
+        xs: &mut [(f32, i32)],
+        a: &mut [f32],
+        k: usize,
+        g: usize,
+    ) {
+        for (((x, q), xs), sums) in x
+            .chunks_exact(k)
+            .zip(q.chunks_exact_mut(k))
+            .zip(xs)
+            .zip(a.chunks_exact_mut(k / g))
+        {
+            let params = crate::moe_op::x86::quantize_range(x);
+            *xs = quantize_one(x, q, sums, g, params);
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw")]
+    pub(super) unsafe fn gelu_and_quantize_rows_avx512(
+        h: &mut [f32],
+        q: &mut [u8],
+        xs: &mut [(f32, i32)],
+        a: &mut [f32],
+        k: usize,
+        g: usize,
+    ) {
+        for (((h, q), xs), sums) in h
+            .chunks_exact_mut(k)
+            .zip(q.chunks_exact_mut(k))
+            .zip(xs)
+            .zip(a.chunks_exact_mut(k / g))
+        {
+            let params = crate::moe_op::x86::gelu_quantize_range(h);
+            *xs = quantize_one(h, q, sums, g, params);
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw")]
+    #[inline]
+    unsafe fn quantize_one(
+        x: &[f32],
+        q: &mut [u8],
+        a: &mut [f32],
+        g: usize,
+        (scale, zp): (f32, f32),
+    ) -> (f32, i32) {
+        use crate::moe_op::x86::quantize_group;
+        let inv = 1.0 / scale;
+        for ((x, q), sum) in x.chunks_exact(g).zip(q.chunks_exact_mut(g)).zip(a) {
+            *sum = quantize_group(x, q, inv, zp);
+        }
+        (scale, zp as i32)
+    }
 
     /// A 256-bit tile: RT rows (up to 6) x one output block of 16 (its outputs 0-7 and 8-15 in two registers), every
     /// group's integer sums in registers, scaled into the running sums in y at the group's end as `tile` does (the
@@ -790,7 +1102,7 @@ mod x86 {
     macro_rules! tile256_fn {
         ($name:ident, $features:literal, $dot:ident) => {
             #[target_feature(enable = $features)]
-            unsafe fn $name<const RT: usize, const NIB: bool>(
+            unsafe fn $name<const RT: usize>(
                 w: &GroupWeights,
                 q: *const u8,
                 a: *const f32,
@@ -798,6 +1110,7 @@ mod x86 {
                 b: *const f32,
                 ob: usize,
                 y: *mut f32,
+                stride: usize,
             ) {
                 let (n, k, g) = (w.n, w.k, w.g);
                 let (groups, steps, gstride) = (k / g, g / 4, n * g);
@@ -807,26 +1120,13 @@ mod x86 {
                 for gi in 0..groups {
                     let mut acc = [[_mm256_setzero_si256(); 2]; RT];
                     let off = gi * gstride + ob * steps * 64;
-                    // NIB: the packed codes, 32 bytes for the block's 64 (the low nibbles its codes 0-31, the high
-                    // ones 32-63: the two registers below), half the bytes from memory
-                    let (wg, pg) = if NIB {
-                        (std::ptr::null(), w.codes.packed().as_ptr().add(off / 2))
-                    } else {
-                        (w.codes.unpacked().as_ptr().add(off), std::ptr::null())
-                    };
+                    let pg = w.codes.packed().as_ptr().add(off / 2);
                     for s in 0..steps {
-                        let (w0, w1) = if NIB {
-                            let v = _mm256_loadu_si256(pg.add(s * 32) as *const __m256i);
-                            (
-                                _mm256_and_si256(v, low),
-                                _mm256_and_si256(_mm256_srli_epi16::<4>(v), low),
-                            )
-                        } else {
-                            (
-                                _mm256_loadu_si256(wg.add(s * 64) as *const __m256i),
-                                _mm256_loadu_si256(wg.add(s * 64 + 32) as *const __m256i),
-                            )
-                        };
+                        let v = _mm256_loadu_si256(pg.add(s * 32) as *const __m256i);
+                        let (w0, w1) = (
+                            _mm256_and_si256(v, low),
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(v), low),
+                        );
                         for (r, ar) in acc.iter_mut().enumerate() {
                             let x = _mm256_set1_epi32(bcast4(q.add(r * k + gi * g + s * 4)));
                             ar[0] = $dot!(ar[0], x, w0, ones);
@@ -840,7 +1140,7 @@ mod x86 {
                         let s2 = _mm256_loadu_ps(sz.add(gi * n + o));
                         for (r, ar) in acc.iter().enumerate() {
                             let av = _mm256_set1_ps(*a.add(r * groups + gi));
-                            let yp = y.add(r * n + o);
+                            let yp = y.add(r * stride + o);
                             let prev = if first {
                                 _mm256_setzero_ps()
                             } else {
@@ -885,35 +1185,23 @@ mod x86 {
     tile256_fn!(tile256_vnni, "avx2,fma,avxvnni", dot_vnni);
 
     macro_rules! by_rows256 {
-        ($tile:ident, $rt:expr, $nib:literal, $($arg:expr),*) => {
+        ($tile:ident, $rt:expr, $($arg:expr),*) => {
             match $rt {
-                1 => $tile::<1, $nib>($($arg),*),
-                2 => $tile::<2, $nib>($($arg),*),
-                3 => $tile::<3, $nib>($($arg),*),
-                4 => $tile::<4, $nib>($($arg),*),
-                5 => $tile::<5, $nib>($($arg),*),
-                _ => $tile::<6, $nib>($($arg),*),
+                1 => $tile::<1>($($arg),*),
+                2 => $tile::<2>($($arg),*),
+                3 => $tile::<3>($($arg),*),
+                4 => $tile::<4>($($arg),*),
+                5 => $tile::<5>($($arg),*),
+                _ => $tile::<6>($($arg),*),
             }
         };
     }
 
-    /// Resolve `tile_mode()` against what `w.codes` stores: packed-only weights always use mode 6
-    /// (avoiding even the atomic load on the default hot path), unpacked-only stay within modes 0..=4,
-    /// and `Both` follows `tile_mode()` freely.
-    #[inline(always)]
-    fn effective_mode(w: &GroupWeights) -> u8 {
-        match &w.codes {
-            super::Codes::Packed(_) => 6,
-            super::Codes::Unpacked(_) => super::tile_mode().min(4),
-            super::Codes::Both { .. } => super::tile_mode(),
-        }
-    }
-
     /// `inner` with 256-bit tiles: up to 6 rows by one block with AVX-VNNI (12 sums, 2 codes, a broadcast; 5 with
     /// the codes read packed, their mask and unpacking a register more), 4 with AVX2 (its pair products a register
-    /// more each). The codes read packed as `super::tile_mode` says (5: for fewer than 6 rows; 6, the default: all).
+    /// more each), the codes read packed.
     macro_rules! inner256_fn {
-        ($name:ident, $features:literal, $tile:ident, $rows:expr, $rows_nib:expr) => {
+        ($name:ident, $features:literal, $tile:ident, $rows:expr) => {
             #[target_feature(enable = $features)]
             pub(super) unsafe fn $name(
                 w: &GroupWeights,
@@ -922,28 +1210,21 @@ mod x86 {
                 xs: &[(f32, i32)],
                 bias: Option<&[f32]>,
                 rows: usize,
-                y: &mut [f32],
+                cols: Cols,
             ) {
-                let (n, k, groups) = (w.n, w.k, w.k / w.g);
-                assert!(y.len() >= rows * n && xs.len() >= rows && a.len() >= rows * groups);
+                let (k, groups, stride) = (w.k, w.k / w.g, cols.stride);
                 let b = bias.map_or(std::ptr::null(), <[f32]>::as_ptr);
-                let mode = effective_mode(w);
-                let nib = mode == 6 || (mode == 5 && rows < 6);
-                for ob in 0..n / 16 {
+                for ob in cols.start..cols.end {
                     let mut r0 = 0;
                     while r0 < rows {
-                        let rt = (rows - r0).min(if nib { $rows_nib } else { $rows });
+                        let rt = (rows - r0).min($rows);
                         let (qp, ap, xp, yp) = (
                             q.as_ptr().add(r0 * k),
                             a.as_ptr().add(r0 * groups),
                             xs.as_ptr().add(r0),
-                            y.as_mut_ptr().add(r0 * n),
+                            cols.y.add(r0 * stride),
                         );
-                        if nib {
-                            by_rows256!($tile, rt, true, w, qp, ap, xp, b, ob, yp);
-                        } else {
-                            by_rows256!($tile, rt, false, w, qp, ap, xp, b, ob, yp);
-                        }
+                        by_rows256!($tile, rt, w, qp, ap, xp, b, ob, yp, stride);
                         r0 += rt;
                     }
                 }
@@ -951,16 +1232,16 @@ mod x86 {
         };
     }
 
-    inner256_fn!(inner_avx2, "avx2,fma", tile256_avx2, 4, 4);
-    inner256_fn!(inner_vnni256, "avx2,fma,avxvnni", tile256_vnni, 6, 5);
+    inner256_fn!(inner_avx2, "avx2,fma", tile256_avx2, 4);
+    inner256_fn!(inner_vnni256, "avx2,fma,avxvnni", tile256_vnni, 5);
 
     /// The AVX level's tile (Sandy and Ivy Bridge: 128-bit integers, no FMA): RT rows (up to 2) x one block, its 16
     /// outputs in four registers of 4, each group's sums by SSSE3's u8 x i8 pair products (exact for codes 0-15)
-    /// summed by pairs into 32 bits, scaled into y as `tile` does: the same bits. NIB: the codes read packed (the
+    /// summed by pairs into 32 bits, scaled into y: the same bits. The codes are read packed (the
     /// low nibbles of the block's first 16 bytes its outputs 0-3, of the next 16 its outputs 4-7, the high ones 8-11
     /// and 12-15).
     #[target_feature(enable = "avx,ssse3,sse4.1")]
-    unsafe fn tile128<const RT: usize, const NIB: bool>(
+    unsafe fn tile128<const RT: usize>(
         w: &GroupWeights,
         q: *const u8,
         a: *const f32,
@@ -968,6 +1249,7 @@ mod x86 {
         b: *const f32,
         ob: usize,
         y: *mut f32,
+        stride: usize,
     ) {
         let (n, k, g) = (w.n, w.k, w.g);
         let (groups, steps, gstride) = (k / g, g / 4, n * g);
@@ -977,30 +1259,16 @@ mod x86 {
         for gi in 0..groups {
             let mut acc = [[_mm_setzero_si128(); 4]; RT];
             let off = gi * gstride + ob * steps * 64;
-            let (wg, pg) = if NIB {
-                (std::ptr::null(), w.codes.packed().as_ptr().add(off / 2))
-            } else {
-                (w.codes.unpacked().as_ptr().add(off), std::ptr::null())
-            };
+            let pg = w.codes.packed().as_ptr().add(off / 2);
             for s in 0..steps {
-                let wv = if NIB {
-                    let p0 = _mm_loadu_si128(pg.add(s * 32) as *const __m128i);
-                    let p1 = _mm_loadu_si128(pg.add(s * 32 + 16) as *const __m128i);
-                    [
-                        _mm_and_si128(p0, low),
-                        _mm_and_si128(p1, low),
-                        _mm_and_si128(_mm_srli_epi16::<4>(p0), low),
-                        _mm_and_si128(_mm_srli_epi16::<4>(p1), low),
-                    ]
-                } else {
-                    let p = wg.add(s * 64);
-                    [
-                        _mm_loadu_si128(p as *const __m128i),
-                        _mm_loadu_si128(p.add(16) as *const __m128i),
-                        _mm_loadu_si128(p.add(32) as *const __m128i),
-                        _mm_loadu_si128(p.add(48) as *const __m128i),
-                    ]
-                };
+                let p0 = _mm_loadu_si128(pg.add(s * 32) as *const __m128i);
+                let p1 = _mm_loadu_si128(pg.add(s * 32 + 16) as *const __m128i);
+                let wv = [
+                    _mm_and_si128(p0, low),
+                    _mm_and_si128(p1, low),
+                    _mm_and_si128(_mm_srli_epi16::<4>(p0), low),
+                    _mm_and_si128(_mm_srli_epi16::<4>(p1), low),
+                ];
                 for (r, ar) in acc.iter_mut().enumerate() {
                     let x = _mm_set1_epi32(bcast4(q.add(r * k + gi * g + s * 4)));
                     for (ac, wc) in ar.iter_mut().zip(&wv) {
@@ -1015,7 +1283,7 @@ mod x86 {
                 let s2 = _mm_loadu_ps(sz.add(gi * n + o));
                 for (r, ar) in acc.iter().enumerate() {
                     let av = _mm_set1_ps(*a.add(r * groups + gi));
-                    let yp = y.add(r * n + o);
+                    let yp = y.add(r * stride + o);
                     let prev = if first {
                         _mm_setzero_ps()
                     } else {
@@ -1037,7 +1305,7 @@ mod x86 {
         }
     }
 
-    /// `inner` at the AVX level: 2 rows a tile, the codes read packed as `super::tile_mode` says.
+    /// `inner` at the AVX level: 2 rows a tile.
     #[target_feature(enable = "avx,ssse3,sse4.1")]
     pub(super) unsafe fn inner_avx(
         w: &GroupWeights,
@@ -1046,14 +1314,11 @@ mod x86 {
         xs: &[(f32, i32)],
         bias: Option<&[f32]>,
         rows: usize,
-        y: &mut [f32],
+        cols: Cols,
     ) {
-        let (n, k, groups) = (w.n, w.k, w.k / w.g);
-        assert!(y.len() >= rows * n && xs.len() >= rows && a.len() >= rows * groups);
+        let (k, groups, stride) = (w.k, w.k / w.g, cols.stride);
         let b = bias.map_or(std::ptr::null(), <[f32]>::as_ptr);
-        let mode = effective_mode(w);
-        let nib = mode == 6 || (mode == 5 && rows < 6);
-        for ob in 0..n / 16 {
+        for ob in cols.start..cols.end {
             let mut r0 = 0;
             while r0 < rows {
                 let rt = (rows - r0).min(2);
@@ -1061,13 +1326,11 @@ mod x86 {
                     q.as_ptr().add(r0 * k),
                     a.as_ptr().add(r0 * groups),
                     xs.as_ptr().add(r0),
-                    y.as_mut_ptr().add(r0 * n),
+                    cols.y.add(r0 * stride),
                 );
-                match (rt, nib) {
-                    (1, false) => tile128::<1, false>(w, qp, ap, xp, b, ob, yp),
-                    (_, false) => tile128::<2, false>(w, qp, ap, xp, b, ob, yp),
-                    (1, true) => tile128::<1, true>(w, qp, ap, xp, b, ob, yp),
-                    (_, true) => tile128::<2, true>(w, qp, ap, xp, b, ob, yp),
+                match rt {
+                    1 => tile128::<1>(w, qp, ap, xp, b, ob, yp, stride),
+                    _ => tile128::<2>(w, qp, ap, xp, b, ob, yp, stride),
                 }
                 r0 += rt;
             }
@@ -1103,90 +1366,12 @@ mod x86 {
         (q as *const i32).read_unaligned()
     }
 
-    /// RT rows x C output blocks (16 outputs each) from block `ob`: every group's integer sums in registers (24 of
-    /// the 32 with 6 rows x 4 blocks, each weight vector serving the tile's rows and each broadcast its blocks), turned
-    /// to float and scaled into the running sums in `y` at the group's end (the first group's written, not added to a
-    /// zero fill), and at the last group each row's last scaling, (y - zx t) sx, and the bias (`b`, or null) added:
-    /// `forward_with`'s plain passes' operations in their order, in registers.
-    #[target_feature(enable = "avx512f,avx512vnni,avx2,fma")]
-    unsafe fn tile<const RT: usize, const C: usize>(
-        w: &GroupWeights,
-        q: *const u8,
-        a: *const f32,
-        xs: *const (f32, i32),
-        b: *const f32,
-        ob: usize,
-        y: *mut f32,
-    ) {
-        let (n, k, g) = (w.n, w.k, w.g);
-        let (groups, steps, gstride) = (k / g, g / 4, n * g);
-        let codes = w.codes.unpacked().as_ptr();
-        let (sc, sz, tt) = (w.scale.as_ptr(), w.scale_zero.as_ptr(), w.t.as_ptr());
-        for gi in 0..groups {
-            let mut acc = [[_mm512_setzero_si512(); C]; RT];
-            let wg = codes.add(gi * gstride);
-            for s in 0..steps {
-                let mut wv = [_mm512_setzero_si512(); C];
-                for (c, wc) in wv.iter_mut().enumerate() {
-                    *wc = _mm512_loadu_si512(wg.add(((ob + c) * steps + s) * 64) as *const _);
-                }
-                for (r, ar) in acc.iter_mut().enumerate() {
-                    let x = _mm512_set1_epi32(bcast4(q.add(r * k + gi * g + s * 4)));
-                    for (ac, wc) in ar.iter_mut().zip(&wv) {
-                        *ac = _mm512_dpbusd_epi32(*ac, x, *wc);
-                    }
-                }
-            }
-            let (first, last) = (gi == 0, gi + 1 == groups);
-            for c in 0..C {
-                let s1 = _mm512_loadu_ps(sc.add(gi * n + (ob + c) * 16));
-                let s2 = _mm512_loadu_ps(sz.add(gi * n + (ob + c) * 16));
-                for (r, ar) in acc.iter().enumerate() {
-                    let av = _mm512_set1_ps(*a.add(r * groups + gi));
-                    let yp = y.add(r * n + (ob + c) * 16);
-                    let prev = if first {
-                        _mm512_setzero_ps()
-                    } else {
-                        _mm512_loadu_ps(yp)
-                    };
-                    let f = _mm512_add_ps(_mm512_mul_ps(_mm512_cvtepi32_ps(ar[c]), s1), prev);
-                    let mut f = _mm512_add_ps(_mm512_mul_ps(s2, av), f);
-                    if last {
-                        let (sx, zx) = *xs.add(r);
-                        let zt = _mm512_mul_ps(
-                            _mm512_set1_ps(zx as f32),
-                            _mm512_loadu_ps(tt.add((ob + c) * 16)),
-                        );
-                        f = _mm512_mul_ps(_mm512_sub_ps(f, zt), _mm512_set1_ps(sx));
-                        if !b.is_null() {
-                            f = _mm512_add_ps(f, _mm512_loadu_ps(b.add((ob + c) * 16)));
-                        }
-                    }
-                    _mm512_storeu_ps(yp, f);
-                }
-            }
-        }
-    }
-
-    macro_rules! by_rows {
-        ($rt:expr, $c:literal, $($arg:expr),*) => {
-            match $rt {
-                1 => tile::<1, $c>($($arg),*),
-                2 => tile::<2, $c>($($arg),*),
-                3 => tile::<3, $c>($($arg),*),
-                4 => tile::<4, $c>($($arg),*),
-                5 => tile::<5, $c>($($arg),*),
-                _ => tile::<6, $c>($($arg),*),
-            }
-        };
-    }
-
-    /// `tile` with the running float sums of every group in registers (RT x C of them beside the RT x C integer
-    /// sums, so fewer rows or blocks a tile), y written once at the end: the same operations in the same order.
-    /// With NIB the codes are read packed (32 bytes for each 64, half the bytes from memory) and unpacked in
+    /// RT rows x C output blocks with the running float sums of every group in registers (RT x C of them beside
+    /// the RT x C integer sums), y written once at the end: the same operations in the same order as
+    /// `forward_with`'s plain passes. The codes are read packed (32 bytes for each 64, half the bytes from memory) and unpacked in
     /// registers into the bytes `unpacked` holds.
-    #[target_feature(enable = "avx512f,avx512vnni,avx2,fma")]
-    unsafe fn tile_reg<const RT: usize, const C: usize, const NIB: bool>(
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma")]
+    unsafe fn tile_reg<const RT: usize, const C: usize, const PAIRED: bool>(
         w: &GroupWeights,
         q: *const u8,
         a: *const f32,
@@ -1194,44 +1379,55 @@ mod x86 {
         b: *const f32,
         ob: usize,
         y: *mut f32,
+        stride: usize,
     ) {
         let (n, k, g) = (w.n, w.k, w.g);
         let (groups, steps, gstride) = (k / g, g / 4, n * g);
         let (sc, sz, tt) = (w.scale.as_ptr(), w.scale_zero.as_ptr(), w.t.as_ptr());
         let low = _mm256_set1_epi8(0x0f);
+        let low512 = _mm512_set1_epi8(0x0f);
+        let codes = w.packed().as_ptr();
         let mut fs = [[_mm512_setzero_ps(); C]; RT];
         for gi in 0..groups {
             let mut acc = [[_mm512_setzero_si512(); C]; RT];
-            let (wg, pg) = if NIB {
-                (
-                    std::ptr::null(),
-                    w.codes.packed().as_ptr().add(gi * gstride / 2),
-                )
+            let pg = codes.add(gi * gstride / 2);
+            if PAIRED {
+                for s in (0..steps).step_by(2) {
+                    let mut packed = [_mm512_setzero_si512(); C];
+                    for (c, p) in packed.iter_mut().enumerate() {
+                        *p = _mm512_load_si512(pg.add(((ob + c) * steps + s) * 32).cast());
+                    }
+                    let lo = packed.map(|p| _mm512_and_si512(p, low512));
+                    for (r, ar) in acc.iter_mut().enumerate() {
+                        let x = _mm512_set1_epi32(bcast4(q.add(r * k + gi * g + s * 4)));
+                        for (ac, &wc) in ar.iter_mut().zip(&lo) {
+                            *ac = _mm512_dpbusd_epi32(*ac, x, wc);
+                        }
+                    }
+                    let hi = packed.map(|p| _mm512_and_si512(_mm512_srli_epi16::<4>(p), low512));
+                    for (r, ar) in acc.iter_mut().enumerate() {
+                        let x = _mm512_set1_epi32(bcast4(q.add(r * k + gi * g + (s + 1) * 4)));
+                        for (ac, &wc) in ar.iter_mut().zip(&hi) {
+                            *ac = _mm512_dpbusd_epi32(*ac, x, wc);
+                        }
+                    }
+                }
             } else {
-                (
-                    w.codes.unpacked().as_ptr().add(gi * gstride),
-                    std::ptr::null(),
-                )
-            };
-            for s in 0..steps {
-                let mut wv = [_mm512_setzero_si512(); C];
-                for (c, wc) in wv.iter_mut().enumerate() {
-                    *wc = if NIB {
-                        // 32 bytes: the low nibbles are the block's values 0-31, the high ones 32-63
+                for s in 0..steps {
+                    let mut wv = [_mm512_setzero_si512(); C];
+                    for (c, wc) in wv.iter_mut().enumerate() {
                         let v = _mm256_loadu_si256(
                             pg.add(((ob + c) * steps + s) * 32) as *const __m256i
                         );
                         let lo = _mm256_and_si256(v, low);
                         let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(v), low);
-                        _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
-                    } else {
-                        _mm512_loadu_si512(wg.add(((ob + c) * steps + s) * 64) as *const _)
-                    };
-                }
-                for (r, ar) in acc.iter_mut().enumerate() {
-                    let x = _mm512_set1_epi32(bcast4(q.add(r * k + gi * g + s * 4)));
-                    for (ac, wc) in ar.iter_mut().zip(&wv) {
-                        *ac = _mm512_dpbusd_epi32(*ac, x, *wc);
+                        *wc = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
+                    }
+                    for (r, ar) in acc.iter_mut().enumerate() {
+                        let x = _mm512_set1_epi32(bcast4(q.add(r * k + gi * g + s * 4)));
+                        for (ac, wc) in ar.iter_mut().zip(&wv) {
+                            *ac = _mm512_dpbusd_epi32(*ac, x, *wc);
+                        }
                     }
                 }
             }
@@ -1255,20 +1451,20 @@ mod x86 {
                 if !b.is_null() {
                     f = _mm512_add_ps(f, _mm512_loadu_ps(b.add((ob + c) * 16)));
                 }
-                _mm512_storeu_ps(y.add(r * n + (ob + c) * 16), f);
+                _mm512_storeu_ps(y.add(r * stride + (ob + c) * 16), f);
             }
         }
     }
 
     macro_rules! by_rows_reg {
-        ($rt:expr, $c:literal, $nib:literal, $($arg:expr),*) => {
+        ($rt:expr, $c:literal, $($arg:expr),*) => {
             match $rt {
-                1 => tile_reg::<1, $c, $nib>($($arg),*),
-                2 => tile_reg::<2, $c, $nib>($($arg),*),
-                3 => tile_reg::<3, $c, $nib>($($arg),*),
-                4 => tile_reg::<4, $c, $nib>($($arg),*),
-                5 => tile_reg::<5, $c, $nib>($($arg),*),
-                _ => tile_reg::<6, $c, $nib>($($arg),*),
+                1 => tile_reg::<1, $c, false>($($arg),*),
+                2 => tile_reg::<2, $c, false>($($arg),*),
+                3 => tile_reg::<3, $c, false>($($arg),*),
+                4 => tile_reg::<4, $c, false>($($arg),*),
+                5 => tile_reg::<5, $c, false>($($arg),*),
+                _ => tile_reg::<6, $c, false>($($arg),*),
             }
         };
     }
@@ -1285,10 +1481,110 @@ mod x86 {
         w.forward_with(x, y, bias, s)
     }
 
-    /// `GroupWeights::inner_plain`, each row's last scaling and the bias with AVX-512 VNNI: tiles of up to 6 rows by 4
-    /// output blocks while 4 are left, then 1 block. (Tiles of 2 blocks took 11.6 us for 30 rows 192 -> 576, the same
-    /// as with the codes unpacked in the kernel: a broadcast a row served only 2 dot products.)
-    #[target_feature(enable = "avx512f,avx512vnni,avx2,fma")]
+    /// Fewer rows need more columns to keep enough independent VNNI chains active.
+    /// Balance the row tiles so a long input doesn't end in a tiny tile.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma")]
+    pub(super) unsafe fn inner_paired(
+        w: &GroupWeights,
+        q: &[u8],
+        a: &[f32],
+        xs: &[(f32, i32)],
+        b: *const f32,
+        rows: usize,
+        cols: Cols,
+    ) {
+        let (k, groups, stride) = (w.k, w.k / w.g, cols.stride);
+        let tiles = rows.div_ceil(6);
+        if tiles > 1 {
+            let (min_rows, extra) = (rows / tiles, rows % tiles);
+            let mut ob = cols.start;
+            while ob < cols.end {
+                let left = cols.end - ob;
+                let c = left.min(2);
+                let mut r0 = 0;
+                for t in 0..tiles {
+                    let rt = min_rows + usize::from(t < extra);
+                    let (qp, ap, xp, yp) = (
+                        q.as_ptr().add(r0 * k),
+                        a.as_ptr().add(r0 * groups),
+                        xs.as_ptr().add(r0),
+                        cols.y.add(r0 * stride),
+                    );
+                    macro_rules! run {
+                        ($c:literal) => {
+                            match rt {
+                                3 => tile_reg::<3, $c, true>(w, qp, ap, xp, b, ob, yp, stride),
+                                4 => tile_reg::<4, $c, true>(w, qp, ap, xp, b, ob, yp, stride),
+                                5 => tile_reg::<5, $c, true>(w, qp, ap, xp, b, ob, yp, stride),
+                                _ => tile_reg::<6, $c, true>(w, qp, ap, xp, b, ob, yp, stride),
+                            }
+                        };
+                    }
+                    match c {
+                        2 => run!(2),
+                        _ => run!(1),
+                    }
+                    r0 += rt;
+                }
+                ob += c;
+            }
+            return;
+        }
+        let mut r0 = 0;
+        for t in 0..tiles {
+            let rt = rows / tiles + usize::from(t < rows % tiles);
+            let (qp, ap, xp, yp) = (
+                q.as_ptr().add(r0 * k),
+                a.as_ptr().add(r0 * groups),
+                xs.as_ptr().add(r0),
+                cols.y.add(r0 * stride),
+            );
+            let mut ob = cols.start;
+            while ob < cols.end {
+                let left = cols.end - ob;
+                macro_rules! run {
+                    ($r:literal, $c:literal) => {{
+                        tile_reg::<$r, $c, true>(w, qp, ap, xp, b, ob, yp, stride);
+                        $c
+                    }};
+                }
+                macro_rules! narrow {
+                    ($r:literal) => {
+                        if left >= 2 {
+                            run!($r, 2)
+                        } else {
+                            run!($r, 1)
+                        }
+                    };
+                }
+                macro_rules! four {
+                    ($r:literal) => {
+                        if left >= 4 {
+                            run!($r, 4)
+                        } else {
+                            narrow!($r)
+                        }
+                    };
+                }
+                ob += match rt {
+                    1 if left >= 8 => run!(1, 8),
+                    1 if left >= 6 => run!(1, 6),
+                    1 => four!(1),
+                    2 if left >= 6 => run!(2, 6),
+                    2 => four!(2),
+                    3 => four!(3),
+                    4 if left >= 3 => run!(4, 3),
+                    4 => narrow!(4),
+                    5 => narrow!(5),
+                    _ => narrow!(6),
+                };
+            }
+            r0 += rt;
+        }
+    }
+
+    /// Tiled AVX-512 VNNI GEMM, including the strided output epilogue.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2,fma")]
     pub(super) unsafe fn inner(
         w: &GroupWeights,
         q: &[u8],
@@ -1296,34 +1592,19 @@ mod x86 {
         xs: &[(f32, i32)],
         bias: Option<&[f32]>,
         rows: usize,
-        y: &mut [f32],
+        cols: Cols,
     ) {
-        let (n, k, groups) = (w.n, w.k, w.k / w.g);
-        let blocks = n / 16;
-        assert!(y.len() >= rows * n && xs.len() >= rows && a.len() >= rows * groups);
+        let (k, groups, stride) = (w.k, w.k / w.g, cols.stride);
         let b = bias.map_or(std::ptr::null(), <[f32]>::as_ptr);
-        // the tiles (`super::tile_mode`; blocks x rows, the blocks left over one at a time): 0, 4 x 6 with the
-        // running sums in y; with them in registers: 1, 4 x 3; 2, 3 x 4; 3, 2 x 6; 4, 2 x 6 for 6 rows or more,
-        // else 3 x 4 (3f32ce1's timing: the dense Linears ~17% faster in 2 x 6 than in 0, the experts' few rows a
-        // little in 3 x 4); 5, as 4 with the codes read packed for fewer than 6 rows (1b20e28: the experts 190 -> 175
-        // us a 30-frame conversion); 6 (the default), as 4 with the codes read packed for all (half the bytes: in the
-        // latency runs, the caches cold between conversions, the weights' reads are most of the encoder's time)
-        let mode = effective_mode(w);
-        let (cmax, rmax, reg, nib) = match mode {
-            0 => (4, 6, false, false),
-            1 => (4, 3, true, false),
-            2 => (3, 4, true, false),
-            3 => (2, 6, true, false),
-            4 if rows >= 6 => (2, 6, true, false),
-            5 if rows >= 6 => (2, 6, true, false),
-            5 => (3, 4, true, true),
-            4 => (3, 4, true, false),
-            _ if rows >= 6 => (2, 6, true, true),
-            _ => (3, 4, true, true),
-        };
-        let mut ob = 0;
-        while ob < blocks {
-            let c = if ob + cmax <= blocks { cmax } else { 1 };
+        let (cmax, rmax) = if rows >= 6 { (2, 6) } else { (3, 4) };
+        if w.paired {
+            // For 5-6 rows, two blocks keep both the integer and float sums in
+            // registers. Four blocks spilled more often and lost in pinned Zen 5 runs.
+            return inner_paired(w, q, a, xs, b, rows, cols);
+        }
+        let mut ob = cols.start;
+        while ob < cols.end {
+            let c = if ob + cmax <= cols.end { cmax } else { 1 };
             let mut r0 = 0;
             while r0 < rows {
                 let rt = (rows - r0).min(if c == 1 { 6 } else { rmax });
@@ -1331,18 +1612,12 @@ mod x86 {
                     q.as_ptr().add(r0 * k),
                     a.as_ptr().add(r0 * groups),
                     xs.as_ptr().add(r0),
-                    y.as_mut_ptr().add(r0 * n),
+                    cols.y.add(r0 * stride),
                 );
-                match (reg, nib, c) {
-                    (true, false, 4) => by_rows_reg!(rt, 4, false, w, qp, ap, xp, b, ob, yp),
-                    (true, false, 3) => by_rows_reg!(rt, 3, false, w, qp, ap, xp, b, ob, yp),
-                    (true, false, 2) => by_rows_reg!(rt, 2, false, w, qp, ap, xp, b, ob, yp),
-                    (true, false, _) => by_rows_reg!(rt, 1, false, w, qp, ap, xp, b, ob, yp),
-                    (true, true, 3) => by_rows_reg!(rt, 3, true, w, qp, ap, xp, b, ob, yp),
-                    (true, true, 2) => by_rows_reg!(rt, 2, true, w, qp, ap, xp, b, ob, yp),
-                    (true, true, _) => by_rows_reg!(rt, 1, true, w, qp, ap, xp, b, ob, yp),
-                    (false, _, 4) => by_rows!(rt, 4, w, qp, ap, xp, b, ob, yp),
-                    _ => by_rows!(rt, 1, w, qp, ap, xp, b, ob, yp),
+                match c {
+                    3 => by_rows_reg!(rt, 3, w, qp, ap, xp, b, ob, yp, stride),
+                    2 => by_rows_reg!(rt, 2, w, qp, ap, xp, b, ob, yp, stride),
+                    _ => by_rows_reg!(rt, 1, w, qp, ap, xp, b, ob, yp, stride),
                 }
                 r0 += rt;
             }
@@ -1354,7 +1629,6 @@ mod x86 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     /// (N, K) codes 0..15 as `w` bytes: per group the int4 blocked layout (16 rows x 4 inputs a block, the blocks
     /// along the inputs, then the next 16 rows; 64 values as 32 bytes, value b low nibble of byte b, b + 32 high), as
@@ -1465,21 +1739,6 @@ mod tests {
                     yp.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                     "the kernel and the plain path, n {n} k {k} g {g} rows {rows}"
                 );
-                // every tile of the kernel: the same bits (each built for its own mode, verifying the mode's layout)
-                let both = GroupWeights::in_place(&w, &scales, &zeros, n, k, g)
-                    .unwrap()
-                    .with_both_codes(&w);
-                for mode in 0..=6u8 {
-                    TILE_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
-                    let mut ym = vec![f32::NAN; rows * n];
-                    both.forward(&x, &mut ym, &mut GroupScratch::default());
-                    TILE_MODE.store(TILE_MODE_DEFAULT, std::sync::atomic::Ordering::Relaxed);
-                    assert_eq!(
-                        ym.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                        yp.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                        "tile mode {mode}, n {n} k {k} g {g} rows {rows}"
-                    );
-                }
                 // with a bias: the kernel's in its registers, the plain path's pass, the same bits; over a y of
                 // other values (the kernel writes the first group's sums, it reads nothing there)
                 let bias: Vec<f32> = (0..n).map(|_| rnd(&mut seed) - 0.5).collect();
@@ -1505,23 +1764,17 @@ mod tests {
                     if !has_path(path) {
                         continue;
                     }
-                    // the codes read unpacked (mode 4) and packed (6), each built for that path and mode
-                    for mode in [4u8, 6] {
-                        let other =
-                            GroupWeights::in_place_for(&w, &scales, &zeros, n, k, g, path, mode)
-                                .unwrap();
-                        TILE_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
-                        let (mut yo, mut yob) = (vec![f32::NAN; rows * n], vec![7.5f32; rows * n]);
-                        other.forward(&x, &mut yo, &mut GroupScratch::default());
-                        other.forward_bias(&x, &mut yob, Some(&bias), &mut GroupScratch::default());
-                        TILE_MODE.store(TILE_MODE_DEFAULT, std::sync::atomic::Ordering::Relaxed);
-                        for (got, want) in [(&yo, &yp), (&yob, &ypb)] {
-                            assert_eq!(
-                                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                                "{path:?} mode {mode}, n {n} k {k} g {g} rows {rows}"
-                            );
-                        }
+                    let other =
+                        GroupWeights::in_place_for(&w, &scales, &zeros, n, k, g, path).unwrap();
+                    let (mut yo, mut yob) = (vec![f32::NAN; rows * n], vec![7.5f32; rows * n]);
+                    other.forward(&x, &mut yo, &mut GroupScratch::default());
+                    other.forward_bias(&x, &mut yob, Some(&bias), &mut GroupScratch::default());
+                    for (got, want) in [(&yo, &yp), (&yob, &ypb)] {
+                        assert_eq!(
+                            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            "{path:?}, n {n} k {k} g {g} rows {rows}"
+                        );
                     }
                 }
             }
@@ -1621,16 +1874,6 @@ mod tests {
         );
         // the layer on every kernel this CPU can run: the same bits
         let mut moe = moe;
-        for (ex, (l1, l2)) in moe.experts.iter_mut().enumerate() {
-            l1.codes = Codes::Both {
-                packed: keep[ex].0 .0.clone(),
-                unpacked: Codes::unpack(&keep[ex].0 .0),
-            };
-            l2.codes = Codes::Both {
-                packed: keep[ex].1 .0.clone(),
-                unpacked: Codes::unpack(&keep[ex].1 .0),
-            };
-        }
         for path in [
             Path::Plain,
             Path::Avx,
@@ -1642,9 +1885,9 @@ mod tests {
             if !has_path(path) {
                 continue;
             }
-            for (l1, l2) in moe.experts.iter_mut() {
-                l1.path = path;
-                l2.path = path;
+            for (ex, (l1, l2)) in moe.experts.iter_mut().enumerate() {
+                l1.set_layout(&keep[ex].0 .0, path);
+                l2.set_layout(&keep[ex].1 .0, path);
             }
             let mut yp = vec![f32::NAN; n * d];
             moe.forward(&x, &mut yp, &mut GroupMoeScratch::default());
@@ -1671,53 +1914,112 @@ mod tests {
         let w = vec![0x35u8; n * k / 2];
         let scales = vec![0.02f32; n];
         let zeros = vec![4.0f32; n];
-        for path in [Path::Vnni512, Path::Vnni256, Path::Avx2, Path::Avx] {
-            let gw = GroupWeights::in_place_for(&w, &scales, &zeros, n, k, g, path, 6).unwrap();
-            assert!(matches!(gw.codes, Codes::Packed(_)), "{path:?} mode 6");
-            let gw = GroupWeights::in_place_for(&w, &scales, &zeros, n, k, g, path, 4).unwrap();
-            assert!(matches!(gw.codes, Codes::Unpacked(_)), "{path:?} mode 4");
-            let gw = GroupWeights::in_place_for(&w, &scales, &zeros, n, k, g, path, 5).unwrap();
-            assert!(matches!(gw.codes, Codes::Both { .. }), "{path:?} mode 5");
+        for path in [
+            Path::Vnni512,
+            Path::Vnni256,
+            Path::Avx2,
+            Path::Avx,
+            Path::Plain,
+        ] {
+            let gw = GroupWeights::in_place_for(&w, &scales, &zeros, n, k, g, path).unwrap();
+            assert!(matches!(gw.codes, Codes::Packed(_)), "{path:?}");
         }
-        let plain =
-            GroupWeights::in_place_for(&w, &scales, &zeros, n, k, g, Path::Plain, 0).unwrap();
-        assert!(matches!(plain.codes, Codes::Packed(_)));
-        let dot = GroupWeights::in_place_for(&w, &scales, &zeros, n, k, g, Path::Dot, 6).unwrap();
+        let dot = GroupWeights::in_place_for(&w, &scales, &zeros, n, k, g, Path::Dot).unwrap();
         assert!(matches!(dot.codes, Codes::Unpacked(_)));
     }
 
-    /// The 4M's Linear shapes on 30 rows (QKV 192 -> 576, FFN 192 -> 768 and 768 -> 192), median of 500.
-    /// cargo test -p setsuna-engine --release --lib group_q::tests::timing -- --ignored --nocapture
     #[test]
-    #[ignore]
-    fn timing() {
-        let mut seed = 5u64;
-        for &(n, k) in &[(576usize, 192usize), (768, 192), (192, 768)] {
-            let g = 64;
-            let codes: Vec<u8> = (0..n * k)
-                .map(|_| (rnd(&mut seed) * 16.0) as u8 % 16)
-                .collect();
-            let groups = k / g;
-            let scales: Vec<f32> = (0..n * groups).map(|_| 0.02).collect();
-            let zeros: Vec<f32> = (0..n * groups).map(|_| 8.0).collect();
-            let w = pack(&codes, n, k, g);
-            let weights = GroupWeights::in_place(&w, &scales, &zeros, n, k, g).unwrap();
-            let rows = 30;
-            let x: Vec<f32> = (0..rows * k).map(|_| rnd(&mut seed) * 2.0 - 1.0).collect();
-            let mut y = vec![0f32; rows * n];
-            let mut s = GroupScratch::default();
-            let mut t = Vec::new();
-            for _ in 0..500 {
-                let a = Instant::now();
-                weights.forward(&x, &mut y, &mut s);
-                t.push(a.elapsed().as_secs_f64());
-            }
-            t.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            println!(
-                "LinearQ4G {k} -> {n} on {rows} rows ({:?}): {:.4} ms",
-                weights.path,
-                t[t.len() / 2] * 1e3
+    fn quantized_rows_and_strided_columns_match_plain() {
+        let mut seed = 81;
+        for g in [4, 12, 16, 64, 68, 128] {
+            let (rows, n, k) = (7, 144, 2 * g);
+            let code: Vec<_> = (0..n * k).map(|_| (rnd(&mut seed) * 16.0) as u8).collect();
+            let w = pack(&code, n, k, g);
+            let scales = vec![0.02; 2 * n];
+            let zeros = vec![7.25; 2 * n];
+            let bias: Vec<_> = (0..n).map(|_| rnd(&mut seed) - 0.5).collect();
+            let plain =
+                GroupWeights::in_place_for(&w, &scales, &zeros, n, k, g, Path::Plain).unwrap();
+            let mut x: Vec<_> = (0..rows * k).map(|_| rnd(&mut seed) * 4.0 - 2.0).collect();
+            x[..k].fill(-0.0);
+            x[k] = f32::NAN;
+            x[2 * k - 1] = f32::NAN;
+            x[2 * k] = f32::INFINITY;
+            x[3 * k] = f32::NEG_INFINITY;
+            x[4 * k..5 * k].fill(f32::from_bits(1));
+            let mut q0 = vec![0; rows * k];
+            let mut xs0 = vec![(0.0, 0); rows];
+            let mut a0 = vec![0.0; rows * 2];
+            plain.quantize_rows_into(&x, &mut q0, &mut xs0, &mut a0);
+            // Keep the special rows for quantization; matmul needs finite scales.
+            let mut x_gemm = x.clone();
+            x_gemm[2 * k] = 1.0;
+            x_gemm[3 * k] = -1.0;
+            let mut want = vec![0.0; n * rows];
+            plain.forward_bias(
+                &x_gemm,
+                &mut want,
+                Some(&bias),
+                &mut GroupScratch::default(),
             );
+            for path in [
+                Path::Plain,
+                Path::Avx,
+                Path::Avx2,
+                Path::Vnni256,
+                Path::Vnni512,
+                Path::Dot,
+            ] {
+                if !has_path(path) {
+                    continue;
+                }
+                let w = GroupWeights::in_place_for(&w, &scales, &zeros, n, k, g, path).unwrap();
+                assert_eq!((w.n(), w.k(), w.g()), (n, k, g));
+                let mut s = GroupScratch::default();
+                w.quantize_rows(&x, &mut s.q, &mut s.xs, &mut s.a);
+                assert_eq!(s.q, q0, "{path:?} g={g}");
+                assert_eq!(s.a, a0);
+                for (&(s, z), &(s0, z0)) in s.xs.iter().zip(&xs0) {
+                    assert_eq!((s.to_bits(), z), (s0.to_bits(), z0));
+                }
+                w.quantize_rows(&x_gemm, &mut s.q, &mut s.xs, &mut s.a);
+                let stride = n + 7;
+                let marker = f32::NAN.to_bits();
+                let mut got = vec![f32::from_bits(marker); rows * stride];
+                for (start, end) in [(2, 7), (0, 2), (7, w.blocks())] {
+                    unsafe {
+                        w.codes_with_cols_ptr(
+                            &s.q,
+                            &s.a,
+                            &s.xs,
+                            rows,
+                            got.as_mut_ptr(),
+                            stride,
+                            Some(&bias),
+                            start,
+                            end,
+                        );
+                    }
+                    if start == 2 {
+                        for r in got.chunks_exact(stride) {
+                            assert!(r[..32]
+                                .iter()
+                                .chain(&r[112..])
+                                .all(|v| v.to_bits() == marker));
+                        }
+                    }
+                }
+                for (got, want) in got.chunks_exact(stride).zip(want.chunks_exact(n)) {
+                    assert!(
+                        got[..n]
+                            .iter()
+                            .zip(want)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "{path:?} g={g}"
+                    );
+                    assert!(got[n..].iter().all(|v| v.to_bits() == marker));
+                }
+            }
         }
     }
 }

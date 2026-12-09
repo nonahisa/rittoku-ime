@@ -28,17 +28,17 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::globals::{
     dll_dir, GUID_PRESERVED_KEY_OFF, GUID_PRESERVED_KEY_ON, GUID_PRESERVED_KEY_ONOFF,
-    WM_APP_CANDIDATE_CLICK, WM_APP_CONVERT_DONE, WM_APP_FIELD, WM_APP_PAIR_CARET, WM_APP_TOGGLE,
+    WM_APP_CANDIDATE_CLICK, WM_APP_CANDIDATE_PIN, WM_APP_CONVERT_DONE, WM_APP_FIELD, WM_APP_PAIR_CARET,
+    WM_APP_TOGGLE,
 };
 use crate::keymap::{OnOff, OnOffKeys};
 use crate::tsf::mode::{self, ModeItem, ModeState};
 use crate::tsf::mode_popup::ModePopup;
-use crate::ui::{self, CandidateUi};
+use crate::ui::gdi_window::GdiCandidateUi;
 use setsuna_core::child_daemon;
 use setsuna_core::config::{AppCfg, Config};
 use setsuna_core::engine_bridge::EngineBridge;
 use setsuna_core::engine_client::{EngineClient, Notify};
-use setsuna_core::rerank_client::{self, RerankClient};
 use setsuna_core::rewrite_client::{self, RewriteClient};
 
 #[implement(
@@ -65,6 +65,7 @@ pub(crate) struct Inner {
     pub(crate) thread_mgr_sink_cookie: Option<u32>,
     pub(crate) engine: EngineBridge,
     pub(crate) composition: Option<ITfComposition>,
+    pub(crate) preedit_attrs: bool,
     /// IME ON = romaji→hiragana conversion active; OFF = pass-through so the
     /// user can type English (including capital letters). Toggled by the
     /// on / off keys (`[frontend] toggle_keys`: Hankaku/Zenkaku, Alt+`) or
@@ -95,6 +96,7 @@ pub(crate) struct Inner {
     pub(crate) atom_input: u32,
     /// Atom for the converted (solid-underline) display attribute.
     pub(crate) atom_converted: u32,
+    pub(crate) atom_uncertain: u32,
     /// The last preedit string we actually wrote to the composition range.
     /// Consulted before every `UpdatePreedit` so a SetText that would be
     /// a no-op (new text == last text) can be skipped — some TSF hosts
@@ -109,10 +111,7 @@ pub(crate) struct Inner {
     /// オリジナルIME：OnTestKeyDown で食べると決めた自分の矢印（続く OnKeyDown も食べる）
     pub(crate) own_arrow_eaten: Option<u32>,
     /// Floating candidate window. None until ActivateEx creates one.
-    /// Held behind the `CandidateUi` trait so the GDI popup
-    /// (`ui::gdi_window::GdiCandidateUi`) can be swapped for a future
-    /// Direct2D / WinUI / Tauri impl without touching the TIP plumbing.
-    pub(crate) candidate_window: Option<Rc<RefCell<Box<dyn CandidateUi>>>>,
+    pub(crate) candidate_window: Option<Rc<RefCell<GdiCandidateUi>>>,
     /// Configurable symbol outputs keyed by names such as `slash` or
     /// `shift_8`.
     pub(crate) symbols: BTreeMap<String, String>,
@@ -134,11 +133,10 @@ pub(crate) struct Inner {
     pub(crate) config_stamp: Option<(SystemTime, u64)>,
     /// When the file was last looked at from the key path.
     pub(crate) config_checked: Option<Instant>,
-    /// What the engine client, the reranker and the candidate window were
-    /// made with (`[engine]`, `[rerank]`, `[ui]` as `Debug` prints them):
+    /// What the engine client and the candidate window were
+    /// made with (`[engine]`, `[ui]` as `Debug` prints them):
     /// made again only when that changed.
     pub(crate) engine_started: Option<String>,
-    pub(crate) reranker_started: Option<String>,
     pub(crate) window_made: Option<String>,
     /// No engine client: when to try starting one again.
     pub(crate) engine_retry_at: Option<Instant>,
@@ -206,6 +204,7 @@ impl SetsunaTextService {
                 thread_mgr_sink_cookie: None,
                 engine: EngineBridge::new(None),
                 composition: None,
+                preedit_attrs: false,
                 enabled: true,
                 open_close: None,
                 mode: None,
@@ -216,6 +215,7 @@ impl SetsunaTextService {
                 quiet_mode_change: false,
                 atom_input: 0,
                 atom_converted: 0,
+                atom_uncertain: 0,
                 last_preedit: String::new(),
                 pair_caret: None,
                 own_arrows: None,
@@ -231,7 +231,6 @@ impl SetsunaTextService {
                 config_stamp: None,
                 config_checked: None,
                 engine_started: None,
-                reranker_started: None,
                 window_made: None,
                 engine_retry_at: None,
                 swap_in: None,
@@ -322,7 +321,12 @@ unsafe extern "system" fn notify_wnd_proc(
 ) -> LRESULT {
     let ours = matches!(
         msg,
-        WM_APP_CONVERT_DONE | WM_APP_TOGGLE | WM_APP_CANDIDATE_CLICK | WM_APP_FIELD | WM_APP_PAIR_CARET
+        WM_APP_CONVERT_DONE
+            | WM_APP_TOGGLE
+            | WM_APP_CANDIDATE_CLICK
+            | WM_APP_CANDIDATE_PIN
+            | WM_APP_FIELD
+            | WM_APP_PAIR_CARET
     ) || (msg == WM_TIMER && wparam.0 == TIMER_DEFERRED);
     if !ours {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -353,6 +357,7 @@ unsafe extern "system" fn notify_wnd_proc(
             let _ = svc.toggle_enabled(None);
         }
         WM_APP_CANDIDATE_CLICK => on_candidate_click(svc, wparam.0),
+        WM_APP_CANDIDATE_PIN => on_candidate_pin(svc, wparam.0),
         WM_APP_FIELD => svc.on_field(wparam.0 & 1 != 0, wparam.0 & 2 != 0),
         WM_APP_PAIR_CARET => {
             let (pending, client_id) = {
@@ -378,7 +383,7 @@ unsafe extern "system" fn notify_wnd_proc(
     LRESULT(0)
 }
 
-/// The timer of a deferred preedit (`[rerank] defer_ms`).
+/// The timer of the bridge's idle work (`EngineBridge::deferred_for`).
 const TIMER_DEFERRED: usize = 0x5E7;
 
 /// Set the deferred preedit's timer when one waits.
@@ -399,7 +404,7 @@ fn arm_deferred(svc: &SetsunaTextService_Impl) {
     }
 }
 
-/// The deferred preedit's deadline: the engine's top without the reranked one.
+/// The idle work's deadline (`EngineBridge::tick`).
 fn on_deferred_deadline(svc: &SetsunaTextService_Impl) {
     let actions = {
         let Ok(mut inner) = svc.inner.try_borrow_mut() else {
@@ -440,6 +445,24 @@ fn on_candidate_click(svc: &SetsunaTextService_Impl, index: usize) {
     }
 }
 
+fn on_candidate_pin(svc: &SetsunaTextService_Impl, index: usize) {
+    let actions = {
+        let Ok(mut inner) = svc.inner.try_borrow_mut() else {
+            return;
+        };
+        let out = inner.engine.handle_pin_candidate(index);
+        if !out.consumed {
+            return;
+        }
+        out.actions
+    };
+    if let Some(context) = focused_context(svc) {
+        if let Err(e) = crate::tsf::key_event_sink::apply_actions(svc, &context, actions) {
+            setsuna_core::diagnostics::log(format!("candidate pin apply failed: {e:?}"));
+        }
+    }
+}
+
 /// The context of the document that has the focus.
 pub(crate) fn focused_context(svc: &SetsunaTextService_Impl) -> Option<ITfContext> {
     let tm = svc.inner.try_borrow().ok()?.thread_mgr.clone()?;
@@ -465,6 +488,9 @@ fn on_async_done(svc: &SetsunaTextService_Impl) {
     };
     if actions.is_empty() {
         setsuna_core::diagnostics::log("on_async_done no actions");
+        // a key took the result as it came (`settle_live`): what it left for
+        // later (the whole list, the underlines) still comes in time
+        arm_deferred(svc);
         return;
     }
     setsuna_core::diagnostics::log(if setsuna_core::diagnostics::log_typed_text() {
@@ -487,8 +513,11 @@ fn on_async_done(svc: &SetsunaTextService_Impl) {
     arm_deferred(svc);
 }
 
-fn resolve_display_atoms() -> (u32, u32) {
-    use crate::globals::{GUID_DISPLAY_ATTRIBUTE_CONVERTED, GUID_DISPLAY_ATTRIBUTE_INPUT};
+fn resolve_display_atoms() -> (u32, u32, u32) {
+    use crate::globals::{
+        GUID_DISPLAY_ATTRIBUTE_CONVERTED, GUID_DISPLAY_ATTRIBUTE_INPUT,
+        GUID_DISPLAY_ATTRIBUTE_UNCERTAIN,
+    };
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     unsafe {
         let cat_mgr: Result<ITfCategoryMgr> =
@@ -499,11 +528,14 @@ fn resolve_display_atoms() -> (u32, u32) {
                 let converted = m
                     .RegisterGUID(&GUID_DISPLAY_ATTRIBUTE_CONVERTED)
                     .unwrap_or(0);
-                (input, converted)
+                let uncertain = m
+                    .RegisterGUID(&GUID_DISPLAY_ATTRIBUTE_UNCERTAIN)
+                    .unwrap_or(0);
+                (input, converted, uncertain)
             }
             Err(e) => {
                 tracing::warn!("CategoryMgr unavailable, no display attributes: {}", e);
-                (0, 0)
+                (0, 0, 0)
             }
         }
     }
@@ -553,14 +585,9 @@ fn config_path() -> Option<PathBuf> {
 
 /// The installer's list of the files the IME runs or loads
 /// (`installed.toml` beside the IME DLL, in its directory under Program
-/// Files, which only administrators can write); none when there is none
-/// (the files beside the DLL are found as before).
+/// Files, which only administrators can write).
 fn installed_files() -> Config {
-    dll_dir()
-        .map(|d| d.join("installed.toml"))
-        .filter(|p| p.is_file())
-        .and_then(|p| Config::load_from_path(&p).ok())
-        .unwrap_or_default()
+    dll_dir().map_or_else(Config::default, |d| Config::installed_in(&d))
 }
 
 /// The file's modification time and size: a save changes them.
@@ -586,6 +613,9 @@ fn config_for_process(cfg: &Config, secure: bool) -> (Config, Option<AppCfg>) {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let (mut cfg, app) = cfg.for_app(&process);
+    if !setsuna_core::config::process_is_elevated() {
+        cfg = cfg.with_install(&installed_files());
+    }
     // elevated, the files the IME runs and loads come from the installer's
     // list only: config.toml is the user's to change, from any process.
     // Nor does what is typed there go where that file says or into the
@@ -778,29 +808,36 @@ impl SetsunaTextService_Impl {
 
     /// Set the service up as `cfg` says: the candidate window (made again
     /// when `[ui]` changed), the engine client (started again when
-    /// `[engine]` changed or there is none), the reranker, the bridge's
+    /// `[engine]` changed or there is none), the bridge's
     /// frontend settings, learning, lexicon and predictor, the rewriter,
     /// the mode notice and the on / off keys. Never while composing.
     fn apply_config(&self, cfg: Config) {
         setsuna_core::diagnostics::set_log_typed_text(cfg.diagnostics.log_typed_text);
         let notify_hwnd = self.inner.borrow().notify_hwnd;
 
-        // The candidate window, made (hidden) through `ui::default_ui` so a
-        // swap is a one-line change; a click in it picks through the notify
-        // HWND, on the UI thread like a key.
+        // The candidate window, made hidden; a click in it picks through the
+        // notify HWND, on the UI thread like a key.
         let window_key = format!("{:?}", cfg.ui);
         let window = {
             let inner = self.inner.borrow();
             (inner.candidate_window.is_none() || inner.window_made.as_ref() != Some(&window_key))
                 .then(|| {
-                    let w: Rc<RefCell<Box<dyn CandidateUi>>> =
-                        Rc::new(RefCell::new(ui::default_ui(&cfg)));
+                    let w = Rc::new(RefCell::new(GdiCandidateUi::new(&cfg)));
                     let hwnd_raw = notify_hwnd.0 as isize;
                     w.borrow_mut()
                         .set_on_select(Box::new(move |index: usize| unsafe {
                             let _ = PostMessageW(
                                 HWND(hwnd_raw as *mut core::ffi::c_void),
                                 WM_APP_CANDIDATE_CLICK,
+                                WPARAM(index),
+                                LPARAM(0),
+                            );
+                        }));
+                    w.borrow_mut()
+                        .set_on_pin(Box::new(move |index: usize| unsafe {
+                            let _ = PostMessageW(
+                                HWND(hwnd_raw as *mut core::ffi::c_void),
+                                WM_APP_CANDIDATE_PIN,
                                 WPARAM(index),
                                 LPARAM(0),
                             );
@@ -817,7 +854,7 @@ impl SetsunaTextService_Impl {
             !inner.engine.has_client() || inner.engine_started.as_ref() != Some(&engine_key)
         };
         let client: Option<Box<dyn EngineClient>> = if needs_client {
-            child_daemon::spawn_with_config(&cfg, dll_dir().as_deref(), poster(notify_hwnd))
+            child_daemon::spawn_with_config(&cfg, poster(notify_hwnd))
         } else {
             None
         };
@@ -831,23 +868,6 @@ impl SetsunaTextService_Impl {
             client.is_some() || !needs_client,
             !needs_client
         ));
-        // the reranker wakes the UI thread the same way; a new bridge needs a new one
-        let rerank_key = format!("{:?}", cfg.rerank);
-        let needs_reranker = needs_client || {
-            let inner = self.inner.borrow();
-            !inner.engine.has_reranker() || inner.reranker_started.as_ref() != Some(&rerank_key)
-        };
-        let reranker: Option<Box<dyn RerankClient>> = if needs_reranker {
-            rerank_client::spawn_with_config(&cfg, dll_dir().as_deref(), poster(notify_hwnd))
-        } else {
-            None
-        };
-        setsuna_core::diagnostics::log(format!(
-            "rerank_client={} reused={}",
-            reranker.is_some() || !needs_reranker,
-            !needs_reranker
-        ));
-
         let (on_off_keys, bad_keys) = OnOffKeys::from_config(&cfg.frontend);
         if !bad_keys.is_empty() {
             setsuna_core::diagnostics::log(format!("on / off keys not understood: {bad_keys:?}"));
@@ -870,16 +890,9 @@ impl SetsunaTextService_Impl {
             } else {
                 inner.engine.reset_preserving_client(&cfg.frontend);
             }
-            if needs_reranker {
-                inner.reranker_started = reranker.as_ref().map(|_| rerank_key);
-                inner.engine.set_reranker(reranker, &cfg.rerank);
-            } else {
-                inner.engine.set_rerank_config(&cfg.rerank);
-            }
             inner
                 .engine
                 .set_learning(setsuna_core::learning::Learning::open(&cfg.learning));
-            inner.engine.set_ngram(&cfg.ngram);
             inner.engine.set_lexicon(&cfg.lexicon);
             // the candidates hidden with Ctrl+Delete are a file of the
             // user's profile written with what was typed: none on a secure
@@ -892,12 +905,21 @@ impl SetsunaTextService_Impl {
                     .then(setsuna_core::hidden::Hidden::open)
                     .flatten(),
             );
+            inner.engine.set_pinned(
+                keeps_history
+                    .then(setsuna_core::pinned::Pinned::open)
+                    .flatten(),
+            );
+            inner
+                .engine
+                // rittoku: 試しの窓の中では、こまんどの切り替えを作者の config.toml へ書かない
+                .set_saves_settings(keeps_history && !in_app_container() && !setsuna_core::config::trial());
             inner.engine.use_user_dictionary_file();
             inner.engine.open_predictor(&cfg.frontend);
             // the GDI window shows 10 per page, labelled 1–9, 0
             inner
                 .engine
-                .set_candidate_paging(crate::tsf::candidate_window::page_size(&cfg), true);
+                .set_candidate_paging(setsuna_core::config::PAGE_SIZE, true);
             if let Some(w) = window {
                 gone.1 = inner.candidate_window.replace(w);
                 inner.window_made = Some(window_key);
@@ -918,13 +940,7 @@ impl SetsunaTextService_Impl {
         };
         if needs_rewriter || !cfg.rewriter.enabled {
             let rewriter = needs_rewriter
-                .then(|| {
-                    rewrite_client::spawn_with_config(
-                        &cfg,
-                        dll_dir().as_deref(),
-                        poster(notify_hwnd),
-                    )
-                })
+                .then(|| rewrite_client::spawn_with_config(&cfg, poster(notify_hwnd)))
                 .flatten();
             let mut inner = self.inner.borrow_mut();
             inner.rewriter_started = rewriter.as_ref().map(|_| cfg.rewriter.clone());
@@ -1036,7 +1052,7 @@ impl SetsunaTextService_Impl {
         let swap = self.inner.borrow_mut().swap_in.take();
 
         // Resolve display attribute atoms once per activation.
-        let (atom_input, atom_converted) = resolve_display_atoms();
+        let (atom_input, atom_converted, atom_uncertain) = resolve_display_atoms();
 
         // Load TOML config so the same instance can flow to both the
         // daemon spawn (engine flags) and the UI factory (font/colors/page).
@@ -1076,6 +1092,7 @@ impl SetsunaTextService_Impl {
             inner.activate_flags = dwflags;
             inner.atom_input = atom_input;
             inner.atom_converted = atom_converted;
+            inner.atom_uncertain = atom_uncertain;
             inner.notify_hwnd = notify_hwnd;
             inner.config_path = path;
             inner.config_stamp = stamp;

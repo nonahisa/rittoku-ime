@@ -164,6 +164,34 @@ begin
   Result := 'SOFTWARE\Microsoft\CTF\TIP\{C3F4DFA2-6E28-4AA0-9DAA-407B575EF52D}\LanguageProfile\0x00000411\{ACEB29C0-964E-4FF1-8BDC-B507AAB78873}';
 end;
 
+// <Dir> の下の、名前が数字で始まるフォルダーのうち <Keep> でないものを消す（消せなかった数と名前は試しの記録へ。止めない）
+procedure RemoveOldStaging(const Dir, Keep: String);
+var
+  F: TFindRec;
+  Removed, Failed: Integer;
+begin
+  Removed := 0;
+  Failed := 0;
+  if FindFirst(Dir + '\*', F) then begin
+    try
+      repeat
+        if ((F.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) and (F.Name <> '.') and (F.Name <> '..')
+           and (CompareText(F.Name, Keep) <> 0) and (Length(F.Name) > 0) and (F.Name[1] >= '0') and (F.Name[1] <= '9') then begin
+          if DelTree(Dir + '\' + F.Name, True, True, True) then
+            Removed := Removed + 1
+          else begin
+            Failed := Failed + 1;
+            TrialNote('途中の置き場を消せなかった：' + F.Name);
+          end;
+        end;
+      until not FindNext(F);
+    finally
+      FindClose(F);
+    end;
+  end;
+  TrialNote('途中の置き場の古い版を消した：' + IntToStr(Removed) + '・消せなかった：' + IntToStr(Failed));
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Root, Dll, Args, Icon, Cur: String;
@@ -268,6 +296,11 @@ begin
     if Exec(Root + '\rittoku-ime-core.exe', 'split-learning', Root, SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) and ForceDirectories(ExtractFileDir(SplitMark)) then
       SaveStringToFile(SplitMark, GetDateTimeString('yyyy-mm-dd hh:nn:ss', '-', ':') + #13#10, False);
   end;
+  // 6. 前に入れた版の途中の置き場（入れる途中\<版>）を消す（
+  //    前は消していなかったので、入れるたびに1つ（30〜44MB）残り、0.7.2〜0.9.0-beta.14 の17個がたまっていた）。
+  //    ここへ来るのは入れ替えが通ったときだけ。いま入れた版（{app}）は残す（外し役の記録が指す）。
+  //    消すのは名前が数字で始まる版のフォルダーだけ（前の版へ戻す.ps1 が使う「戻す前-…」「前の版-移す」には触れない）
+  RemoveOldStaging(Root + '\入れる途中', ExtractFileName(ExpandConstant('{app}')));
 end;
 
 // 外すとき：先に IME の登録を外す。断られたり外せなかったりしたら、外すのをやめる（部品を消すと、登録が消えた道を指して残り、

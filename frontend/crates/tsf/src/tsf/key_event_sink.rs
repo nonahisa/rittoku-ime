@@ -12,7 +12,7 @@ use crate::keymap::{classify_vk, Mods, OnOff};
 use crate::placement::Rect;
 use crate::tsf::edit_session::ActionEditSession;
 use crate::tsf::text_input_processor::SetsunaTextService_Impl;
-use setsuna_core::engine_bridge::{Action, KeyKind};
+use setsuna_core::engine_bridge::{Action, KeyKind, LIVE_SETTLE};
 
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // OnPreservedKey takes *const GUID per the TSF interface
 impl ITfKeyEventSink_Impl for SetsunaTextService_Impl {
@@ -168,6 +168,24 @@ impl SetsunaTextService_Impl {
                 apply_actions(self, context, outcome.actions)?;
             }
             return Ok(BOOL::from(outcome.consumed));
+        }
+
+        // rittoku: 実装の残り 65：変換中の Ctrl＋R で、選んでいる候補と読みを単語の登録へ（窓は開いたまま）
+        if self.ctrl_register(vk) {
+            let outcome = self.inner.borrow_mut().engine.register_shown_candidate();
+            if outcome.is_some() {
+                self.run_menu_request();
+            }
+            return Ok(TRUE);
+        }
+
+        // rittoku: 実装の残り 96：何も打っていないときの［無変換］で、カーソルの前の直前の確定を再変換
+        if vk == VK_NONCONVERT {
+            if let Some(context) = pic {
+                if let Some(sel) = self.last_commit_wanted(context, vk) {
+                    return self.reconvert_selected(context, sel);
+                }
+            }
         }
 
         // オリジナルIME（IME-F-08）：執筆の道具のキーは、変換中の字を確定してからアプリへ渡す（OnTestKeyDown で受けて、
@@ -327,7 +345,11 @@ impl SetsunaTextService_Impl {
         }
 
         if let Some(context) = pic {
-            apply_actions(self, context, outcome.actions)?;
+            let settled = self.inner.borrow_mut().engine.settle_live(LIVE_SETTLE);
+            if !settled.is_empty() {
+                setsuna_core::diagnostics::log("OnKeyDown: the conversion came in");
+            }
+            apply_actions(self, context, merge_settled(outcome.actions, settled))?;
             self.run_menu_request();
             setsuna_core::diagnostics::log("OnKeyDown consumed with context");
             return Ok(TRUE);
@@ -343,6 +365,13 @@ impl SetsunaTextService_Impl {
             return true;
         }
         if self.ctrl_conversion(vk).is_some() || self.ctrl_forget(vk) || self.commit_then_pass(vk) {
+            return true;
+        }
+        // rittoku: 変換中の Ctrl＋R（単語の登録）・何も打っていないときの［無変換］（直前の確定の選び直し）。key_down と同じ見分け
+        if self.ctrl_register(vk) {
+            return true;
+        }
+        if vk == VK_NONCONVERT && pic.is_some_and(|c| self.last_commit_wanted(c, vk).is_some()) {
             return true;
         }
         // rittoku: 字を選んで変換キー：再変換（key_down と同じ見分け）
@@ -629,6 +658,39 @@ fn win_down() -> bool {
     unsafe { GetKeyState(0x5B) < 0 || GetKeyState(0x5C) < 0 }
 }
 
+/// A key's actions and those of the conversion it asked for, taken in while
+/// it was handled (`settle_live`): the conversion's preedit stands for the
+/// key's, and the last of the conversions' for those before it (a prefix's
+/// and the whole reading's both came), so the text is edited once; what the
+/// key committed before it stays.
+fn merge_settled(mut actions: Vec<Action>, settled: Vec<Action>) -> Vec<Action> {
+    let mut settled_once: Vec<Action> = Vec::with_capacity(settled.len());
+    for a in settled {
+        if matches!(a, Action::UpdatePreedit { .. }) {
+            settled_once.retain(|b| !matches!(b, Action::UpdatePreedit { .. }));
+        }
+        settled_once.push(a);
+    }
+    let settled = settled_once;
+    if settled
+        .iter()
+        .any(|a| matches!(a, Action::UpdatePreedit { .. }))
+    {
+        let from = actions
+            .iter()
+            .rposition(|a| matches!(a, Action::Commit { .. } | Action::EndComposition))
+            .map_or(0, |i| i + 1);
+        let mut i = 0;
+        actions.retain(|a| {
+            let keep = i < from || !matches!(a, Action::UpdatePreedit { .. });
+            i += 1;
+            keep
+        });
+    }
+    actions.extend(settled);
+    actions
+}
+
 pub(crate) fn apply_actions(
     service: &SetsunaTextService_Impl,
     context: &ITfContext,
@@ -665,9 +727,14 @@ pub(crate) fn apply_actions(
     // window or an F6–F10 form) is one focused segment, set apart from
     // typing; while typing with the caret moved off the end, the caret is
     // shown where it is (and a move alone is not a no-op).
-    let (converting, caret) = {
+    // rittoku: 元の右クリックの固定の印（「固」）は pins（Rittoku の「もしかして」の marks と分ける）
+    let (converting, caret, pins) = {
         let inner = service.inner.borrow();
-        (inner.engine.is_converting(), inner.engine.caret())
+        (
+            inner.engine.is_converting(),
+            inner.engine.caret(),
+            inner.engine.pinned_indices(),
+        )
     };
     let preedit_key = |text: &str| match caret {
         Some(c) => format!("{text}\u{1}{c}"),
@@ -717,17 +784,28 @@ pub(crate) fn apply_actions(
         }
     }
 
-    let (composition_snapshot, client_id, atom_input, atom_converted, candidate_window) = {
+    let (
+        composition_snapshot,
+        preedit_attrs_snapshot,
+        client_id,
+        atom_input,
+        atom_converted,
+        atom_uncertain,
+        candidate_window,
+    ) = {
         let inner = service.inner.borrow();
         (
             inner.composition.clone(),
+            inner.preedit_attrs,
             inner.client_id,
             inner.atom_input,
             inner.atom_converted,
+            inner.atom_uncertain,
             inner.candidate_window.clone(),
         )
     };
     let composition_cell = Rc::new(RefCell::new(composition_snapshot));
+    let preedit_attrs = Rc::new(std::cell::Cell::new(preedit_attrs_snapshot));
     let composition_sink: ITfCompositionSink = service.cast_interface()?;
 
     let session_actions_snapshot: Vec<Action> = edit_actions.clone();
@@ -741,9 +819,9 @@ pub(crate) fn apply_actions(
             edit_actions,
             composition_cell.clone(),
             composition_sink,
-            atom_input,
-            atom_converted,
+            (atom_input, atom_converted, atom_uncertain),
             caret,
+            preedit_attrs.clone(),
         );
         session.start_range = start_range;
         session.restore = restore;
@@ -751,6 +829,7 @@ pub(crate) fn apply_actions(
         let pair_caret = session.pair_caret.clone();
         let pair_arrows = session.pair_arrows.clone();
         let edit_session: ITfEditSession = session.into();
+        let started = std::time::Instant::now();
         unsafe {
             let hr = context.RequestEditSession(
                 client_id,
@@ -762,7 +841,10 @@ pub(crate) fn apply_actions(
                 tracing::warn!("RequestEditSession failed: {:?}", hr);
                 setsuna_core::diagnostics::log(format!("RequestEditSession failed: {hr:?}"));
             } else {
-                setsuna_core::diagnostics::log(format!("RequestEditSession OK: {hr:?}"));
+                setsuna_core::diagnostics::log(format!(
+                    "RequestEditSession OK: {hr:?} in {:.2} ms",
+                    started.elapsed().as_secs_f64() * 1000.0
+                ));
             }
         }
         panicked = failed.get();
@@ -796,6 +878,7 @@ pub(crate) fn apply_actions(
     {
         let mut inner = service.inner.borrow_mut();
         inner.composition = composition_cell.borrow().clone();
+        inner.preedit_attrs = preedit_attrs.get() && inner.composition.is_some();
         // Track the last-rendered preedit so the next apply_actions call
         // can dedup no-op SetText. Walk session_actions in order so the
         // latest UpdatePreedit / Commit wins.
@@ -826,6 +909,24 @@ pub(crate) fn apply_actions(
             inner.engine.is_active() && !inner.engine.is_converting(),
         )
     };
+    // rittoku: 欄の書く向きをまだ知らなければ、変換中の字の画面の形で見分けてブリッジへ（記号の隣の数字を縦書きでは切る。
+    //）。分かれば欄が替わるまで測らない（forget_context で測り直す）
+    if active && service.inner.borrow().engine.vertical_hint().is_none() {
+        if let Some(r) = current_caret_screen_rect(context, client_id, &composition_cell, 0) {
+            let chars = service.inner.borrow().engine.shown_chars();
+            if let Some(v) = crate::placement::writing_direction_of(r, chars) {
+                // 決めた時の形を数だけ書く（横書きの Chrome の欄で、記号の隣の数字が効かなかった。
+                // 半角1字の形〔幅が狭く縦に長い〕を縦書きと見誤った見込み。形を見てから縦の条件を決める）
+                setsuna_core::diagnostics::log(format!(
+                    "direction: {} w={} h={} n={chars}",
+                    if v { "vertical" } else { "horizontal" },
+                    r.right - r.left,
+                    r.bottom - r.top
+                ));
+                service.inner.borrow_mut().engine.set_vertical_hint(Some(v));
+            }
+        }
+    }
     let shows_or_hides = |actions: &[Action]| {
         actions.iter().any(|a| {
             matches!(
@@ -870,6 +971,7 @@ pub(crate) fn apply_actions(
                     // `None` keeps the previous position: only when the
                     // caret query actually returned a rect
                     let at = anchor(0);
+                    cw.borrow_mut().set_pins(&pins);
                     // オリジナルIME：「もしかして」の行に印
                     let marks = service.inner.borrow().engine.typo_marks(&list);
                     cw.borrow_mut().show_marked(&list, selected, at, &marks);
@@ -877,6 +979,7 @@ pub(crate) fn apply_actions(
                 Action::ShowSegmentCandidates { list, selected, at } => {
                     // under the focused segment
                     let at = anchor(at as i32);
+                    cw.borrow_mut().set_pins(&pins);
                     cw.borrow_mut().show(&list, selected, at);
                 }
                 Action::HideCandidates => {
@@ -890,7 +993,9 @@ pub(crate) fn apply_actions(
                     cw.borrow_mut().set_status(&text);
                 }
                 Action::ShowLookahead { lines, selected } => {
-                    cw.borrow_mut().set_lookahead(&lines.0, selected);
+                    // 六徳 IME：一覧の窓が無いとき（打っている間）は、先読みの行だけの小窓を変換中の字の下に
+                    let at = anchor(0);
+                    cw.borrow_mut().show_lookahead(&lines.0, selected, at);
                 }
                 _ => {}
             }
@@ -1047,8 +1152,10 @@ pub(crate) struct Field {
     /// Marked private: no context, no rewrite, nothing learned.
     pub private: bool,
     /// Starts with the IME off, as Mozc's `tip_input_mode_manager` does
-    /// (a URL, an e-mail address, a number, a phone number, a time,
-    /// half-width alphanumerics): the user may turn it on there.
+    /// (an e-mail address, a number, a phone number, a time, half-width
+    /// alphanumerics): the user may turn it on there. Not a URL's, a field
+    /// like any other: a browser's address bar is one (Firefox's for an
+    /// input method it does not know), where a search is typed in Japanese.
     pub starts_off: bool,
     /// A password or a PIN: the IME never composes there (it starts off
     /// too, and keys go to the app even when the user turns it on).
@@ -1066,8 +1173,7 @@ fn field_of(scopes: &[InputScope]) -> Field {
         || scopes.iter().any(|s| {
             matches!(
                 *s,
-                IS_URL
-                    | IS_EMAIL_USERNAME
+                IS_EMAIL_USERNAME
                     | IS_EMAIL_SMTPEMAILADDRESS
                     | IS_NUMBER
                     | IS_DIGITS
@@ -1222,6 +1328,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_settled_conversion_stands_for_the_keys_preedit() {
+        let pre = |t: &str| Action::UpdatePreedit { text: t.into() };
+        let commit = |t: &str| Action::Commit { text: t.into() };
+        assert_eq!(
+            merge_settled(vec![pre("きしゃ")], vec![pre("記者")]),
+            vec![pre("記者")]
+        );
+        // what the key committed stays, before the new composition's
+        assert_eq!(
+            merge_settled(vec![commit("今日は。"), pre("あ")], vec![pre("亜")]),
+            vec![commit("今日は。"), pre("亜")]
+        );
+        // nothing came in: the key's as they were
+        assert_eq!(
+            merge_settled(vec![pre("きしゃ")], vec![]),
+            vec![pre("きしゃ")]
+        );
+        // a prefix's conversion and the whole reading's: the last one
+        assert_eq!(
+            merge_settled(vec![pre("きしゃの")], vec![pre("記者の"), pre("汽車の")]),
+            vec![pre("汽車の")]
+        );
+    }
+
+    #[test]
     fn character_keys_are_logged_without_their_code() {
         // A, Z, 0, 9, numpad 5, ";", "[", "\\" (JIS)
         for vk in [0x41, 0x5A, 0x30, 0x39, 0x65, 0xBA, 0xDB, 0xE2] {
@@ -1253,9 +1384,11 @@ mod tests {
     }
 
     #[test]
-    fn a_url_field_starts_off_a_password_field_never_composes() {
-        let url = field_of(&[IS_URL]);
-        assert!(url.starts_off && !url.secret && !url.private);
+    fn a_url_field_is_any_other_a_password_field_never_composes() {
+        // a browser's address bar
+        assert_eq!(field_of(&[IS_URL]), Field::default());
+        let email = field_of(&[IS_EMAIL_SMTPEMAILADDRESS]);
+        assert!(email.starts_off && !email.secret && !email.private);
         let password = field_of(&[IS_PASSWORD]);
         assert!(password.starts_off && password.secret && password.private);
         let pin = field_of(&[IS_DEFAULT, IS_NUMERIC_PIN]);

@@ -1,12 +1,12 @@
 //! Shared transport, process, thread and framing helpers for the helper
-//! daemon clients (engine, reranker, rewriter).
+//! daemon clients (engine, rewriter).
 
 #[cfg(windows)]
 pub(crate) mod pipe;
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -75,29 +75,6 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Locate a helper executable via `env_var` first, then next to `module_dir`.
-pub(crate) fn find_exe(
-    env_var: &str,
-    module_dir: Option<&Path>,
-    exe_name: &str,
-) -> Option<PathBuf> {
-    if let Some(p) = crate::config::env_path(env_var) {
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    module_dir.map(|d| d.join(exe_name)).filter(|p| p.is_file())
-}
-
-/// Log path for a helper daemon's stderr, ensuring its parent directory exists.
-pub(crate) fn stderr_log_path(name: &str) -> Option<PathBuf> {
-    let path = crate::diagnostics::log_path(name)?;
-    if let Some(parent) = path.parent() {
-        let _ = crate::private_file::create_dir_all(parent);
-    }
-    Some(path)
-}
-
 /// A spawned helper daemon with its piped stdin/stdout extracted.
 pub(crate) struct SpawnedChild {
     pub child: Child,
@@ -133,6 +110,14 @@ pub(crate) fn spawn_child(
     }
     let mut child = cmd.spawn()?;
     crate::diagnostics::log(format!("{label} child pid={}", child.id()));
+    #[cfg(windows)]
+    match setsuna_pipe::win::place_on_largest_l3(child.id()) {
+        Ok(Some(mask)) => crate::diagnostics::log(format!(
+            "{label} child kept to the processors {mask:#x} (the largest L3)"
+        )),
+        Ok(None) => {}
+        Err(e) => crate::diagnostics::log(format!("{label} child: its processors not set: {e}")),
+    }
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         kill_and_wait(&mut child);
         return Err(io::Error::other("child stdio not piped"));

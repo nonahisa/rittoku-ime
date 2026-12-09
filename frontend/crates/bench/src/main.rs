@@ -47,17 +47,13 @@ enum Cmd {
         #[arg(long, value_delimiter = ',')]
         only: Vec<String>,
         #[arg(long)]
-        no_rerank: bool,
-        #[arg(long)]
         no_lexicon: bool,
         /// Keep the context of the rows before, as a field TSF cannot read.
         #[arg(long)]
         carry: bool,
         #[arg(long)]
         manifest: Option<PathBuf>,
-        /// Settings from this file instead of the user's config.toml, each
-        /// ${KAIRO_*} in it replaced by that variable: a run under Kairo
-        /// (kairo.toml) names the directories it is handed.
+        /// Settings from this file instead of the user's config.toml
         #[arg(long)]
         config: Option<PathBuf>,
         /// Keys this far apart; 0: one after another without waiting.
@@ -68,6 +64,24 @@ enum Cmd {
         /// Enter at the earliest this long after Space.
         #[arg(long, default_value_t = 500)]
         look_ms: u64,
+        #[arg(long, default_value_t = usize::MAX)]
+        limit: usize,
+    },
+    Uncertain {
+        #[arg(long, default_value = "crates/bench/sets/v1")]
+        sets: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+        #[arg(long)]
+        no_lexicon: bool,
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value_t = 100)]
+        quiet_ms: u64,
         #[arg(long, default_value_t = usize::MAX)]
         limit: usize,
     },
@@ -118,7 +132,6 @@ fn main() -> Result<()> {
             sets,
             out,
             only,
-            no_rerank,
             no_lexicon,
             carry,
             manifest,
@@ -131,7 +144,6 @@ fn main() -> Result<()> {
             let rows = set::load(&sets, &only)?;
             let opts = harness::Options {
                 config,
-                rerank: !no_rerank,
                 lexicon: !no_lexicon,
                 carry,
                 manifest,
@@ -171,6 +183,39 @@ fn main() -> Result<()> {
                 score::percentile(&mut space, 0.5),
                 score::percentile(&mut space, 0.95),
             );
+        }
+        Cmd::Uncertain {
+            sets,
+            out,
+            only,
+            no_lexicon,
+            manifest,
+            config,
+            quiet_ms,
+            limit,
+        } => {
+            let rows = set::load(&sets, &only)?;
+            let opts = harness::Options {
+                config,
+                lexicon: !no_lexicon,
+                carry: false,
+                manifest,
+                key_ms: 0,
+                quiet_ms,
+                look_ms: 0,
+                limit,
+            };
+            let mut h = harness::Harness::new(opts)?;
+            let mut f = std::io::BufWriter::new(std::fs::File::create(&out)?);
+            for (k, row) in rows.iter().take(limit).enumerate() {
+                if let Some(v) = h.check_row(row)? {
+                    writeln!(f, "{v}")?;
+                }
+                if (k + 1) % 100 == 0 {
+                    eprintln!("{}/{}", k + 1, rows.len().min(limit));
+                }
+            }
+            f.flush()?;
         }
         #[cfg(windows)]
         Cmd::Tsf(args) => tsf::run(args)?,
@@ -387,7 +432,7 @@ fn rank(run: &std::path::Path, lexicons: &[String], items: Option<&std::path::Pa
                     scores: scores.clone(),
                     ..Default::default()
                 };
-                order_candidates(l.as_ref(), None, &mut r);
+                order_candidates(l.as_ref(), &mut r);
                 right[k] += usize::from(r.candidates.first().is_some_and(|c| refs.contains(c)));
                 lists.insert(
                     name.clone(),
@@ -446,8 +491,8 @@ fn check(sets: &std::path::Path, analyze: bool) -> Result<()> {
     if !analyze {
         return Ok(());
     }
-    use setsuna_core::engine_client::EngineClient;
-    let cfg = setsuna_core::config::Config::load_default();
+    use setsuna_core::engine_client::{AnalyzeRequest, EngineClient};
+    let cfg = setsuna_core::config::Config::load_with_install();
     if cfg.engine.analyzer_manifest.is_none() {
         bail!("no [engine] analyzer_manifest in the config");
     }
@@ -488,7 +533,7 @@ fn check(sets: &std::path::Path, analyze: bool) -> Result<()> {
     // (answered without words until it is in)
     let t0 = std::time::Instant::now();
     while client
-        .analyze(&["今日".to_string()], Duration::from_secs(30))
+        .analyze(&[AnalyzeRequest::of("今日")], Duration::from_secs(30))
         .is_none()
     {
         if t0.elapsed() > Duration::from_secs(120) {
@@ -499,7 +544,10 @@ fn check(sets: &std::path::Path, analyze: bool) -> Result<()> {
     let mut differ = 0;
     // the engine analyzes 16 texts a request at most
     for chunk in rows.chunks(16) {
-        let texts: Vec<String> = chunk.iter().map(|r| r.answers[0].clone()).collect();
+        let texts: Vec<AnalyzeRequest> = chunk
+            .iter()
+            .map(|r| AnalyzeRequest::of(&r.answers[0]))
+            .collect();
         let words = client
             .analyze(&texts, Duration::from_secs(30))
             .context("the analyzer did not answer")?;

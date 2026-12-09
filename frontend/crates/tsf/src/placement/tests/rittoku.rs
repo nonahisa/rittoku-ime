@@ -26,3 +26,34 @@ fn a_vertical_composition_gets_the_window_beside_its_column() {
     assert_eq!(place_by_shape(column(1000, 100, 3), 300, 400, WORK, 4), (696, 100));
     assert_eq!(place_by_shape(caret(100, 200), 300, 400, WORK, 4), place(caret(100, 200), 300, 400, WORK, 4));
 }
+
+/// rittoku：変換中の字の形から書く向き。1字・細いカーソルは分からない
+#[test]
+fn the_writing_direction_comes_from_the_composition_shape() {
+    assert_eq!(writing_direction(column(1000, 100, 3)), Some(true));
+    assert_eq!(writing_direction(Rect { left: 100, top: 200, right: 400, bottom: 220 }), Some(false));
+    assert_eq!(writing_direction(column(1000, 100, 1)), None, "1字");
+    assert_eq!(writing_direction(caret(100, 200)), None, "細いカーソル");
+    assert_eq!(writing_direction(Rect::default()), None);
+}
+
+/// 窓の確かめで見た形：ローマ字の最初の1打（半角1字）は 幅14・高さ29（作者のふだんの欄では 幅15・高さ30）で、
+/// 形だけ見ると縦に長い。これを縦書きと決めて、横書きの欄で記号の隣の数字が効かなかった。字数を見て、1字のうちは決めない。
+/// 横書きの4字は 幅74・高さ29
+#[test]
+fn one_half_width_char_does_not_decide_the_writing_direction() {
+    let shape = |w: i32, h: i32| Rect { left: 100, top: 200, right: 100 + w, bottom: 200 + h };
+    assert_eq!(writing_direction_of(shape(14, 29), 1), None, "半角1字（試しの Chrome）");
+    assert_eq!(writing_direction_of(shape(15, 30), 1), None, "半角1字（作者のふだんの欄）");
+    assert_eq!(writing_direction_of(shape(74, 29), 4), Some(false), "横書きの4字");
+    // 字数が増えても形が1字ぶんのまま（カーソルの形を返すアプリ）なら、縦と決めない
+    assert_eq!(writing_direction_of(shape(14, 29), 2), None);
+    assert_eq!(writing_direction_of(shape(14, 29), 3), None);
+    assert_eq!(writing_direction_of(shape(14, 29), 6), None);
+    // 縦書き：3字から、字数ぶんの高さがあるときだけ
+    assert_eq!(writing_direction_of(column(1000, 100, 3), 3), Some(true));
+    assert_eq!(writing_direction_of(column(1000, 100, 7), 7), Some(true));
+    assert_eq!(writing_direction_of(column(1000, 100, 2), 2), None, "2字ではまだ決めない");
+    assert_eq!(writing_direction_of(column(1000, 100, 1), 1), None);
+    assert_eq!(writing_direction_of(Rect::default(), 5), None);
+}

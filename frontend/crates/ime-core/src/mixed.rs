@@ -80,6 +80,20 @@ pub struct MixedParams {
     /// An English word going from two capitals to lowercase (`SCmo`: an
     /// acronym, then romaji).
     pub case_break: f64,
+    /// An English word the model does not know going from lowercase to one
+    /// capital and on in lowercase or digits (`kunoTsama`, `karintoG11`:
+    /// romaji, then an initial or a model name), each time; a word it knows
+    /// (`PayPay`, `iPhone`) or a name written so costs nothing.
+    pub camel: f64,
+    /// A number with a unit of two letters or more after it (`10cm`,
+    /// `53kg`, `1st`: `UNITS`) as a Latin word of this frequency (0: none),
+    /// so that the romaji after it starts after the unit (10cm + いじょう,
+    /// not 10c + みじょう). One-letter units are left out: `3gatsu` is 3がつ.
+    pub unit: f64,
+    /// A run of `w` after Japanese that ends the input or comes before a
+    /// non-letter (a laugh: `ねw`, `なあwww`) as Japanese, in place of
+    /// `leftover` for each (0: no laugh, its letters left over).
+    pub laugh: f64,
     /// The frequency of a name of the names dictionary of weight 1 among
     /// Latin words (its weight scales it).
     pub name: f64,
@@ -97,6 +111,10 @@ pub struct MixedParams {
     /// The frequency among Latin words such a word needs: a rarer one
     /// (`furq`, `chk`) is likelier a slip of the romaji around it.
     pub letter_word_floor: f64,
+    /// The frequency a two-letter word needs to be such a word (`ok` おk,
+    /// `id` いd, `up` うp), well above `letter_word_floor`: a vowel and a
+    /// slip's letter make one as easily (0: none).
+    pub letter_word_floor2: f64,
     /// With the reading lexicon: a Latin word the model knows that romaji
     /// reads wholly as kana (`issue` いっすえ) is English inside Japanese
     /// when its kana cost as Japanese (the lexicon's cheapest words over
@@ -108,6 +126,11 @@ pub struct MixedParams {
     /// The kana each side of the word the lexicon reads it with (0: the
     /// whole Japanese span).
     pub kana_word_window: f64,
+    /// Romaji still being typed that starts only a small kana's own
+    /// spelling (`x`, `l`: xa, ltu): how rarely a writer types one so (っ
+    /// is a doubled consonant), so that `max` being typed reads as English
+    /// while it is typed, as it does once typed (Enter keeps what showed).
+    pub pending_small: f64,
 }
 
 impl Default for MixedParams {
@@ -125,20 +148,25 @@ impl Default for MixedParams {
             symbol: 3.0,
             digit: 1.0,
             case_break: 8.0,
+            camel: 0.0,
+            unit: 0.0,
+            laugh: 0.0,
             name: 1e-4,
             sentence: 1.0,
             oov: 0.0,
             letter_word: 4.0,
             letter_word_floor: 4e-5,
+            letter_word_floor2: 0.0,
             kana_word: 8.0,
             kana_word_floor: 4e-5,
             kana_word_window: 4.0,
+            pending_small: 0.0,
         }
     }
 }
 
 impl MixedParams {
-    pub const NAMES: [&'static str; 20] = [
+    pub const NAMES: [&'static str; 25] = [
         "switch_in",
         "switch_out",
         "en_en",
@@ -151,14 +179,19 @@ impl MixedParams {
         "symbol",
         "digit",
         "case_break",
+        "camel",
+        "unit",
+        "laugh",
         "name",
         "sentence",
         "oov",
         "letter_word",
         "letter_word_floor",
+        "letter_word_floor2",
         "kana_word",
         "kana_word_floor",
         "kana_word_window",
+        "pending_small",
     ];
 
     pub fn field(&mut self, name: &str) -> Option<&mut f64> {
@@ -175,14 +208,19 @@ impl MixedParams {
             "symbol" => &mut self.symbol,
             "digit" => &mut self.digit,
             "case_break" => &mut self.case_break,
+            "camel" => &mut self.camel,
+            "unit" => &mut self.unit,
+            "laugh" => &mut self.laugh,
             "name" => &mut self.name,
             "sentence" => &mut self.sentence,
             "oov" => &mut self.oov,
             "letter_word" => &mut self.letter_word,
             "letter_word_floor" => &mut self.letter_word_floor,
+            "letter_word_floor2" => &mut self.letter_word_floor2,
             "kana_word" => &mut self.kana_word,
             "kana_word_floor" => &mut self.kana_word_floor,
             "kana_word_window" => &mut self.kana_word_window,
+            "pending_small" => &mut self.pending_small,
             _ => return None,
         })
     }
@@ -213,20 +251,17 @@ impl MixedParams {
 }
 
 pub struct MixedModel {
-    kana: CharLm,
-    letters: CharLm,
-    words: FastMap<String, (u32, u32)>,
-    /// The words sorted, with running totals of their counts (Japanese,
-    /// English text) before each: the mass of a prefix, for a word still
-    /// being typed.
-    sorted: Vec<String>,
-    running: Vec<(u64, u64)>,
-    ja_total: f64,
-    en_total: f64,
+    /// The kana and the letter models, and the Latin words with their
+    /// counts (Japanese, English text), sorted with the running totals of
+    /// the counts: the mass of a prefix, for a word still being typed. A
+    /// block of bytes in place (`mixed_tables`), the pages of a file every
+    /// process maps.
+    tables: crate::mixed_tables::Tables,
     /// The names dictionary by lowercase form: the name as written, its
     /// weight and whether it is a common one (an acronym or an ordinary
     /// word too: OK, Word).
     names: FastMap<String, (String, f64, bool)>,
+    romaji_names: FastMap<String, (String, f64, bool)>,
     pub params: MixedParams,
     /// The reading lexicon's cost of kana `kana_words` asked for, by the
     /// lexicon's monotonic id and the kana: typing asks again for the same
@@ -246,7 +281,7 @@ const LEXICON_COSTS: usize = 4096;
 impl std::fmt::Debug for MixedModel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MixedModel")
-            .field("words", &self.words.len())
+            .field("words", &self.tables.n_words())
             .field("names", &self.names.len())
             .field("params", &self.params)
             .finish_non_exhaustive()
@@ -273,6 +308,7 @@ pub fn shared(dir: &str, names: Option<&str>) -> Option<Arc<MixedModel>> {
                         Err(e) => crate::diagnostics::log(format!("names {path}: {e}")),
                     }
                 }
+                model.add_bundled_names();
                 Some(Arc::new(model))
             }
             Err(e) => {
@@ -282,6 +318,8 @@ pub fn shared(dir: &str, names: Option<&str>) -> Option<Arc<MixedModel>> {
         })
         .clone()
 }
+
+const BUNDLED_NAMES: &str = include_str!("../data/names.tsv");
 
 /// Longest English span considered, in chars.
 const MAX_EN: usize = 40;
@@ -304,35 +342,36 @@ const SURU: &[&str] = &[
 ];
 
 impl MixedModel {
+    /// The model in `dir`: its tables from the cache, made once for its
+    /// files (`mixed_tables::load`), so that every process maps the same.
     pub fn load(dir: &Path) -> Result<Self> {
-        let read = |name: &str| {
-            let path = dir.join(name);
-            std::fs::read_to_string(&path).with_context(|| path.display().to_string())
-        };
-        let params = read("params.txt").ok();
-        Self::from_texts(&read("kana.tsv")?, &read("latin.tsv")?, params.as_deref())
+        let params = std::fs::read_to_string(dir.join("params.txt")).ok();
+        let tables = crate::mixed_tables::load(dir, Self::tables_of)?;
+        Self::with_tables(tables, params.as_deref())
     }
 
     /// A model from the contents of its files.
     pub fn from_texts(kana_tsv: &str, latin_tsv: &str, params_txt: Option<&str>) -> Result<Self> {
-        let mut kana = CharLm::default();
+        let tables = crate::mixed_tables::Tables::from_vec(Self::tables_of(kana_tsv, latin_tsv))?;
+        Self::with_tables(tables, params_txt)
+    }
+
+    /// The tables' block of the contents of kana.tsv and latin.tsv.
+    fn tables_of(kana_tsv: &str, latin_tsv: &str) -> Vec<u8> {
+        let mut kana = crate::mixed_tables::Counts::default();
         for line in kana_tsv.lines() {
             if let Some((gram, count)) = line.split_once('\t') {
                 kana.add(gram, count.parse().unwrap_or(0));
             }
         }
-        kana.finish();
-        let mut words = FastMap::default();
-        let mut letters = CharLm::default();
-        let (mut ja_total, mut en_total) = (0.0, 0.0);
+        let mut words = Vec::new();
+        let mut letters = crate::mixed_tables::Counts::default();
         for line in latin_tsv.lines() {
             let mut cols = line.split('\t');
             let (Some(word), Some(ja), Some(en)) = (cols.next(), cols.next(), cols.next()) else {
                 continue;
             };
             let (ja, en): (u32, u32) = (ja.parse().unwrap_or(0), en.parse().unwrap_or(0));
-            ja_total += ja as f64;
-            en_total += en as f64;
             // The letter model counts word types: what unseen words look like.
             let padded: Vec<char> = std::iter::once('^')
                 .chain(word.chars().map(letter_class))
@@ -343,20 +382,16 @@ impl MixedModel {
                     letters.add_chars(gram, 1);
                 }
             }
-            words.insert(word.to_string(), (ja, en));
+            words.push(crate::mixed_tables::Word {
+                word: word.to_string(),
+                ja,
+                en,
+            });
         }
-        letters.finish();
-        let mut sorted: Vec<String> = words.keys().cloned().collect();
-        sorted.sort();
-        let mut running = Vec::with_capacity(sorted.len() + 1);
-        let (mut ja, mut en) = (0u64, 0u64);
-        for word in &sorted {
-            running.push((ja, en));
-            let (j, e) = words[word];
-            ja += j as u64;
-            en += e as u64;
-        }
-        running.push((ja, en));
+        crate::mixed_tables::write(&kana, &letters, words)
+    }
+
+    fn with_tables(tables: crate::mixed_tables::Tables, params_txt: Option<&str>) -> Result<Self> {
         // Tuned parameters, if any.
         let mut params = MixedParams::default();
         for line in params_txt
@@ -367,14 +402,9 @@ impl MixedModel {
             params.set(line)?;
         }
         Ok(Self {
-            kana,
-            letters,
-            words,
-            sorted,
-            running,
-            ja_total: ja_total.max(1.0),
-            en_total: en_total.max(1.0),
+            tables,
             names: FastMap::default(),
+            romaji_names: FastMap::default(),
             params,
             lexicon_costs: Mutex::default(),
         })
@@ -387,7 +417,19 @@ impl MixedModel {
     /// name that reads as romaji all through (`sushi`, `toyota`) is left
     /// out: typed in lowercase it is Japanese.
     pub fn add_names(&mut self, tsv: &str) {
-        for line in tsv.lines().filter(|l| !l.starts_with('#')) {
+        self.put_names(tsv, false);
+    }
+
+    pub fn add_bundled_names(&mut self) {
+        self.put_names(BUNDLED_NAMES, true);
+    }
+
+    fn put_names(&mut self, tsv: &str, below: bool) {
+        for line in tsv
+            .lines()
+            .map(|l| l.trim_end_matches('\r'))
+            .filter(|l| !l.starts_with('#'))
+        {
             let mut cols = line.split('\t');
             let Some(name) = cols.next().filter(|n| {
                 n.chars().any(|c| c.is_ascii_alphabetic())
@@ -396,17 +438,22 @@ impl MixedModel {
                 continue;
             };
             let lower: Vec<char> = name.chars().map(|c| c.to_ascii_lowercase()).collect();
-            if romaji_units(&lower, true)
+            let romaji = romaji_units(&lower, true)
                 .iter()
-                .all(|u| matches!(u.kind, UnitKind::Kana(_)))
-            {
-                continue;
-            }
+                .all(|u| matches!(u.kind, UnitKind::Kana(_)));
             let weight: f64 = cols.next().and_then(|w| w.parse().ok()).unwrap_or(1.0);
             let common = cols.next() == Some("common");
-            let entry = self
-                .names
-                .entry(name.to_ascii_lowercase())
+            let key = name.to_ascii_lowercase();
+            if below && (self.names.contains_key(&key) || self.romaji_names.contains_key(&key)) {
+                continue;
+            }
+            let names = if romaji {
+                &mut self.romaji_names
+            } else {
+                &mut self.names
+            };
+            let entry = names
+                .entry(key)
                 .or_insert_with(|| (name.to_string(), 0.0, common));
             if weight > entry.1 {
                 *entry = (name.to_string(), weight, common);
@@ -692,19 +739,26 @@ impl MixedModel {
                         UnitKind::Kana(_) => false,
                     })
                     .map(|u| span.start + u.start)
+                    // a laugh after Japanese (`ねw`, `だよww`), not the end
+                    // of a word (`new`): no English word ends so after kana
+                    .filter(|&l| !trailing_laugh(&chars, span.start, l))
                     .collect();
+                let two = self.params.letter_word_floor2 > 0.0;
                 for &l in &left {
                     for a in l.saturating_sub(14).max(span.start)..=l {
-                        for b in (a + 3).max(l + 1)..=(a + 15).min(span.end) {
+                        let shortest = if two { 2 } else { 3 };
+                        for b in (a + shortest).max(l + 1)..=(a + 15).min(span.end) {
                             if !chars[a..b].iter().all(|c| c.is_ascii_alphabetic()) {
                                 break;
                             }
                             let word: String =
                                 chars[a..b].iter().map(|c| c.to_ascii_lowercase()).collect();
-                            if !self
-                                .known(&word)
-                                .is_some_and(|f| f >= self.params.letter_word_floor)
-                            {
+                            let floor = if b - a == 2 {
+                                self.params.letter_word_floor2
+                            } else {
+                                self.params.letter_word_floor
+                            };
+                            if !self.known(&word).is_some_and(|f| f >= floor) {
                                 continue;
                             }
                             let mut mask = vec![None; chars.len()];
@@ -838,7 +892,7 @@ impl MixedModel {
                             '.' | '!' | '?' => '。',
                             _ => '、',
                         };
-                        cost += self.kana.cost(ctx[0], ctx[1], class);
+                        cost += self.tables.kana_cost(ctx[0], ctx[1], class);
                         ctx = [ctx[1], class];
                     }
                     let ends = chars[start..end]
@@ -871,6 +925,7 @@ impl MixedModel {
                     Some(JA) if first && !spaced => (0.0, 2),
                     // after a space Japanese starts over
                     Some(JA) if first || spaced => (0.0, 0),
+                    Some(EN) if spaced && chars[start].is_ascii_digit() => (0.0, 0),
                     Some(EN) => (p.switch_out, if spaced { 0 } else { 1 }),
                     // Japanese right after Japanese is one span; JA_EN
                     // is followed by English
@@ -878,12 +933,15 @@ impl MixedModel {
                 };
                 let part = &chars[start..seg_end];
                 let costs: &Vec<(usize, f64, f64)> = match read {
-                    1 => {
-                        after_latin.get_or_insert_with(|| self.ja_costs(part, seg_fin, ['@', '@']))
-                    }
-                    2 => after_context
-                        .get_or_insert_with(|| self.ja_costs(part, seg_fin, context_kana)),
-                    _ => fresh.get_or_insert_with(|| self.ja_costs(part, seg_fin, ['^', '^'])),
+                    1 => after_latin.get_or_insert_with(|| {
+                        self.ja_costs(part, seg_fin, seg_end == n, ['@', '@'])
+                    }),
+                    2 => after_context.get_or_insert_with(|| {
+                        self.ja_costs(part, seg_fin, seg_end == n, context_kana)
+                    }),
+                    _ => fresh.get_or_insert_with(|| {
+                        self.ja_costs(part, seg_fin, seg_end == n, ['^', '^'])
+                    }),
                 };
                 for &(len, cost, to_latin) in costs {
                     let end = start + len;
@@ -910,7 +968,7 @@ impl MixedModel {
                     // right after the context's Japanese: the odds of `@`
                     // after its kana
                     Some(JA) if first && !spaced => {
-                        p.switch_in + self.kana.cost(context_kana[0], context_kana[1], '@')
+                        p.switch_in + self.tables.kana_cost(context_kana[0], context_kana[1], '@')
                     }
                     Some(JA) if spaced => p.switch_in,
                     Some(JA_EN) if !spaced => p.switch_in,
@@ -1092,7 +1150,7 @@ impl MixedModel {
             let mut ctx = [before, '@'];
             let mut cost = 0.0;
             for c in kana.chars() {
-                cost += self.kana.cost(ctx[0], ctx[1], c);
+                cost += self.tables.kana_cost(ctx[0], ctx[1], c);
                 ctx = [ctx[1], c];
             }
             cost
@@ -1182,7 +1240,14 @@ impl MixedModel {
     /// For every `end` (1..=len): the cost of `chars[..end]` as Japanese,
     /// and of a Latin word right after it. The kana are read on from `ctx`
     /// (`^` a reading's start, `@` a Latin word).
-    fn ja_costs(&self, chars: &[char], fin: bool, ctx: [char; 2]) -> Vec<(usize, f64, f64)> {
+    /// `last`: `chars` runs to the end of the input (not to a space).
+    fn ja_costs(
+        &self,
+        chars: &[char],
+        fin: bool,
+        last: bool,
+        ctx: [char; 2],
+    ) -> Vec<(usize, f64, f64)> {
         let p = &self.params;
         let units = romaji_units(chars, fin);
         let mut out = Vec::with_capacity(chars.len());
@@ -1190,19 +1255,47 @@ impl MixedModel {
         let mut cost = 0.0;
         let mut pos = 0;
         let mut left_over = 0usize;
+        // kana read so far: a lone `w` is a laugh after a word or more of
+        // them (けどねw), not after one (`how`: ほ + w)
+        let mut kana_seen = 0usize;
         for unit in units {
-            let to_latin = self.kana.cost(ctx[0], ctx[1], '@');
+            let to_latin = self.tables.kana_cost(ctx[0], ctx[1], '@');
             // An end inside this unit leaves its letters unread.
             for end in pos + 1..unit.end {
                 out.push((end, cost + p.leftover * (end - unit.start) as f64, to_latin));
             }
             let mut add = |c: char| {
-                let step = self.kana.cost(ctx[0], ctx[1], c);
+                let step = self.tables.kana_cost(ctx[0], ctx[1], c);
                 ctx = [ctx[1], c];
                 step
             };
             cost += match unit.kind {
-                UnitKind::Kana(kana) => kana.chars().map(&mut add).sum(),
+                UnitKind::Kana(kana) => {
+                    kana_seen += kana.chars().count();
+                    let symbol = if kana.chars().all(|c| kana_class(c) == '#') {
+                        p.leftover
+                    } else {
+                        0.0
+                    };
+                    symbol + kana.chars().map(|c| add(kana_class(c))).sum::<f64>()
+                }
+                // a laugh after Japanese (`ねw`, `なあwww`, whose first w
+                // reads っ): one cost for the run, as typed
+                _ if p.laugh > 0.0
+                    && (fin || unit.end < chars.len())
+                    && chars[unit.start].eq_ignore_ascii_case(&'w')
+                    && trailing_laugh(chars, 0, unit.start)
+                    && laugh_ends(chars, unit.start, last)
+                    && (kana_seen >= 2 || laugh_run(chars, unit.start) >= 2) =>
+                {
+                    let first =
+                        unit.start == 0 || !chars[unit.start - 1].eq_ignore_ascii_case(&'w');
+                    if first {
+                        p.laugh
+                    } else {
+                        0.0
+                    }
+                }
                 UnitKind::Char(c) if c.is_ascii_alphabetic() => {
                     left_over += 1;
                     p.leftover + p.leftover_more * (left_over - 1) as f64
@@ -1227,12 +1320,13 @@ impl MixedModel {
                     let typed: String = chars[unit.start..unit.end].iter().collect();
                     let odds: f64 = pending_kana(&typed)
                         .into_iter()
-                        .map(|k| (-self.kana.cost(ctx[0], ctx[1], k)).exp())
+                        .map(|k| (-self.tables.kana_cost(ctx[0], ctx[1], k)).exp())
                         .sum();
-                    -odds.max(f64::MIN_POSITIVE).ln()
+                    let small = typed.starts_with(['x', 'l', 'X', 'L']);
+                    -odds.max(f64::MIN_POSITIVE).ln() + if small { p.pending_small } else { 0.0 }
                 }
             };
-            out.push((unit.end, cost, self.kana.cost(ctx[0], ctx[1], '@')));
+            out.push((unit.end, cost, self.tables.kana_cost(ctx[0], ctx[1], '@')));
             pos = unit.end;
         }
         out
@@ -1256,6 +1350,10 @@ impl MixedModel {
         let mut whole = String::new();
         let mut piece = Piece::default();
         for (k, &c) in chars.iter().enumerate() {
+            if is_decimal_point(chars, k) && chars.get(k + 1).is_some_and(char::is_ascii_digit) {
+                whole.push(c);
+                continue;
+            }
             if is_joiner(c) {
                 // Joiners stand alone, but for a URL's `://` and `++`.
                 if k > 0 && is_joiner(chars[k - 1]) {
@@ -1322,19 +1420,24 @@ impl MixedModel {
             .names
             .get(&piece.lower)
             .is_some_and(|(name, _, _)| *name == piece.typed);
-        let breaks = if written {
-            0.0
-        } else {
-            p.case_break * piece.breaks as f64
-        };
         if piece.digits {
+            let breaks = if written {
+                0.0
+            } else {
+                p.case_break * piece.breaks as f64
+            };
             return breaks + p.digit * piece.lower.len() as f64;
         }
         let (known, letters) = if prefix {
             (self.prefix_mass(&piece.lower), piece.letters)
         } else {
-            let end = self.letters.cost(piece.ctx[0], piece.ctx[1], '$');
+            let end = self.tables.letters_cost(piece.ctx[0], piece.ctx[1], '$');
             (self.known(&piece.lower).unwrap_or(0.0), piece.letters + end)
+        };
+        let known = if p.unit > 0.0 && number_unit(&piece.typed, prefix) {
+            known.max(p.unit)
+        } else {
+            known
         };
         let prob = p.known * known + (1.0 - p.known) * (-letters).exp();
         let oov = if known == 0.0 && !piece.typed.chars().any(|c| c.is_ascii_uppercase()) {
@@ -1342,26 +1445,44 @@ impl MixedModel {
         } else {
             0.0
         };
-        breaks + oov - prob.max(f64::MIN_POSITIVE).ln()
+        // A word as it is written (a name of the names dictionary) has no
+        // case break: those count against romaji and an acronym run
+        // together (`gaDJ`, `kunoTsama`). Nor has a word the model knows
+        // written as `iOS`, `eSIM` (an `i` or `e` before capitals: another
+        // known word typed so, `toSS` for toss, is romaji and an acronym), or
+        // camel-cased (`PayPay`, `iPhone`).
+        let typed = piece.typed.as_bytes();
+        let ie =
+            typed.len() >= 3 && matches!(typed[0], b'i' | b'e') && typed[1].is_ascii_uppercase();
+        let breaks = if written || known > 0.0 && ie {
+            0.0
+        } else {
+            p.case_break * piece.breaks as f64
+        };
+        let camel = if written || known > 0.0 {
+            0.0
+        } else {
+            // a capital ending the word after lowercase (`kunoT` + さま)
+            let end =
+                !prefix && piece.last[0].is_ascii_lowercase() && piece.last[1].is_ascii_uppercase();
+            p.camel * (piece.camel + usize::from(end)) as f64
+        };
+        breaks + camel + oov - prob.max(f64::MIN_POSITIVE).ln()
     }
 
     /// The frequency of the words starting with `prefix` (lowercase).
     fn prefix_mass(&self, prefix: &str) -> f64 {
         let p = &self.params;
-        let from = self.sorted.partition_point(|w| w.as_str() < prefix);
-        let to = from + self.sorted[from..].partition_point(|w| w.starts_with(prefix));
-        let (ja, en) = (
-            self.running[to].0 - self.running[from].0,
-            self.running[to].1 - self.running[from].1,
-        );
-        p.ja_text * ja as f64 / self.ja_total + (1.0 - p.ja_text) * en as f64 / self.en_total
+        let (ja, en) = self.tables.prefix_counts(prefix);
+        p.ja_text * ja as f64 / self.tables.ja_total()
+            + (1.0 - p.ja_text) * en as f64 / self.tables.en_total()
     }
 
     /// Whether `word` (any case) is a Latin word of the model's text or a
     /// name of its names dictionary.
     pub fn knows(&self, word: &str) -> bool {
         let lower = word.to_ascii_lowercase();
-        self.words.contains_key(&lower) || self.name_weight(&lower).is_some()
+        self.tables.word(&lower).is_some() || self.name_weight(&lower).is_some()
     }
 
     /// `known` of `word` in any case (for the bench).
@@ -1374,10 +1495,10 @@ impl MixedModel {
     /// a name's (`name_weight`).
     fn known(&self, word: &str) -> Option<f64> {
         let p = &self.params;
-        match self.words.get(word) {
-            Some(&(ja, en)) => Some(
-                p.ja_text * ja as f64 / self.ja_total
-                    + (1.0 - p.ja_text) * en as f64 / self.en_total,
+        match self.tables.word(word) {
+            Some((ja, en)) => Some(
+                p.ja_text * ja as f64 / self.tables.ja_total()
+                    + (1.0 - p.ja_text) * en as f64 / self.tables.en_total(),
             ),
             None => self.name_weight(word).map(|weight| p.name * weight),
         }
@@ -1401,7 +1522,7 @@ impl MixedModel {
             .collect();
         chars
             .windows(3)
-            .map(|w| self.kana.cost(w[0], w[1], w[2]))
+            .map(|w| self.tables.kana_cost(w[0], w[1], w[2]))
             .sum()
     }
 
@@ -1418,8 +1539,43 @@ impl MixedModel {
     /// known than the name) or a common one (an acronym, a word too: OK,
     /// Word), which no dictionary decides (`acronym` does the acronyms).
     fn name_case(&self, word: &str, names: NameCase) -> Option<&str> {
-        let (name, _, common) = self.names.get(word)?;
+        let (name, _, common) = self
+            .names
+            .get(word)
+            .or_else(|| self.romaji_names.get(word))?;
         (names != NameCase::Off && !common && name != word).then_some(name.as_str())
+    }
+
+    fn slash_list_case(&self, word: &str, names: NameCase) -> Option<String> {
+        if names == NameCase::Off || !word.contains('/') {
+            return None;
+        }
+        let parts: Vec<&str> = word.split('/').collect();
+        if !(2..=4).contains(&parts.len()) {
+            return None;
+        }
+        let mut proper = false;
+        let mut out = Vec::with_capacity(parts.len());
+        for part in parts {
+            if part.is_empty()
+                || !part.starts_with(|c: char| c.is_ascii_alphabetic())
+                || !part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '#'))
+            {
+                return None;
+            }
+            let (name, _, common) = self
+                .names
+                .get(part)
+                .or_else(|| self.romaji_names.get(part))?;
+            if name == part || name.chars().count() != part.chars().count() {
+                return None;
+            }
+            proper |= !common;
+            out.push(name.as_str());
+        }
+        proper.then(|| out.join("/"))
     }
 
     /// `typed` segmented (`segment`) and cased as shown, as `casing` says:
@@ -1475,7 +1631,13 @@ impl MixedModel {
             let lower: String = word.iter().collect();
             // a word with joiners as a whole only: example.com, not
             // Example.com
-            if let Some(name) = self.name_case(&lower, casing.names) {
+            if let Some(list) = self.slash_list_case(&lower, casing.names) {
+                if k >= sentence {
+                    for (c, n) in word.iter_mut().zip(list.chars()) {
+                        *c = n;
+                    }
+                }
+            } else if let Some(name) = self.name_case(&lower, casing.names) {
                 // in an English sentence only a name with a capital inside
                 // (iPhone, GitHub): `the word`, `it works` are words
                 let inner = name.chars().skip(1).any(|c| c.is_ascii_uppercase())
@@ -1487,7 +1649,11 @@ impl MixedModel {
                 }
             } else if casing.names == NameCase::Acronyms
                 // a name the dictionary writes in lowercase is one (npm, tmux)
-                && self.names.get(&lower).is_none_or(|(name, _, _)| name != &lower)
+                && self
+                    .names
+                    .get(&lower)
+                    .or_else(|| self.romaji_names.get(&lower))
+                    .is_none_or(|(name, _, _)| name != &lower)
                 && acronym(word, k < sentence)
             {
                 word.iter_mut().for_each(|c| c.make_ascii_uppercase());
@@ -1655,6 +1821,8 @@ struct Piece {
     last: [char; 2],
     breaks: usize,
     s_break: bool,
+    /// Lowercase, a capital, then lowercase or a digit (`oTs`, `oG1`).
+    camel: usize,
 }
 
 impl Piece {
@@ -1690,13 +1858,19 @@ impl Piece {
         {
             self.breaks += 1;
         }
+        if self.last[0].is_ascii_lowercase()
+            && self.last[1].is_ascii_uppercase()
+            && (c.is_ascii_lowercase() || c.is_ascii_digit())
+        {
+            self.camel += 1;
+        }
         self.last = [self.last[1], c];
         self.digits &= c.is_ascii_digit();
         let lower = c.to_ascii_lowercase();
         self.lower.push(lower);
         self.typed.push(c);
         let class = letter_class(lower);
-        self.letters += model.letters.cost(self.ctx[0], self.ctx[1], class);
+        self.letters += model.tables.letters_cost(self.ctx[0], self.ctx[1], class);
         self.ctx = [self.ctx[1], class];
     }
 }
@@ -1721,8 +1895,9 @@ fn lone_i(chars: &[char], spans: &mut [Span]) {
 
 /// The ranges of `chars` never read as romaji (Meltype's protected spans, as
 /// an idea): a URL (`https://…`, `www.…`), an e-mail address, a `@mention`,
-/// a path (`C:\…`, `C:/…`, `\\host`, `~/…`, `./…`, `../…`, `/a/b`), each
-/// from a word's start to the next space.
+/// a path (`C:\…`, `C:/…`, `\\host`, `~/…`, `./…`, `../…`, `/a/b`) with a
+/// letter or digit in it (of any script), each from a word's start to the
+/// next space.
 pub fn protected_ranges(chars: &[char]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -1762,12 +1937,15 @@ pub fn protected_ranges(chars: &[char]) -> Vec<(usize, usize)> {
             && b[0].is_ascii_alphabetic()
             && b[1] == b':'
             && matches!(b[2], b'\\' | b'/');
+        // a path names something: slashes alone (`///`, the slash key
+        // typing ・ three times) are Japanese symbols
         let path = drive
-            || word.starts_with("\\\\")
-            || word.starts_with("~/")
-            || word.starts_with("./")
-            || word.starts_with("../")
-            || (word.starts_with('/') && word[1..].contains('/'));
+            || word.chars().any(char::is_alphanumeric)
+                && (word.starts_with("\\\\")
+                    || word.starts_with("~/")
+                    || word.starts_with("./")
+                    || word.starts_with("../")
+                    || (word.starts_with('/') && word[1..].contains('/')));
         if lower.starts_with("www.") || email || mention || path {
             out.push((i, end));
         }
@@ -2154,71 +2332,7 @@ impl Hasher for FastHasher {
     }
 }
 
-/// A char trigram model with Witten–Bell interpolation, from counts of
-/// 1- to 3-grams.
-#[derive(Default)]
-struct CharLm {
-    counts: FastMap<(char, char, char), u32>,
-    /// Per context (1 or 2 chars, the first `\0` for one): total count and
-    /// number of distinct chars that follow it.
-    contexts: FastMap<(char, char), (u64, u32)>,
-    unigram_total: u64,
-    vocab: u32,
-}
-
 const NONE: char = '\0';
-
-impl CharLm {
-    fn add(&mut self, gram: &str, count: u32) {
-        let chars: Vec<char> = gram.chars().collect();
-        self.add_chars(&chars, count);
-    }
-
-    fn add_chars(&mut self, chars: &[char], count: u32) {
-        let key = match *chars {
-            [c] => (NONE, NONE, c),
-            [b, c] => (NONE, b, c),
-            [a, b, c] => (a, b, c),
-            _ => return,
-        };
-        *self.counts.entry(key).or_insert(0) += count;
-    }
-
-    fn finish(&mut self) {
-        self.contexts.clear();
-        self.unigram_total = 0;
-        self.vocab = 0;
-        for (&(a, b, _), &count) in &self.counts {
-            if b == NONE {
-                self.unigram_total += count as u64;
-                self.vocab += 1;
-            } else {
-                let e = self.contexts.entry((a, b)).or_insert((0, 0));
-                e.0 += count as u64;
-                e.1 += 1;
-            }
-        }
-    }
-
-    /// −ln P(c | a b).
-    fn cost(&self, a: char, b: char, c: char) -> f64 {
-        let count = |k: (char, char, char)| *self.counts.get(&k).unwrap_or(&0) as f64;
-        let p1 =
-            (count((NONE, NONE, c)) + 1.0) / (self.unigram_total as f64 + self.vocab as f64 + 1.0);
-        let interpolate = |ctx: (char, char), key: (char, char, char), lower: f64| match self
-            .contexts
-            .get(&ctx)
-        {
-            Some(&(total, types)) => {
-                (count(key) + types as f64 * lower) / (total as f64 + types as f64)
-            }
-            None => lower,
-        };
-        let p2 = interpolate((NONE, b), (NONE, b, c), p1);
-        let p3 = interpolate((a, b), (a, b, c), p2);
-        -p3.ln()
-    }
-}
 
 /// What the spans of `chars` show, and the romaji still pending at its end
 /// (shown after it, not yet part of the reading): Japanese as kana with its
@@ -2293,6 +2407,72 @@ pub fn render_parts(
     }
     text.extend(&chars[pos..]);
     (text, pending)
+}
+
+/// Units a number is written with, of two letters or more (lowercase).
+const UNITS: &[&str] = &[
+    "cm", "mm", "km", "nm", "kg", "mg", "ml", "dl", "kb", "mb", "gb", "tb", "kbps", "mbps", "gbps",
+    "hz", "khz", "mhz", "ghz", "kw", "kwh", "mah", "px", "pt", "dpi", "fps", "st", "nd", "rd",
+    "th", "kcal", "ppm", "db", "lb", "lbs", "oz", "ft", "mph", "ms", "sec", "min",
+];
+
+/// Units written otherwise than in lowercase.
+const CASED_UNITS: &[&str] = &[
+    "KB", "MB", "GB", "TB", "Hz", "kHz", "MHz", "GHz", "kWh", "mAh", "dB",
+];
+
+/// Whether `word` (as typed) is digits and then one of `UNITS` in lowercase
+/// or one of `CASED_UNITS` as written (or, being typed, the start of one):
+/// `10cm`, `1st`, `16GB`, `53k` on the way to `53kg`; not `11Ms` (an
+/// initial, then romaji) nor `2Db`.
+fn number_unit(word: &str, prefix: bool) -> bool {
+    let letters = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    if letters.len() == word.len() || letters.is_empty() {
+        return false;
+    }
+    let fits =
+        |u: &str| u == letters || prefix && u.len() > letters.len() && u.starts_with(letters);
+    UNITS.iter().any(|u| fits(u)) || CASED_UNITS.iter().any(|u| fits(u))
+}
+
+/// Whether the letter at `at` is in a run of `w` that ends the input or comes
+/// before a non-letter (a laugh: no romaji goes on from it), after Japanese
+/// romaji of the span starting at `start`.
+fn trailing_laugh(chars: &[char], start: usize, at: usize) -> bool {
+    let is_w = |c: &char| c.eq_ignore_ascii_case(&'w');
+    if !is_w(&chars[at]) {
+        return false;
+    }
+    let end = (at..chars.len())
+        .find(|&j| !is_w(&chars[j]))
+        .unwrap_or(chars.len());
+    let first = (start..=at)
+        .rev()
+        .take_while(|&i| is_w(&chars[i]))
+        .last()
+        .unwrap_or(at);
+    first > start && chars.get(end).is_none_or(|c| !c.is_ascii_alphabetic())
+}
+
+/// The length of the run of `w` the letter at `at` is in.
+fn laugh_run(chars: &[char], at: usize) -> usize {
+    let is_w = |j: &usize| chars[*j].eq_ignore_ascii_case(&'w');
+    let end = (at..chars.len()).find(|j| !is_w(j)).unwrap_or(chars.len());
+    let start = (0..=at).rev().take_while(is_w).last().unwrap_or(at);
+    end - start
+}
+
+/// Whether the run of `w` at `at` ends the input (`chars` being its `last`
+/// part) or a sentence's part (`,` `.` `!` `?`): a laugh there, where before
+/// a space English goes on (`How are you`).
+fn laugh_ends(chars: &[char], at: usize, last: bool) -> bool {
+    let end = (at..chars.len())
+        .find(|&j| !chars[j].eq_ignore_ascii_case(&'w'))
+        .unwrap_or(chars.len());
+    match chars.get(end) {
+        None => last,
+        Some(c) => matches!(c, ',' | '.' | '!' | '?'),
+    }
 }
 
 /// The chars of `part` in a laugh: two `w` or more that no romaji goes on
@@ -2441,7 +2621,7 @@ pub(crate) mod tests {
     fn a_sentence_after_another_starts_over() {
         let m = model();
         let cost = |s: &str| {
-            m.ja_costs(&s.chars().collect::<Vec<_>>(), true, ['^', '^'])
+            m.ja_costs(&s.chars().collect::<Vec<_>>(), true, true, ['^', '^'])
                 .last()
                 .unwrap()
                 .1
@@ -2469,7 +2649,7 @@ pub(crate) mod tests {
     fn kana_after_an_english_word_read_on_from_it() {
         let m = model();
         let cost = |s: &str, ctx: [char; 2]| {
-            m.ja_costs(&s.chars().collect::<Vec<_>>(), true, ctx)
+            m.ja_costs(&s.chars().collect::<Vec<_>>(), true, true, ctx)
                 .last()
                 .unwrap()
                 .1
@@ -2582,6 +2762,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_version_after_a_word_keeps_the_word_english() {
+        let m =
+            MixedModel::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("data/mixed")).unwrap();
+        assert_eq!(shown(&m, "Qwen2.5wotsukau", None), "Qwen2.5をつかう");
+        assert_eq!(shown(&m, "Qwen 2.5wotsukau", None), "Qwen 2.5をつかう");
+        assert_eq!(shown(&m, "Qwen 3wo", None), "Qwen 3を");
+        assert_eq!(shown(&m, "Windows 11ni", None), "Windows 11に");
+        assert_eq!(shown(&m, "Llama3.1wotsukau", None), "Llama3.1をつかう");
+        assert_eq!(shown(&m, "2.5baino", None), "2.5ばいの");
+    }
+
+    #[test]
     fn a_word_may_end_in_plus_or_sharp() {
         let m = model();
         assert_eq!(shown(&m, "NAD+nohokyuu", None), "NAD+のほきゅう");
@@ -2596,6 +2788,44 @@ pub(crate) mod tests {
         let (chars, spans) = model.cased(typed, before, true, casing);
         let (text, pending) = render_parts(&chars, &spans, true, &HashMap::new());
         text + &pending
+    }
+
+    #[test]
+    fn an_arrow_typed_with_z_is_japanese_but_pinyin_stays_english() {
+        let m =
+            MixedModel::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("data/mixed")).unwrap();
+        assert_eq!(shown(&m, "toukyouzloosaka", None), "とうきょう→おおさか");
+        assert_eq!(shown(&m, "zl", None), "→");
+        assert_eq!(shown(&m, "zhou", None), "zhou");
+        assert_eq!(shown(&m, "zhaosan", None), "zhaoさん");
+    }
+
+    #[test]
+    fn the_bundled_names_case_what_reads_as_english_and_a_file_comes_first() {
+        let mut m =
+            MixedModel::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("data/mixed")).unwrap();
+        m.add_names("Github\t1\r\nLinux\t1\tcommon\r\n");
+        m.add_bundled_names();
+        assert_eq!(cased(&m, "linuxdeugoku", None), "linuxでうごく");
+        assert_eq!(cased(&m, "rust/gonohikaku", None), "Rust/Goのひかく");
+        assert_eq!(cased(&m, "chatgptnikiku", None), "ChatGPTにきく");
+        assert_eq!(cased(&m, "youtubedemiru", None), "YouTubeでみる");
+        assert_eq!(cased(&m, "node.jsdeugokasu", None), "Node.jsでうごかす");
+        assert_eq!(cased(&m, "githubnipush", None), "Githubにpush");
+        assert_eq!(cased(&m, "sushitabetai", None), "すしたべたい");
+        assert_eq!(cased(&m, "shellnoscript", None), "shellのscript");
+    }
+
+    #[test]
+    fn names_listed_with_slashes_take_their_case_together() {
+        let mut m = model();
+        m.add_names("Rust\t0.9\nGo\t0.5\tcommon\nJava\t1\nC++\t0.8\tcommon\nAnd\t0.2\tcommon\n");
+        assert_eq!(cased(&m, "rust/go", None), "Rust/Go");
+        assert_eq!(cased(&m, "rust/gonohikaku", None), "Rust/Goのひかく");
+        assert_eq!(cased(&m, "java/c++", None), "Java/C++");
+        assert_eq!(cased(&m, "go/and", None), "go/and");
+        assert_eq!(cased(&m, "rust/foo", None), "rust/foo");
+        assert_eq!(cased(&m, "/rust/go", None), "/rust/go");
     }
 
     #[test]
@@ -2841,6 +3071,46 @@ IME", "「IME"] {
         let mut off = MixedModel::load(&dir).unwrap();
         off.params.letter_word = 0.0;
         assert_eq!(cased(&off, "sorehabugdesu", None), "それはぶgです");
+        // a laugh after Japanese is no word's last letter (ね + w, not new)
+        assert_eq!(
+            cased(&m, "hanasenaindesukedonew", None),
+            "はなせないんですけどねw"
+        );
+    }
+
+    /// The shipped model's weights of : a two-letter word a slip
+    /// would leave a letter of, a number's unit, romaji and an initial run
+    /// together, a laugh, a word written `iOS`; and `max` read as English
+    /// while it is typed, as Enter reads it.
+    #[test]
+    fn the_shipped_model_reads_units_short_words_initials_and_laughs() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/mixed");
+        let m = MixedModel::load(&dir).unwrap();
+        for (typed, want) in [
+            ("ryouupmoshi", "りょうupもし"),
+            ("itametejunbiokdesu", "いためてじゅんびOKです"),
+            ("10cmijou", "10cmいじょう"),
+            ("53kgattatte", "53kgあったって"),
+            ("1starubamu", "1stあるばむ"),
+            ("kunoTsama", "くのTさま"),
+            ("mangaMee", "まんがMee"),
+            ("karintoG11", "かりんとG11"),
+            ("appude-tohaiOSbann", "あっぷでーとはiOSばん"),
+            ("tanaawww", "たなあwww"),
+            // an initial and romaji, not a unit (`ms`)
+            ("11Mshiha", "11Mしは"),
+        ] {
+            assert_eq!(cased(&m, typed, None), want, "{typed}");
+        }
+        // a lone w after one kana stays a word's (`how`)
+        assert_eq!(cased(&m, "how are you", None), "How are you");
+        // `max` being typed: English already, as Enter reads it
+        let (spans, _) = m.segment_masked("zokudomax", None, false, None);
+        assert_eq!(
+            spans.last().map(|s| (s.lang, s.start, s.end)),
+            Some((Lang::En, 6, 9)),
+            "{spans:?}"
+        );
     }
 
     /// A word romaji reads wholly as kana is English where the lexicon
@@ -2944,6 +3214,20 @@ IME", "「IME"] {
             protected_ranges(&"kasano".chars().collect::<Vec<_>>()),
             vec![]
         );
+        // slashes alone name nothing: the slash key's symbols, read as
+        // Japanese (Space converts them, no space typed after English)
+        for typed in ["///", "//", "~/", "./", "../", "\\\\"] {
+            let chars: Vec<char> = typed.chars().collect();
+            assert_eq!(protected_ranges(&chars), vec![], "{typed}");
+        }
+        // (the default table's ／, or the ・ a config gives the slash key)
+        assert_eq!(shown(&m, "///", None), "／／／");
+        assert_eq!(shown(&m, "/a/b", None), "/a/b");
+        assert_eq!(shown(&m, "../a", None), "../a");
+        for typed in ["/資料/メモ", "./あい"] {
+            let chars: Vec<char> = typed.chars().collect();
+            assert_eq!(protected_ranges(&chars), vec![(0, chars.len())], "{typed}");
+        }
     }
 
     #[test]

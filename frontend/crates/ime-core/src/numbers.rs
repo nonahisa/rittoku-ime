@@ -3,8 +3,7 @@
 //! rules are facts: era start years, numeral characters; no code taken):
 //!
 //! - digits: the dates they may be first (three or four digits: 1001 ->
-//!   10月1日, 10/1, 10/01; eight: 20261001 -> 2026/10/01, 2026年10月1日;
-//!   user 2026-11-10) and their times (10:01, 10時1分), then 1,234 /
+//!   10月1日, 10/1, 10/01; eight: 20261001 -> 2026/10/01, 2026年10月1日) and their times (10:01, 10時1分), then 1,234 /
 //!   １２３４ / 千二百三十四 / 一二三四 / 壱阡弐百参拾四 / 1万2345, circled
 //!   and Roman numerals for small ones (and the times of digits that are
 //!   no date: 2025, 20:25);
@@ -334,11 +333,16 @@ fn dates(d: &str) -> Vec<String> {
 /// A number read in kana, up to the 兆s: じゅうに, にせんにじゅうご,
 /// さんおくごせんまん.
 pub fn kana_number(s: &str) -> Option<u64> {
-    if s.is_empty() || s.chars().any(|c| !('ぁ'..='ゖ').contains(&c)) {
-        return None;
-    }
     // a unit alone is a word far more often (線, 満, 奥, 町, 銃)
     if ["じゅう", "ひゃく", "せん", "まん", "おく", "ちょう"].contains(&s) {
+        return None;
+    }
+    let v = kana_value(s)?;
+    (v >= 10 || s.chars().count() >= 3).then_some(v)
+}
+
+pub fn kana_value(s: &str) -> Option<u64> {
+    if s.is_empty() || s.chars().any(|c| !('ぁ'..='ゖ').contains(&c)) {
         return None;
     }
     let mut total = 0u64;
@@ -363,12 +367,7 @@ pub fn kana_number(s: &str) -> Option<u64> {
     if rest.is_empty() {
         return any.then_some(total);
     }
-    let k = below_10000(&rest)?;
-    // a bare digit word (に, ご, し) is too often something else
-    if !any && k < 10 && s.chars().count() < 3 {
-        return None;
-    }
-    Some(total + k)
+    Some(total + below_10000(&rest)?)
 }
 
 fn below_10000(s: &str) -> Option<u64> {
@@ -957,7 +956,6 @@ mod tests {
 
     #[test]
     fn digits_list_their_dates_first() {
-        // user 2026-11-10: 1001 is 10月1日 before anything else
         assert_eq!(
             candidates("1001")[..7],
             [

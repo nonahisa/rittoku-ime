@@ -68,6 +68,31 @@ fn webview_data_dir() -> Option<std::path::PathBuf> {
         })
 }
 
+/// What WebView2 fetched or kept in the settings' folder that the page never
+/// uses: its components (a DRM module, ad-block lists, speech recognition,
+/// their downloads) and its crash dumps, 120 MB on a PC where nothing turned
+/// them off. Gone before the webview starts (one settings window at a time:
+/// no browser process of ours has them open); the profile and the shader
+/// cache stay. Not when elevated: the folder is the user's to write, and a
+/// link put in it would take the delete elsewhere with an administrator's
+/// rights.
+#[cfg(windows)]
+fn prune_webview_data(dir: &std::path::Path) {
+    if setsuna_core::config::process_is_elevated() {
+        return;
+    }
+    let web = dir.join("EBWebView");
+    for sub in [
+        "Crashpad",
+        "WidevineCdm",
+        "component_crx_cache",
+        "Subresource Filter",
+        "Speech Recognition",
+    ] {
+        let _ = std::fs::remove_dir_all(web.join(sub));
+    }
+}
+
 // rittoku: 窓の題名（元の多重起動の守りは、この題名で開いている窓を探す）
 const TITLE: &str = "Rittoku IME 設定";
 
@@ -199,7 +224,7 @@ fn main() -> wry::Result<()> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_title(TITLE)
-        .with_inner_size(tao::dpi::LogicalSize::new(720.0, 820.0))
+        .with_inner_size(tao::dpi::LogicalSize::new(980.0, 780.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(480.0, 420.0))
         // Rittoku IME：窓の印（作者が選んだ「あ」の札。res/rittoku-ime-64.rgba は dev の が書く）
         .with_window_icon(tao::window::Icon::from_rgba(include_bytes!("../res/rittoku-ime-64.rgba").to_vec(), 64, 64).ok())
@@ -214,9 +239,24 @@ fn main() -> wry::Result<()> {
     // window never came up). The context lives as long as `main`, which the
     // event loop never returns to.
     #[cfg(windows)]
-    let mut context = wry::WebContext::new(webview_data_dir());
+    let data_dir = webview_data_dir();
     #[cfg(windows)]
-    let builder = WebViewBuilder::new_with_web_context(&mut context);
+    if let Some(dir) = &data_dir {
+        prune_webview_data(dir);
+    }
+    #[cfg(windows)]
+    let mut context = wry::WebContext::new(data_dir);
+    #[cfg(windows)]
+    let builder = {
+        use wry::WebViewBuilderExtWindows;
+        // wry's own (in place of which these go), and none of the browser's
+        // components fetched (a DRM module, ad-block lists, speech: 55 MB
+        // the page never uses) nor its crash dumps kept
+        WebViewBuilder::new_with_web_context(&mut context).with_additional_browser_args(
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+             --disable-component-update --disable-breakpad --disable-crash-reporter",
+        )
+    };
     #[cfg(not(windows))]
     let builder = WebViewBuilder::new();
     // The page is the one built in, and stays: it loads as inline HTML
@@ -558,6 +598,8 @@ fn saki_in(p: &std::path::Path, action: &str, message: &Value) -> Value {
         // 六徳 IME：出し方（words：次の語を確率の順に／lines：続きの文）と、予測の形の句の数（3〜5）
         v["mode"] = json!(if message["mode"].as_str() == Some("words") { "words" } else { "lines" });
         v["words"] = json!(message["words"].as_u64().unwrap_or(5).clamp(3, 5));
+        // 六徳 IME：打っている間（候補の窓が無いとき）も先読みの小窓を出すか（既定は切）
+        v["while_typing"] = json!(message["while_typing"].as_bool().unwrap_or(true));
         let tmp = p.with_extension("tmp");
         status = Some(
             match p
@@ -579,6 +621,7 @@ fn saki_in(p: &std::path::Path, action: &str, message: &Value) -> Value {
         "wait_ms": v["wait_ms"].as_u64().unwrap_or(1200).clamp(300, 5000),
         "mode": if v["mode"].as_str() == Some("words") { "words" } else { "lines" },
         "words": v["words"].as_u64().unwrap_or(5).clamp(3, 5),
+        "while_typing": v["while_typing"].as_bool().unwrap_or(true),
         "status": status,
     })
 }

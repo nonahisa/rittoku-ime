@@ -1,4 +1,4 @@
-//! Decoded hypotheses to candidates: detokenize, normalize (when asked), drop empty and
+//! Decoded hypotheses to candidates: detokenize, normalize, drop empty and
 //! duplicate surfaces (first occurrence wins, so decode order is kept). An
 //! empty result falls back to the proposal's greedy output, then to the raw
 //! reading and its katakana form, so a host always gets something to show.
@@ -11,8 +11,40 @@ use crate::pipeline::decode::BeamHypothesis;
 use crate::pipeline::proposal::ProposalOutput;
 use crate::tokenizer::SharedCharTokenizer;
 
-/// Text of `tokens` (normalized with `normalize`, else as decoded; a
-/// whitespace-only text is empty either way) and each char's reading
+/// The most hypotheses whose duplicates are found by comparing a text with
+/// the ones kept (a beam's: no allocation, and faster than hashing that few);
+/// more go through a hash set.
+const DEDUP_BY_SCAN: usize = 32;
+
+/// Whether `normalize_candidate` may change a char of `s`: an ASCII `,` `.`
+/// `?` `!`, or a char of U+F000..=U+FFFF (the lead byte 0xEF: the full-width
+/// forms it maps are U+FF01..=U+FF5E). A text without any comes back from it
+/// as it went in, so it is not sent through (most candidates: kana and
+/// kanji); the tests hold this to `normalize_candidate` over every char.
+#[inline]
+fn may_normalize(s: &str) -> bool {
+    s.bytes()
+        .any(|b| matches!(b, b',' | b'.' | b'?' | b'!' | 0xEF))
+}
+
+/// `raw` as a candidate's text, normalized; a whitespace-only text is
+/// empty. The flag says whether the text
+/// still has `raw`'s chars one for one (not when `normalize_candidate` changed
+/// their number, or the text was emptied).
+fn candidate_text(raw: String) -> (String, bool) {
+    if may_normalize(&raw) {
+        let text = normalize_candidate(&raw);
+        let same = text.chars().count() == raw.chars().count();
+        (text, same)
+    } else if raw.chars().all(char::is_whitespace) {
+        (String::new(), raw.is_empty())
+    } else {
+        (raw, true)
+    }
+}
+
+/// Text of `tokens` (normalized; a whitespace-only text is empty) and
+/// each char's reading
 /// position. `normalize_candidate` maps char for char, so the positions
 /// carry over; they are dropped if it ever does not.
 fn aligned_text(
@@ -20,31 +52,23 @@ fn aligned_text(
     tokens: &[u32],
     frames: &[u32],
     frame_reading: &[u32],
-    normalize: bool,
 ) -> (String, Vec<u32>) {
-    let (raw, char_frames) = tokenizer.decode_aligned(tokens, frames);
-    let text = if normalize {
-        normalize_candidate(&raw)
-    } else if raw.chars().all(char::is_whitespace) {
-        String::new()
+    // one frame a char of the decoded text
+    let (raw, mut pos) = tokenizer.decode_aligned(tokens, frames);
+    let (text, aligned) = candidate_text(raw);
+    if aligned {
+        let last = frame_reading.last().copied().unwrap_or(0);
+        for p in pos.iter_mut() {
+            *p = frame_reading.get(*p as usize).copied().unwrap_or(last);
+        }
     } else {
-        raw
-    };
-    let last = frame_reading.last().copied().unwrap_or(0);
-    let pos = if text.chars().count() == char_frames.len() {
-        char_frames
-            .iter()
-            .map(|&f| frame_reading.get(f as usize).copied().unwrap_or(last))
-            .collect()
-    } else {
-        Vec::new()
-    };
+        pos.clear();
+    }
     (text, pos)
 }
 
 /// Candidates of one span, best first. `frame_reading` maps a proposal
-/// frame to its reading char (`proposal::frame_reading`); `normalize`:
-/// `normalize_candidate` on each text (the IME), else the decoded text.
+/// frame to its reading char (`proposal::frame_reading`).
 pub fn candidates(
     hyps: Vec<BeamHypothesis>,
     greedy: bool,
@@ -52,39 +76,43 @@ pub fn candidates(
     reading: &str,
     tokenizer: &SharedCharTokenizer,
     frame_reading: &[u32],
-    normalize: bool,
 ) -> Vec<Candidate> {
     let source = if greedy {
         CandidateSource::Greedy
     } else {
         CandidateSource::Beam
     };
+    let scan = hyps.len() <= DEDUP_BY_SCAN;
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<Candidate> = Vec::with_capacity(hyps.len());
     for h in hyps {
-        let (text, reading_pos) =
-            aligned_text(tokenizer, &h.tokens, &h.frames, frame_reading, normalize);
-        if !text.is_empty() && seen.insert(text.clone()) {
+        let (text, reading_pos) = aligned_text(tokenizer, &h.tokens, &h.frames, frame_reading);
+        if text.is_empty() {
+            continue;
+        }
+        let new = if scan {
+            !out.iter().any(|c| c.text == text)
+        } else {
+            seen.insert(text.clone())
+        };
+        if new {
             out.push(Candidate {
                 text,
                 score: h.score,
                 source,
                 reading_pos,
-                parts: None,
             });
         }
     }
     if out.is_empty() {
         let (tokens, frames) = proposal.collapsed_with_frames(tokenizer.blank_id);
-        let (greedy_text, reading_pos) =
-            aligned_text(tokenizer, &tokens, &frames, frame_reading, normalize);
+        let (greedy_text, reading_pos) = aligned_text(tokenizer, &tokens, &frames, frame_reading);
         if !greedy_text.is_empty() {
             out.push(Candidate {
                 text: greedy_text,
                 score: 0.0,
                 source: CandidateSource::Greedy,
                 reading_pos,
-                parts: None,
             });
         }
     }
@@ -102,7 +130,6 @@ pub fn fallback(reading: &str) -> Vec<Candidate> {
         score: 0.0,
         source: CandidateSource::Fallback,
         reading_pos: identity_pos(reading),
-        parts: None,
     }];
     let kata = hira_to_kata(reading);
     if kata != reading {
@@ -111,23 +138,15 @@ pub fn fallback(reading: &str) -> Vec<Candidate> {
             text: kata,
             score: 0.0,
             source: CandidateSource::Fallback,
-            parts: None,
         });
     }
     out
 }
 
-/// Text of an AR hypothesis's ids: decoded, normalized with `normalize`
-/// (else as decoded; a whitespace-only text is empty either way).
-pub fn ar_text(tokenizer: &SharedCharTokenizer, ids: &[u32], normalize: bool) -> String {
-    let raw = tokenizer.decode(ids);
-    if normalize {
-        normalize_candidate(&raw)
-    } else if raw.chars().all(char::is_whitespace) {
-        String::new()
-    } else {
-        raw
-    }
+/// Text of an AR hypothesis's ids: decoded and normalized (a
+/// whitespace-only text is empty).
+pub fn ar_text(tokenizer: &SharedCharTokenizer, ids: &[u32]) -> String {
+    candidate_text(tokenizer.decode(ids)).0
 }
 
 fn hira_to_kata(s: &str) -> String {
@@ -144,10 +163,7 @@ mod tests {
     use super::*;
     use crate::pipeline::proposal::ProposalFrame;
 
-    fn tokenizer() -> SharedCharTokenizer {
-        let names = [
-            "[PAD]", "[UNK]", "[CLS]", "[SEP]", "[BLANK]", "[MASK]", "あ", "い", "亜",
-        ];
+    fn tokenizer_of(names: &[&str]) -> SharedCharTokenizer {
         let id_to_token: Vec<String> = names.iter().map(|s| s.to_string()).collect();
         let token_to_id = id_to_token
             .iter()
@@ -165,6 +181,12 @@ mod tests {
             mask_id: 5,
             input_chars: None,
         }
+    }
+
+    fn tokenizer() -> SharedCharTokenizer {
+        tokenizer_of(&[
+            "[PAD]", "[UNK]", "[CLS]", "[SEP]", "[BLANK]", "[MASK]", "あ", "い", "亜",
+        ])
     }
 
     fn proposal(top1: &[u32]) -> ProposalOutput {
@@ -198,29 +220,13 @@ mod tests {
         let tok = tokenizer();
         let mut h = beam(&[8, 7], -1.0);
         h.frames = vec![0, 2];
-        let out = candidates(
-            vec![h],
-            false,
-            &proposal(&[4]),
-            "ああい",
-            &tok,
-            FRAMES,
-            false,
-        );
+        let out = candidates(vec![h], false, &proposal(&[4]), "ああい", &tok, FRAMES);
         assert_eq!(
             (out[0].text.as_str(), out[0].reading_pos.clone()),
             ("亜い", vec![0, 2])
         );
         // fallbacks align char for char
-        let out = candidates(
-            Vec::new(),
-            false,
-            &proposal(&[4, 4]),
-            "あい",
-            &tok,
-            FRAMES,
-            false,
-        );
+        let out = candidates(Vec::new(), false, &proposal(&[4, 4]), "あい", &tok, FRAMES);
         assert_eq!(out[0].reading_pos, [0, 1]);
         assert_eq!(out[1].reading_pos, [0, 1]);
     }
@@ -229,10 +235,47 @@ mod tests {
     fn hypotheses_are_deduped_in_decode_order() {
         let tok = tokenizer();
         let hyps = vec![beam(&[6, 7], -1.0), beam(&[6, 7], -2.0), beam(&[7], -3.0)];
-        let out = candidates(hyps, false, &proposal(&[4]), "あい", &tok, FRAMES, false);
+        let out = candidates(hyps, false, &proposal(&[4]), "あい", &tok, FRAMES);
         let got: Vec<_> = out.iter().map(|c| (c.text.as_str(), c.score)).collect();
         assert_eq!(got, [("あい", -1.0), ("い", -3.0)]);
         assert!(out.iter().all(|c| c.source == CandidateSource::Beam));
+    }
+
+    /// A beam's worth of hypotheses (duplicates found by comparing) and more
+    /// (by a hash set) keep the same: the first of each text, in decode order.
+    #[test]
+    fn many_hypotheses_are_deduped_as_few() {
+        let tok = tokenizer();
+        // the texts of 1..=3 tokens of あ い 亜, each several times over
+        let all: Vec<BeamHypothesis> = (0..200u32)
+            .map(|i| {
+                let n = 1 + (i % 3) as usize;
+                let tokens: Vec<u32> = (0..n as u32)
+                    .map(|k| 6 + (i / 3 + k * (i % 5)) % 3)
+                    .collect();
+                beam(&tokens, -(i as f32))
+            })
+            .collect();
+        for count in [1, 5, DEDUP_BY_SCAN, DEDUP_BY_SCAN + 1, 200] {
+            let out = candidates(
+                all[..count].to_vec(),
+                false,
+                &proposal(&[4]),
+                "あい",
+                &tok,
+                FRAMES,
+            );
+            let mut want: Vec<(String, f32)> = Vec::new();
+            for h in &all[..count] {
+                let text = tok.decode(&h.tokens);
+                if !want.iter().any(|w| w.0 == text) {
+                    want.push((text, h.score));
+                }
+            }
+            let got: Vec<(String, f32)> = out.iter().map(|c| (c.text.clone(), c.score)).collect();
+            assert_eq!(got, want, "{count} hypotheses");
+            assert!(count < 100 || got.len() < count);
+        }
     }
 
     #[test]
@@ -245,7 +288,6 @@ mod tests {
             "あい",
             &tok,
             FRAMES,
-            false,
         );
         assert_eq!(out.len(), 1);
         assert_eq!(
@@ -261,7 +303,6 @@ mod tests {
             "あい",
             &tok,
             FRAMES,
-            false,
         );
         let texts: Vec<_> = out.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts, ["あい", "アイ"]);
@@ -278,11 +319,76 @@ mod tests {
             "あ",
             &tok,
             FRAMES,
-            false,
         );
         assert_eq!(
             (out[0].text.as_str(), out[0].source),
             ("亜", CandidateSource::Greedy)
         );
+    }
+
+    /// Normalized or not, a text keeps its chars' reading positions, and a
+    /// whitespace-only one is no candidate.
+    #[test]
+    fn normalized_texts_keep_their_reading_positions() {
+        let tok = tokenizer_of(&[
+            "[PAD]", "[UNK]", "[CLS]", "[SEP]", "[BLANK]", "[MASK]", "あ", ",", "Ａ", " ", "東京",
+        ]);
+        let frame_reading = [0, 0, 1, 2, 3];
+        let text = |tokens: &[u32]| {
+            let frames: Vec<u32> = (1..=tokens.len() as u32).collect();
+            aligned_text(&tok, tokens, &frames, &frame_reading)
+        };
+        assert_eq!(
+            text(&[6, 10, 6]),
+            ("あ東京あ".to_string(), vec![0, 1, 1, 2])
+        );
+        assert_eq!(text(&[9, 9]), (String::new(), Vec::new()));
+        assert_eq!(text(&[]), (String::new(), Vec::new()));
+        assert_eq!(
+            aligned_text(&tok, &[6], &[9], &frame_reading),
+            ("あ".to_string(), vec![3])
+        );
+        assert_eq!(text(&[6, 7, 8]), ("あ、A".to_string(), vec![0, 1, 2]));
+        assert_eq!(text(&[8, 7, 9, 6]), ("A, あ".to_string(), vec![0, 1, 2, 3]));
+        assert_eq!(ar_text(&tok, &[6, 7, 8]), "あ、A");
+        assert_eq!(ar_text(&tok, &[6, 10]), "あ東京");
+        assert_eq!(ar_text(&tok, &[9]), "");
+    }
+
+    /// `may_normalize` misses no char `normalize_candidate` changes: every
+    /// char, alone and after a letter (the low ones and the full-width forms
+    /// after a digit, a kana and a space too), comes back as it went in
+    /// whenever the text is said to need no normalizing (and the chars it
+    /// does change are said to).
+    #[test]
+    fn texts_left_alone_are_what_normalizing_leaves() {
+        let mut changed = 0usize;
+        for c in (0..=char::MAX as u32).filter_map(char::from_u32) {
+            let near = (c as u32) < 0x3100 || (0xFF00..0xFFF0).contains(&(c as u32));
+            let contexts: &[&str] = if near {
+                &["", "a", "7", "あ", " "]
+            } else {
+                &["", "a"]
+            };
+            for &before in contexts {
+                let mut s = String::with_capacity(8);
+                s.push_str(before);
+                s.push(c);
+                let normalized = normalize_candidate(&s);
+                if may_normalize(&s) {
+                    changed += (normalized != s) as usize;
+                    continue;
+                }
+                let want = if s.chars().all(char::is_whitespace) {
+                    ""
+                } else {
+                    s.as_str()
+                };
+                assert_eq!(normalized, want, "{s:?}");
+                assert_eq!(candidate_text(s.clone()).0, want);
+            }
+        }
+        // `,` `.` `?` `!` and the full-width forms
+        assert!(changed > 90 * 4);
     }
 }

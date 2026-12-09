@@ -1,6 +1,6 @@
 //! Dynamic date/time candidates, entirely on the IME side. Only a whole
 //! reading (or a focused segment's reading) is recognized. The caller owns
-//! the clock snapshot, so a delayed model/rerank result cannot change the
+//! the clock snapshot, so a delayed model result cannot change the
 //! date or time of an open candidate list.
 //!
 //! Bare weekdays mean the next occurrence, including today. Weeks start
@@ -34,6 +34,7 @@ enum Request {
     Month(i32),
     Year(i32),
     Weekday(Weekday, Option<i64>),
+    TodayWeekday,
     Now,
     Relative(u32, Unit, bool),
 }
@@ -68,6 +69,7 @@ fn parse(reading: &str) -> Option<Request> {
         "らいねん" | "来年" => Request::Year(1),
         "さらいねん" | "再来年" => Request::Year(2),
         "きょねん" | "去年" => Request::Year(-1),
+        "ようび" | "曜日" => Request::TodayWeekday,
         "いま" | "今" | "じこく" | "時刻" | "げんざいじこく" | "現在時刻" | "にちじ" | "日時" => {
             Request::Now
         }
@@ -287,6 +289,10 @@ where
             });
             shift(today, days).map(date_candidates).unwrap_or_default()
         }
+        Request::TodayWeekday => {
+            let name = WEEKDAYS[today.weekday().num_days_from_monday() as usize];
+            vec![format!("{name}曜日"), format!("{name}曜"), name.to_string()]
+        }
         Request::Now => time_candidates(now, false),
         Request::Relative(n, unit, past) => {
             let signed = if past { -i64::from(n) } else { i64::from(n) };
@@ -338,16 +344,45 @@ fn shift_month(date: NaiveDate, months: i32) -> Option<NaiveDate> {
     }
 }
 
+const WEEKDAYS: [&str; 7] = ["月", "火", "水", "木", "金", "土", "日"];
+
+const ERAS: &[(&str, i32, (i32, u32, u32))] = &[
+    ("令和", 2019, (2019, 5, 1)),
+    ("平成", 1989, (1989, 1, 8)),
+    ("昭和", 1926, (1926, 12, 25)),
+    ("大正", 1912, (1912, 7, 30)),
+    ("明治", 1868, (1873, 1, 1)),
+];
+
+fn era_date(date: NaiveDate) -> Option<String> {
+    let (name, first, _) = ERAS.iter().find(|(_, _, (y, m, d))| {
+        NaiveDate::from_ymd_opt(*y, *m, *d).is_some_and(|start| date >= start)
+    })?;
+    let year = match date.year() - first + 1 {
+        1 => "元".to_string(),
+        k => k.to_string(),
+    };
+    Some(format!("{name}{year}年{}月{}日", date.month(), date.day()))
+}
+
 fn date_candidates(date: NaiveDate) -> Vec<String> {
-    let weekday =
-        ["月", "火", "水", "木", "金", "土", "日"][date.weekday().num_days_from_monday() as usize];
-    vec![
-        date.format("%Y/%m/%d").to_string(),
+    let weekday = WEEKDAYS[date.weekday().num_days_from_monday() as usize];
+    let slashed = date.format("%Y/%m/%d").to_string();
+    let written = format!("{}年{}月{}日", date.year(), date.month(), date.day());
+    let month_day = format!("{}月{}日", date.month(), date.day());
+    let mut out = vec![
+        slashed.clone(),
+        format!("{slashed}({weekday})"),
+        format!("{slashed}（{weekday}）"),
         date.format("%Y-%m-%d").to_string(),
-        format!("{}年{}月{}日", date.year(), date.month(), date.day()),
-        format!("{}月{}日", date.month(), date.day()),
-        format!("{}月{}日（{weekday}）", date.month(), date.day()),
-    ]
+        written.clone(),
+        format!("{written}（{weekday}）"),
+        month_day.clone(),
+        format!("{month_day}（{weekday}）"),
+    ];
+    out.extend(era_date(date).map(|era| format!("{era}（{weekday}）")));
+    out.push(format!("{weekday}曜日"));
+    out
 }
 
 fn range_candidates(start: NaiveDate, end: NaiveDate) -> Vec<String> {
@@ -414,14 +449,19 @@ pub fn insert(reading: &str, candidates: Vec<String>, generated: Vec<String>) ->
     if generated.is_empty() {
         return candidates;
     }
-    let mut out: Vec<String> = candidates
-        .into_iter()
-        .filter(|c| !generated.contains(c))
-        .collect();
     let kana = [
         reading.to_string(),
         crate::kana_candidates::to_katakana(reading),
     ];
+    let top = candidates.first().filter(|c| !kana.contains(c)).cloned();
+    let generated: Vec<String> = generated
+        .into_iter()
+        .filter(|g| Some(g) != top.as_ref())
+        .collect();
+    let mut out: Vec<String> = candidates
+        .into_iter()
+        .filter(|c| !generated.contains(c))
+        .collect();
     let at = out
         .iter()
         .rposition(|c| kana.contains(c))
@@ -430,6 +470,98 @@ pub fn insert(reading: &str, candidates: Vec<String>, generated: Vec<String>) ->
     let mut seen = HashSet::new();
     out.retain(|c| seen.insert(c.clone()));
     out
+}
+
+/// rittoku：
+/// 日付・時刻の読みの一覧で、足した形 `generated` を、漢字の候補（昨日・今日…。かなでも足した形でもない候補）より
+/// 上に置かない。`insert` はかなのすぐ後ろへ足すので、エンジンの答えの前に開いた一覧（きのう・キノウ・辞書の語）では
+/// 日付が辞書の語の上に来ていた。足した形の前に漢字の候補が1つも無いときだけ、後ろの漢字の候補を `WORDS` 個まで
+/// 足した形の前へ上げる。漢字の候補がもう前にあるとき（エンジンの答えのあとのふつうの一覧）は `insert` のまま
+pub fn insert_after_words(reading: &str, candidates: Vec<String>, generated: Vec<String>) -> Vec<String> {
+    /// 日付の前へ上げる漢字の候補の数
+    const WORDS: usize = 3;
+    let kana = [reading.to_string(), crate::kana_candidates::to_katakana(reading)];
+    // 1番目が足した形と同じ字（げつようび の 月曜日）なら、それは漢字の候補として数える
+    let top = candidates.first().cloned();
+    let made: Vec<String> = generated.iter().filter(|g| Some(*g) != top.as_ref()).cloned().collect();
+    let out = insert(reading, candidates, generated);
+    let Some(first) = out.iter().position(|c| made.contains(c)) else {
+        return out;
+    };
+    let (head, tail) = out.split_at(first);
+    if head.iter().any(|c| !kana.contains(c)) {
+        return out;
+    }
+    let (dates, rest): (Vec<String>, Vec<String>) = tail.iter().cloned().partition(|c| made.contains(c));
+    let at = WORDS.min(rest.len());
+    [head.to_vec(), rest[..at].to_vec(), dates, rest[at..].to_vec()].concat()
+}
+
+const LONGEST_READING: usize = 24;
+const LONGEST_FORM: usize = 32;
+
+fn shape(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.nfkc() {
+        let c = match c {
+            '0'..='9' | '元' => '0',
+            '月' | '火' | '水' | '木' | '金' | '土' | '日' => '\u{E000}',
+            '前' => '後',
+            c => c,
+        };
+        if c != '0' || !out.ends_with('0') {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn shapes(reading: &str) -> HashSet<String> {
+    candidates(reading, &chrono::Utc::now())
+        .iter()
+        .map(|c| shape(c))
+        .collect()
+}
+
+pub fn writes_generated(reading: &str, text: &str) -> bool {
+    if is_reading(reading) && shapes(reading).contains(&shape(text)) {
+        return true;
+    }
+    if !text.nfkc().any(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let r: Vec<char> = reading.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut known: std::collections::HashMap<String, HashSet<String>> = Default::default();
+    let mut parts: Vec<(usize, usize, String)> = Vec::new();
+    for i in 0..r.len() {
+        for j in i + 1..=(i + LONGEST_READING).min(r.len()) {
+            let part: String = r[i..j].iter().collect();
+            if (i, j) == (0, r.len()) || !is_reading(&part) {
+                continue;
+            }
+            if !known.contains_key(&part) {
+                let wanted = shapes(&part).into_iter().filter(|s| s.contains('0'));
+                known.insert(part.clone(), wanted.collect());
+            }
+            parts.push((i, j, part));
+        }
+    }
+    if parts.is_empty() {
+        return false;
+    }
+    let any: HashSet<&String> = known.values().flatten().collect();
+    let spans: Vec<(usize, usize, String)> = (0..t.len())
+        .flat_map(|x| (x + 1..=(x + LONGEST_FORM).min(t.len())).map(move |y| (x, y)))
+        .map(|(x, y)| (x, y, shape(&t[x..y].iter().collect::<String>())))
+        .filter(|(_, _, s)| any.contains(s))
+        .collect();
+    let fits = |s: &[char], r: &[char]| crate::reading_align::align(s, r).is_some();
+    parts.iter().any(|(i, j, part)| {
+        spans.iter().any(|(x, y, s)| {
+            known[part].contains(s) && fits(&t[..*x], &r[..*i]) && fits(&t[*y..], &r[*j..])
+        })
+    })
 }
 
 #[cfg(test)]
@@ -455,7 +587,33 @@ mod tests {
         ] {
             assert_eq!(candidates(reading, &now())[0], date);
         }
+        assert_eq!(
+            candidates("きょう", &now()),
+            [
+                "2026/10/06",
+                "2026/10/06(火)",
+                "2026/10/06（火）",
+                "2026-10-06",
+                "2026年10月6日",
+                "2026年10月6日（火）",
+                "10月6日",
+                "10月6日（火）",
+                "令和8年10月6日（火）",
+                "火曜日",
+            ]
+        );
         assert!(candidates("今日", &now()).contains(&"10月6日（火）".into()));
+        assert_eq!(candidates("ひづけ", &now()), candidates("きょう", &now()));
+        assert_eq!(candidates("ようび", &now()), ["火曜日", "火曜", "火"]);
+        let first = now()
+            .with_year(2019)
+            .unwrap()
+            .with_month(5)
+            .unwrap()
+            .with_day(1)
+            .unwrap();
+        assert!(candidates("きょう", &first).contains(&"令和元年5月1日（水）".into()));
+        assert!(candidates("きのう", &first).contains(&"平成31年4月30日（火）".into()));
         assert_eq!(candidates("キョウ", &now()), candidates("きょう", &now()));
     }
 
@@ -615,5 +773,59 @@ mod tests {
         assert_eq!(&c[..4], ["今日", "京", "きょう", "キョウ"]);
         assert_eq!(&c[4..], date);
         assert_eq!(HashSet::<_>::from_iter(c.iter()).len(), c.len());
+    }
+
+    #[test]
+    fn a_date_or_time_generated_on_any_day_is_told_from_a_conversion() {
+        for (reading, text) in [
+            ("きょう", "2026/11/10"),
+            ("きょう", "2026-11-10"),
+            ("きょう", "2026/11/10(火)"),
+            ("きょう", "２０２６／１１／１０（火）"),
+            ("きょう", "令和8年11月10日（火）"),
+            ("きょう", "火曜日"),
+            ("あした", "2027年1月1日"),
+            ("いま", "9:05"),
+            ("いま", "午前9時5分"),
+            ("ことし", "2025年"),
+            ("らいしゅう", "2026/11/16〜2026/11/22"),
+            ("きょうは", "2026/11/10は"),
+            ("きょうは", "11月10日（火）は"),
+            ("あしたのごぜん", "2026-11-11の午前"),
+        ] {
+            assert!(writes_generated(reading, text), "{reading} {text}");
+        }
+        for (reading, text) in [
+            ("きょう", "今日"),
+            ("きょう", "京"),
+            ("きょう", "きょう"),
+            ("ことし", "今年"),
+            ("きょうは", "今日は"),
+            ("じゅういちがつとおか", "11月10日"),
+            ("きょうはじゅういちがつとおか", "今日は11月10日"),
+            ("いまさんじごふん", "今3時5分"),
+            ("2026/11/10", "2026/11/10"),
+            ("にせんにじゅうろくねん", "2026年"),
+        ] {
+            assert!(!writes_generated(reading, text), "{reading} {text}");
+        }
+    }
+
+    #[test]
+    fn a_conversion_first_stays_first_among_the_dates_that_name_it() {
+        let date = candidates("げつようび", &now());
+        assert!(date.contains(&"月曜日".to_string()));
+        let list = vec!["月曜日".into(), "月曜び".into(), "げつようび".into()];
+        let c = insert("げつようび", list, date.clone());
+        assert_eq!(&c[..3], ["月曜日", "月曜び", "げつようび"]);
+        let rest: Vec<&String> = date.iter().filter(|d| *d != "月曜日").collect();
+        assert_eq!(c[3..].iter().collect::<Vec<_>>(), rest);
+        let typed = insert(
+            "げつようび",
+            vec!["げつようび".into(), "月曜日".into()],
+            date.clone(),
+        );
+        assert_eq!(typed[0], "げつようび");
+        assert_eq!(&typed[1..], date);
     }
 }

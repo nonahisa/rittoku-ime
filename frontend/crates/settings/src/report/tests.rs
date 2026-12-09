@@ -14,6 +14,8 @@ const SEEDS: &[&str] = &[
     "きょうはあめ", "秘密の作品名", "今日は雨", "Kyou", "SecretTitle", "OtherWord", "漢字", "ひみつ", "秘密",
     "MyNovelProject", "NovelDraft", "雨月", "testwriter", "TESTWRITER", "WRITERPC01", "sk-abcdefghijklmnop1234",
     "secret-path", "😀", "한국", "かさ", "InvisibleWork", "ab\\\"cd", "作業中の原稿",
+    // 元の 11365a6 の外部辞書の記録
+    "PrivateDict", "私の辞書",
 ];
 
 /// 作り物の記録の行（ソースの形を写したもの。fork の child_daemon・async_jobs・key_event_sink・shim・エンジン）
@@ -39,6 +41,9 @@ fn fake_lines() -> Vec<&'static str> {
         "novel-ime-core 親 pid=12: 作業メモリ：優先度をふつうに秘密・下限の目安 600MB をした",
         "novel-ime-core 親 pid=12: その作品は見つかりません：雨月",
         "novel-ime-core 親 pid=12: zenz を読み直せない：Aster の manifest C:/Users/testwriter/AppData/Local/rittoku-ime/models/x.manifest.json: unknown field。このあとは zenz なしで動く",
+        // 元の 11365a6 の外部辞書（external_dict.rs）の記録の形
+        r#"2026-11-28 10:00:01.400 [100] external dictionary C:\Users\testwriter\Documents\PrivateDict\words.tsv: 指定されたファイルが見つかりません。 (os error 2)"#,
+        r#"2026-11-28 10:00:01.500 [100] external dictionary D:/私の辞書/words.tsv: UTF-8 ではありません"#,
     ]
 }
 

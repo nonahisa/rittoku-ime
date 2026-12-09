@@ -15,10 +15,32 @@ use serde_json::{json, Value};
 use setsuna_core::config::Config;
 use setsuna_core::hidden::Hidden;
 use setsuna_core::learning::Learning;
+use setsuna_core::pinned::Pinned;
 use setsuna_core::user_dict::{self, Entry};
+
+const IMPORT_LIMIT: usize = 48 << 20;
+// rittoku: 音訓と学年から字を探す（［辞書］のページの「字を探す」欄）
+pub mod kanji;
 
 /// The version the page shows: the crate's and the commit built (build.rs).
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("SETSUNA_COMMIT"), ")");
+/// rittoku: 組んだコミット（Rittoku の fork のコミット。元の setsuna-ime のものではない）
+pub const COMMIT: &str = env!("SETSUNA_COMMIT");
+/// rittoku: もとにした setsuna-ime の版（crate の版。Rittoku IME の版ではない）
+pub const BASE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// rittoku: Rittoku IME の版。インストーラーが exe の隣に書く `版.txt`（
+/// 前は更新の確かめの答え〔通信〕を待ってから出していて、それまで元の setsuna-ime の 0.3.2 が見えた）。読めなければ None
+pub fn rittoku_version() -> Option<String> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    rittoku_version_in(&dir)
+}
+
+fn rittoku_version_in(dir: &std::path::Path) -> Option<String> {
+    let s = std::fs::read_to_string(dir.join("版.txt")).ok()?;
+    let v = s.trim_start_matches('\u{feff}').trim();
+    (!v.is_empty()).then(|| v.to_string())
+}
 
 /// The config being edited, as the page last loaded or saved it.
 pub struct Page {
@@ -42,9 +64,12 @@ impl Page {
                 self.settings = Settings::load();
                 Some(self.settings.handle(action, message))
             }
-            "save" | "clear_learning" | "show_hidden" => {
+            "save" | "clear_learning" | "show_hidden" | "unpin" => {
                 Some(self.settings.handle(action, message))
             }
+            "lookup" => Some(self.settings.lookup(message)),
+            // rittoku: 字を探す
+            "kanji" => Some(kanji::answer(message)),
             _ if action.starts_with("dict_") => Some(dictionary(action, message)),
             _ => None,
         }
@@ -111,7 +136,11 @@ fn dictionary(action: &str, message: &Value) -> Value {
             json!({"type": "dict", "entries": as_json(&user_dict::load(&path)), "status": status})
         }
         "dict_import" => {
-            let (entries, skipped) = user_dict::parse(message["text"].as_str().unwrap_or_default());
+            let text = message["text"].as_str().unwrap_or_default();
+            if text.len() > IMPORT_LIMIT {
+                return json!({"type": "dict", "status": "辞書ファイルが大きすぎます（16 MB まで）。"});
+            }
+            let (entries, skipped) = user_dict::parse(text);
             let status = if skipped.is_empty() {
                 format!(
                     "{} 件の単語を読み込みました。［辞書保存］を押すと反映されます。",
@@ -199,6 +228,85 @@ impl Settings {
         Hidden::open().map(|mut h| h.list()).unwrap_or_default()
     }
 
+    fn lookup(&self, message: &Value) -> Value {
+        let typed = message["reading"].as_str().unwrap_or_default();
+        let limit = message["limit"].as_u64().unwrap_or(100).clamp(1, 1000) as usize;
+        if setsuna_core::config::process_is_elevated() {
+            return json!({"type": "lookup", "rows": [], "status": "管理者として実行中は辞書を検索できません。"});
+        }
+        let Some(reading) = user_dict::normalize_reading(typed) else {
+            return json!({"type": "lookup", "rows": [], "status": "読みとして読めません。"});
+        };
+        let mut rows = Vec::new();
+        let installed = setsuna_core::config::install_dir()
+            .map_or_else(Config::default, |d| Config::installed_in(&d));
+        let effective = self.cfg.clone().with_install(&installed);
+        let lexicon = effective
+            .lexicon
+            .file
+            .as_deref()
+            .filter(|f| !f.is_empty())
+            .map(|f| setsuna_core::lexicon::Lexicon::open(std::path::Path::new(f)));
+        let mut status = None;
+        match lexicon {
+            Some(Ok(lex)) => {
+                for (surface, cost) in lex.words(&reading, limit) {
+                    let entry = lex
+                        .get(&surface)
+                        .into_iter()
+                        .filter(|e| e.reading == reading)
+                        .min_by(|a, b| a.cost.total_cmp(&b.cost));
+                    rows.push(json!({
+                        "source": "読み辞書",
+                        "surface": surface,
+                        "cost": (cost * 100.0).round() / 100.0,
+                        "lid": entry.as_ref().map(|e| e.lid),
+                        "rid": entry.as_ref().map(|e| e.rid),
+                        "class": entry.as_ref().map(|e| e.class),
+                    }));
+                }
+            }
+            Some(Err(e)) => status = Some(format!("読み辞書を開けません: {e:#}")),
+            None => status = Some("読み辞書は使われていません。".to_string()),
+        }
+        if let Some(path) = user_dict::path() {
+            for e in user_dict::load(&path)
+                .into_iter()
+                .filter(|e| e.reading == reading)
+            {
+                rows.push(json!({"source": "ユーザー辞書", "surface": e.word, "pos": e.pos}));
+            }
+        }
+        let active = self
+            .cfg
+            .frontend
+            .external_dictionaries
+            .iter()
+            .filter(|d| d.enabled && !d.path.trim().is_empty())
+            .take(setsuna_core::external_dict::MAX_FILES);
+        for d in active {
+            if rows.len() >= limit {
+                break;
+            }
+            if let Ok(entries) = setsuna_core::external_dict::read(d.path.trim()) {
+                let name = if d.name.is_empty() {
+                    "外部辞書"
+                } else {
+                    d.name.as_str()
+                };
+                for (_, word) in entries.into_iter().filter(|(r, _)| *r == reading) {
+                    rows.push(json!({"source": name, "surface": word}));
+                }
+            }
+        }
+        rows.truncate(limit);
+        json!({"type": "lookup", "reading": reading, "rows": rows, "status": status})
+    }
+
+    fn pinned(&self) -> Vec<(String, String)> {
+        Pinned::open().map(|mut p| p.list()).unwrap_or_default()
+    }
+
     /// The reply to one of the config's messages from the page.
     fn handle(&mut self, action: &str, message: &Value) -> Value {
         let (ok, status) = match action {
@@ -221,12 +329,29 @@ impl Settings {
                     _ => (false, Some("非表示を解除できませんでした。".to_string())),
                 }
             }
+            "unpin" if setsuna_core::config::process_is_elevated() => (
+                false,
+                Some("管理者として実行中は固定を解除できません。".to_string()),
+            ),
+            "unpin" => {
+                let (reading, surface) = (
+                    message["reading"].as_str().unwrap_or_default(),
+                    message["surface"].as_str().unwrap_or_default(),
+                );
+                match Pinned::open().map(|mut p| p.unpin(reading, surface)) {
+                    Some(Ok(())) => (true, Some(format!("「{surface}」の固定を解除しました。"))),
+                    _ => (false, Some("固定を解除できませんでした。".to_string())),
+                }
+            }
             _ => (false, Some(format!("不明な操作です: {action}"))),
         };
         json!({
             "type": "state",
             "action": action,
             "version": VERSION,
+            "rittoku_version": rittoku_version(),
+            "base_version": BASE_VERSION,
+            "commit": COMMIT,
             "platform": std::env::consts::OS,
             "ok": ok,
             "status": status,
@@ -235,6 +360,7 @@ impl Settings {
             "config": self.cfg,
             "learned": self.learned(),
             "hidden": self.hidden(),
+            "pinned": self.pinned(),
             "symbol_keys": symbol_keys(),
         })
     }
@@ -251,15 +377,11 @@ impl Settings {
         // the programs the IME runs are not the page's to name: they stay
         // as the file has them, whatever a page (or a script in it) sends
         cfg.engine.engine_exe = self.cfg.engine.engine_exe.clone();
-        cfg.rerank.exe = self.cfg.rerank.exe.clone();
         cfg.rewriter.exe = self.cfg.rewriter.exe.clone();
         // AppContainers may read the new file before it takes the old one's
         // place, so that none finds it unreadable in between
-        cfg.save_to_path_then(&path, |_tmp| {
-            #[cfg(windows)]
-            grant_app_containers(_tmp);
-        })
-        .map_err(|e| format!("設定の保存に失敗しました: {e:#}"))?;
+        cfg.save_to_path_then(&path, setsuna_core::config::grant_app_containers)
+            .map_err(|e| format!("設定の保存に失敗しました: {e:#}"))?;
         self.cfg = cfg;
         Ok("設定を保存しました。次の入力から反映されます。".into())
     }
@@ -288,28 +410,6 @@ impl Settings {
             "消去対象の学習履歴はありません。".into()
         })
     }
-}
-
-/// Let AppContainers read `path` again, as install.ps1 does: the IME in
-/// the Start menu's search and in Store apps reads `config.toml` there, and
-/// a save replaces the file (written beside it, then renamed), which drops
-/// the grant. The file only: its directory holds the learning and the
-/// rewriter's credentials.
-#[cfg(windows)]
-fn grant_app_containers(path: &std::path::Path) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    // the system's, not one an icacls.exe beside the settings or on the
-    // path would be
-    let windir = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    let icacls = std::path::Path::new(&windir)
-        .join("System32")
-        .join("icacls.exe");
-    let _ = std::process::Command::new(icacls)
-        .arg(path)
-        .args(["/grant", "*S-1-15-2-1:(R)", "*S-1-15-2-2:(R)"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
 }
 
 #[cfg(test)]
@@ -376,5 +476,20 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with(concat!(env!("CARGO_PKG_VERSION"), " (")));
+        assert_eq!(reply["base_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(reply["commit"], env!("SETSUNA_COMMIT"));
+    }
+
+    // rittoku: 版の行は exe の隣の 版.txt から（BOM と改行を外す）。無い・空なら None（画面は更新の確かめの答えを待つ）
+    #[test]
+    fn the_rittoku_version_is_read_beside_the_exe() {
+        let dir = std::env::temp_dir().join(format!("rittoku-version-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(rittoku_version_in(&dir), None);
+        std::fs::write(dir.join("版.txt"), "\u{feff}0.9.1\r\n").unwrap();
+        assert_eq!(rittoku_version_in(&dir).as_deref(), Some("0.9.1"));
+        std::fs::write(dir.join("版.txt"), "\u{feff}\r\n").unwrap();
+        assert_eq!(rittoku_version_in(&dir), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

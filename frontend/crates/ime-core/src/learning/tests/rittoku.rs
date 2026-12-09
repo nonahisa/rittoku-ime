@@ -9,7 +9,12 @@ fn a_store_app_does_not_compact_the_log() {
     std::fs::create_dir_all(t.0.parent().unwrap()).unwrap();
     std::fs::write(&t.0, long_log()).unwrap();
     let before = Learning::load(t.0.clone(), &cfg());
-    let l = crate::shared_file::as_packaged(true, || Learning::at(t.0.clone(), &cfg()));
+    // 元の 1714792 で学習は最初に要るとき（sync）に読み、詰め直すようになった。読むところまで Store 版の中で
+    let l = crate::shared_file::as_packaged(true, || {
+        let mut l = Learning::at(t.0.clone(), &cfg());
+        l.len();
+        l
+    });
     assert_eq!(std::fs::read_to_string(&t.0).unwrap(), long_log());
     assert_eq!(in_effect(&l), in_effect(&before));
 }

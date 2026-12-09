@@ -74,6 +74,11 @@ if ($cfgNew -and -not $keepPrev -and (Test-Path -LiteralPath $prevDir)) {  # 同
   $old = Read-ModelConfig -Roaming $Roaming
   [IO.File]::WriteAllText((Join-Path $prevDir "設定のモデル.json"), ($old | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding $false))
 }
+if (-not $keepPrev -and (Test-Path -LiteralPath $prevDir)) {
+  # 前の版に戻すときの、入れる前の設定（丸ごと）。新しい版が設定に新しい鍵を書くと、前の版はその設定を読めないため
+  $nc = Save-ConfigCopies -Roaming $Roaming -To $prevDir
+  Say "    前の版へ戻すときのために、いまの設定（$nc 個）を残しました"
+}
 
 if (-not $Trial -and -not $NoStop) {
   # エンジンは次に打ったときに新しい exe で起きる。止めないと、古いエンジンが答え続ける

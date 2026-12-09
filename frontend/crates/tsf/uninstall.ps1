@@ -135,7 +135,8 @@ function Remove-AtRestart([string]$Path) {
 public static extern bool MoveFileEx(string existing, string replacement, int flags);
 '@
     }
-    return [Setsuna.Uninstall.Native]::MoveFileEx($Path, $null, 4)
+    # [NullString]: a $null passed for a string becomes "" (no such path), not NULL
+    return [Setsuna.Uninstall.Native]::MoveFileEx($Path, [NullString]::Value, 4)
 }
 
 # Whether $Dir is an install of install.ps1's to delete: a directory of its
@@ -182,7 +183,7 @@ if (($RegisteredDllPath -or (Test-Path -LiteralPath $InstallDir)) -and
     $argv += @('-InstallDir', (Format-Argument $InstallDir))
     try {
         # on the PowerShell running this: pwsh may not be installed
-        $p = Start-Process (Get-Process -Id $PID).Path -ArgumentList $argv -Verb RunAs -Wait -PassThru
+        $p = Start-Process (Get-Process -Id $PID).Path -ArgumentList $argv -Verb RunAs -WindowStyle Hidden -Wait -PassThru
         Write-Log INFO "elevated uninstall exit code: $($p.ExitCode)"
         exit $p.ExitCode
     } catch {

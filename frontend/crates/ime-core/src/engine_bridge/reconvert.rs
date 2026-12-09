@@ -94,7 +94,7 @@ impl EngineBridge {
             return (r.clone(), ReadingFrom::Commit);
         }
         let analyzed = self.client.as_ref().and_then(|c| {
-            let words = c.analyze(&[text.to_string()], RECONVERT_ANALYSIS_WAIT)?.pop()?;
+            let words = c.analyze(&[crate::engine_client::AnalyzeRequest::of(text)], RECONVERT_ANALYSIS_WAIT)?.pop()?;
             reading_of_words(text, &words)
         });
         match analyzed {
@@ -224,6 +224,42 @@ impl EngineBridge {
     pub(crate) fn close_menu_if_open(&mut self) -> Option<KeyOutcome> {
         self.reconv.menu?;
         Some(self.close_menu(None))
+    }
+
+    /// 実装の残り 65：候補の窓を開いたまま、選んでいる候補と読みを単語の登録へ。
+    /// 変換は続けたまま（窓も閉じない）。頼みはフロントエンドが `take_menu_request` で受けて設定のアプリを開く。
+    /// 変換していないとき・F6〜F10 の形・予測の一覧・パスワード欄・鍵のような字は None（キーはアプリへ）
+    pub fn register_shown_candidate(&mut self) -> Option<KeyOutcome> {
+        if !self.is_converting() || self.ctx.private_field || self.is_reconversion_menu() {
+            return None;
+        }
+        // the list the preview went without, whole for this key
+        self.finish_list_now(true);
+        let reading = self.shown_reading()?;
+        if self.form_shown().is_some() || self.comp.prediction.is_some() {
+            return None;
+        }
+        let word = match &self.phase {
+            Phase::Converting { seg: Some(s), .. } => {
+                let f = &s.segs[s.focus];
+                f.cands.get(f.selected).cloned()
+            }
+            Phase::Converting { candidates, selected, .. } => candidates.get(*selected).cloned(),
+            _ => None,
+        }?;
+        if word.trim().is_empty() || crate::privacy::is_sensitive(&word) || crate::privacy::is_sensitive(&reading) {
+            return None;
+        }
+        self.reconv.request = Some(MenuRequest::Register { word, reading });
+        Some(consumed(Vec::new()))
+    }
+
+    /// 実装の残り 96：何も打っていないときに選び直せる、直前の確定の字。
+    /// フロントエンドは、カーソルのすぐ前の字がこれと同じときだけ、その範囲を再変換する。
+    /// 打っている字があるとき・パスワード欄・まだ確定していない・外から確定したときは None
+    pub fn last_commit_for_reconversion(&self) -> Option<&str> {
+        let t = self.ctx.last_commit.as_str();
+        (!self.is_active() && !self.ctx.private_field && Self::reconvertible_text(t)).then_some(t)
     }
 
     /// メニューで選んだ頼み（元の字を戻す動きを当てたあとに受ける）

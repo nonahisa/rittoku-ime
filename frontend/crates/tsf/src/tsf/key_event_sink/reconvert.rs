@@ -6,6 +6,55 @@ use super::*;
 
 /// 変換キー
 pub(crate) const VK_CONVERT: u32 = 0x1C;
+/// 無変換キー（実装の残り 96：直前の確定の選び直し）
+pub(crate) const VK_NONCONVERT: u32 = 0x1D;
+/// R のキー（実装の残り 65：変換中の Ctrl＋R で単語の登録）
+pub(crate) const VK_R: u32 = 0x52;
+
+/// カーソルのすぐ前の `units`（UTF-16 の数）の範囲。字を選んでいるとき・カーソルの前がそれより短いときは None
+fn before_caret(context: &ITfContext, client_id: u32, units: i32) -> Option<ITfRange> {
+    #[implement(ITfEditSession)]
+    struct Sess {
+        context: ITfContext,
+        units: i32,
+        result: Rc<RefCell<Option<ITfRange>>>,
+    }
+    impl ITfEditSession_Impl for Sess_Impl {
+        fn DoEditSession(&self, ec: u32) -> Result<()> {
+            crate::guard::catch("before caret", Err(E_FAIL.into()), || unsafe {
+                let Some(caret) = selection(&self.context, ec)? else {
+                    return Ok(());
+                };
+                if !caret.IsEmpty(ec)?.as_bool() {
+                    return Ok(());
+                }
+                let r = caret.Clone()?;
+                let mut moved = 0i32;
+                r.ShiftStart(ec, -self.units, &mut moved, core::ptr::null())?;
+                if moved.abs() != self.units {
+                    return Ok(());
+                }
+                *self.result.borrow_mut() = Some(r);
+                Ok(())
+            })
+        }
+    }
+    if units <= 0 {
+        return None;
+    }
+    let result: Rc<RefCell<Option<ITfRange>>> = Rc::new(RefCell::new(None));
+    let session: ITfEditSession = Sess {
+        context: context.clone(),
+        units,
+        result: result.clone(),
+    }
+    .into();
+    let hr = unsafe { context.RequestEditSession(client_id, &session, TF_ES_SYNC | TF_ES_READ) };
+    if !hr.is_ok_and(|hr| hr.is_ok()) {
+        return None;
+    }
+    result.take()
+}
 
 /// 選んでいる字と、その前の字、範囲、欄の種類
 pub(crate) struct Selected {
@@ -92,6 +141,34 @@ impl SetsunaTextService_Impl {
             return None;
         }
         self.reconvertible(context, None)
+    }
+
+    /// 実装の残り 96：何も打っていないときの［無変換］で、直前に確定した字を選び直す。
+    /// カーソルのすぐ前の字が直前の確定と同じときだけ、その範囲（しないときは None：キーはアプリへ）
+    pub(crate) fn last_commit_wanted(&self, context: &ITfContext, vk: u32) -> Option<Selected> {
+        if vk != VK_NONCONVERT || shift_down() || ctrl_down() || alt_down() || win_down() {
+            return None;
+        }
+        let (client_id, text) = {
+            let inner = self.inner.try_borrow().ok()?;
+            if !inner.enabled || inner.engine.is_active() {
+                return None;
+            }
+            (inner.client_id, inner.engine.last_commit_for_reconversion()?.to_string())
+        };
+        let range = before_caret(context, client_id, text.encode_utf16().count() as i32)?;
+        let sel = self.reconvertible(context, Some(range))?;
+        (sel.text == text).then_some(sel)
+    }
+
+    /// 実装の残り 65：変換中の Ctrl＋R（ほかの修飾なし）
+    pub(crate) fn ctrl_register(&self, vk: u32) -> bool {
+        vk == VK_R
+            && ctrl_down()
+            && !shift_down()
+            && !alt_down()
+            && !win_down()
+            && self.inner.try_borrow().is_ok_and(|i| i.enabled && i.engine.is_converting())
     }
 
     /// `range`（None なら選んでいる所）を再変換できるなら、その字（IME がオン・打っている字が無い・打てる欄・上限まで）

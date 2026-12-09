@@ -2,8 +2,9 @@
 //! and shown-character Backspace handling.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
-use super::state::{consumed, Phase};
+use super::state::{consumed, Phase, LIVE_MIN_DISPATCH_CHARS};
 use super::{Action, EngineBridge, KeyOutcome};
 
 impl EngineBridge {
@@ -33,6 +34,10 @@ impl EngineBridge {
         if self.comp.kept.as_ref().is_some_and(|(r, _, _)| *r != hira) {
             self.comp.kept = None;
         }
+        let hold = self.cfg.end_hold;
+        if let Some((_, _, at)) = self.comp.end_reveal.as_mut() {
+            *at = Instant::now() + hold;
+        }
         if hira.is_empty() {
             self.comp.last_applied_reading.clear();
             self.comp.clear_preview_cache();
@@ -42,9 +47,13 @@ impl EngineBridge {
         // Skip OOD partial-input conversions during live typing.
         // Clear the cache so `live_preedit` falls through to raw hira;
         // we'll resume dispatching once the reading grows past the gate.
-        if !force && hira.chars().count() < self.cfg.live_min_dispatch_chars {
+        if !force && hira.chars().count() < LIVE_MIN_DISPATCH_CHARS {
             self.comp.last_applied_reading.clear();
-            self.comp.clear_preview_cache();
+            // a conversion of this very reading stays (what Backspace left
+            // of one, 東 of 東京, again after its list)
+            if self.comp.cached_prefix_reading != hira {
+                self.comp.clear_preview_cache();
+            }
             return Vec::new();
         }
         // Keep the cache even when the user backspaces — `live_preedit`
@@ -53,18 +62,31 @@ impl EngineBridge {
         // lands. We only drop the cache explicitly (in commit / escape /
         // empty-composition paths) elsewhere. Space may find the list in for
         // a reading the preview does not show (a pending n read as ん): it
-        // takes that list, and its rerank goes on.
+        // takes that list.
         let listed = force
             && hira == self.comp.list_reading
             && matches!(&self.phase, Phase::Composing { candidates } if !candidates.is_empty());
-        if hira != self.comp.cached_prefix_reading && !listed {
-            self.stop_rerank();
+        // Typing converts a reading the preview shows no conversion of. Space
+        // converts unless the reading's list is in or on its way: the
+        // preview's conversion may have none (what Backspace left of one at
+        // a reading too short to convert while typing, 東 of 東京, とう, came
+        // with no request, and Space opened that char alone as if it were
+        // all the engine made of the reading), and a result may have come
+        // and gone unused (an F6–F10 form shown).
+        let asked = self.comp.live_out.as_ref().is_some_and(|(_, r)| *r == hira);
+        let skip = if force {
+            listed || asked
+        } else {
+            hira == self.comp.cached_prefix_reading
+        };
+        if !skip {
             if let Some(client) = &self.client {
                 let req_id = self.next_req_id();
                 if force {
                     crate::child_daemon::mark_space(req_id);
                 }
                 client.dispatch(req_id, &self.ctx.context, &hira);
+                self.comp.live_out = Some((req_id, hira.clone()));
             }
         } else if force && crate::kana_candidates::typo_checkable(&hira) {
             // オリジナルIME：打っている途中の候補をそのまま出すスペースでも、核へ「もしかして」を確かめ直す（核は打っている途中には
@@ -160,21 +182,8 @@ impl EngineBridge {
         text: &str,
         common: usize,
     ) -> Option<(String, usize)> {
-        let mut starts = self
-            .comp
-            .kept
-            .as_ref()
-            .filter(|(r, t, _)| r == reading && t == text)
-            .map(|(_, _, s)| s.clone())
-            .or_else(|| self.list_starts_for(reading, text))
-            .or_else(|| crate::segments::char_starts(reading, text, None))?;
+        let starts = self.aligned(reading, text)?.starts;
         let n = reading.chars().count();
-        if !starts_fit(&starts, text, n) {
-            return None;
-        }
-        if let Some(lex) = &self.lexicon {
-            split_runs(lex, reading, text, &mut starts);
-        }
         // char i reads starts[i] .. starts[i + 1] (the last, up to n); chars
         // sharing a start are one unit (今日, きょう), cut after its last
         let ends: Vec<usize> = starts.iter().skip(1).copied().chain([n]).collect();
@@ -201,7 +210,9 @@ impl EngineBridge {
         let dict = self.user_dict();
         let shortcut = |c: &String| dict.as_ref().is_some_and(|d| d.is_shortcut(reading, c));
         let top = list.first().cloned().unwrap_or_default();
+        let shown = self.live_preedit();
         self.comp.cached_prefix_reading = reading.to_string();
+        self.comp.end_reveal = None;
         if shortcut(&top) {
             self.comp.cached_prefix_kanji = list
                 .iter()
@@ -209,29 +220,130 @@ impl EngineBridge {
                 .cloned()
                 .unwrap_or_else(|| reading.to_string());
             self.comp.cached_shortcut = Some(top);
+        } else if let Some((held, starts)) = (!self.cfg.end_hold.is_zero())
+            .then(|| self.held_end(reading, &top, &shown))
+            .flatten()
+        {
+            if self.comp.list_reading == reading {
+                self.comp.list_starts.insert(held.clone(), starts);
+            }
+            self.comp.cached_prefix_kanji = held;
+            self.comp.cached_shortcut = None;
+            self.comp.end_reveal =
+                Some((reading.to_string(), top, Instant::now() + self.cfg.end_hold));
         } else {
             self.comp.cached_prefix_kanji = top;
             self.comp.cached_shortcut = None;
         }
     }
 
+    fn held_end(&self, reading: &str, top: &str, shown: &str) -> Option<(String, Vec<usize>)> {
+        if self
+            .comp
+            .kept
+            .as_ref()
+            .is_some_and(|(r, _, _)| r == reading)
+        {
+            return None;
+        }
+        let words = self.analysis(top, reading)?;
+        let aligned = self.aligned(reading, top)?;
+        if !aligned.placed {
+            return None;
+        }
+        let last = aligned.segments.last()?;
+        let tail: Vec<&crate::engine_client::Word> =
+            words.iter().filter(|w| w.start >= last.text.0).collect();
+        let open = tail
+            .iter()
+            .rposition(|w| CLOSING.contains(&w.pos.as_str()))
+            .map_or(&tail[..], |i| &tail[i + 1..]);
+        let kept = top
+            .chars()
+            .zip(shown.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let kept = open
+            .iter()
+            .find(|w| w.start < kept && kept < w.end)
+            .map_or(kept, |w| w.start);
+        let n = reading.chars().count();
+        let from = (open.first()?.start.max(kept)..top.chars().count())
+            .find(|&i| aligned.unit_starts_at(i))?;
+        if !top.chars().skip(from).any(is_converted) {
+            return None;
+        }
+        let at = aligned.starts[from];
+        let typed: String = reading.chars().skip(at).collect();
+        let held: String = top.chars().take(from).chain(typed.chars()).collect();
+        if held == top {
+            return None;
+        }
+        let held_starts = aligned.starts[..from]
+            .iter()
+            .copied()
+            .chain(at..n)
+            .collect();
+        Some((held, held_starts))
+    }
+
+    pub(super) fn reveal_end(&mut self) -> Vec<Action> {
+        let due = self
+            .comp
+            .end_reveal
+            .as_ref()
+            .is_some_and(|(_, _, at)| Instant::now() >= *at);
+        if !due {
+            return Vec::new();
+        }
+        let Some((reading, top, _)) = self.comp.end_reveal.take() else {
+            return Vec::new();
+        };
+        if !matches!(self.phase, Phase::Composing { .. })
+            || self.comp.cached_prefix_reading != reading
+            || self.comp.cached_shortcut.is_some()
+        {
+            return Vec::new();
+        }
+        self.comp.cached_prefix_kanji = top;
+        vec![Action::UpdatePreedit {
+            text: self.live_preedit(),
+        }]
+    }
+
+    pub(super) fn end_reveal_for(&self) -> Option<Duration> {
+        self.comp
+            .end_reveal
+            .as_ref()
+            .map(|(_, _, at)| at.saturating_duration_since(Instant::now()))
+    }
+
     /// A provisional whole reading, never a stale candidate for a different
-    /// reading. Only a matching converted prefix may replace its raw kana.
+    /// reading: what the preview shows of it (`live_preedit`), the
+    /// conversion of a prefix or the chars of a shrunk one read within what
+    /// is left (会し of かいしゃ less a kana, which focus leaving committed
+    /// as かいし), the kana after them as typed.
     pub(super) fn provisional_conversion(&self) -> String {
         let reading = self.composing.live_reading();
-        if self.cfg.live_conversion
-            && self.composing.cursor_at_end()
-            && !self.comp.cached_prefix_reading.is_empty()
-            && reading.starts_with(&self.comp.cached_prefix_reading)
-        {
-            format!(
-                "{}{}",
-                self.comp.cached_prefix_kanji,
-                &reading[self.comp.cached_prefix_reading.len()..]
-            )
-        } else {
-            reading.to_string()
+        let cached_r = &self.comp.cached_prefix_reading;
+        let cached_k = &self.comp.cached_prefix_kanji;
+        if !self.cfg.live_conversion || !self.composing.cursor_at_end() || cached_r.is_empty() {
+            return reading;
         }
+        if let Some(rest) = reading.strip_prefix(cached_r.as_str()) {
+            return format!("{cached_k}{rest}");
+        }
+        let common = cached_r
+            .chars()
+            .zip(reading.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if common > 0 && !cached_k.is_empty() {
+            if let Some((kept, read)) = self.converted_within(cached_r, cached_k, common) {
+                return kept + &reading.chars().skip(read).collect::<String>();
+            }
+        }
+        reading
     }
 
     pub(super) fn with_pending(&self, mut text: String) -> String {
@@ -250,13 +362,12 @@ impl EngineBridge {
     /// or those Backspace kept; a kanji run placed as one (no engine
     /// positions: a candidate of the lexicon) is split by the lexicon's
     /// readings of its chars (東京 as とう|きょう). `None` where Backspace
-    /// deletes the last kana typed: the setting off, the caret moved, romaji
+    /// deletes the last kana typed: the caret moved, romaji
     /// pending, a kana tail not converted yet, a text the reading does not
     /// align with, and a last char read only with the one before it (日 of
-    /// 今日, きょう: user 2026-10-28, rather a kana than two chars).
+    /// 今日, きょう).
     pub(super) fn backspace_shown(&mut self) -> Option<KeyOutcome> {
-        if !self.cfg.backspace_deletes_shown
-            || !self.cfg.live_conversion
+        if !self.cfg.live_conversion
             || !self.composing.cursor_at_end()
             || !self.composing.pending_romaji().is_empty()
         {
@@ -267,21 +378,8 @@ impl EngineBridge {
             return None;
         }
         let shown = self.live_preedit();
-        let mut starts = self
-            .comp
-            .kept
-            .as_ref()
-            .filter(|(r, t, _)| *r == reading && *t == shown)
-            .map(|(_, _, s)| s.clone())
-            .or_else(|| self.list_starts_for(&reading, &shown))
-            .or_else(|| crate::segments::char_starts(&reading, &shown, None))?;
+        let starts = self.aligned(&reading, &shown)?.starts;
         let n = reading.chars().count();
-        if !starts_fit(&starts, &shown, n) {
-            return None;
-        }
-        if let Some(lex) = &self.lexicon {
-            split_runs(lex, &reading, &shown, &mut starts);
-        }
         let last = *starts.last()?;
         if last >= n {
             return None;
@@ -300,7 +398,6 @@ impl EngineBridge {
             self.composing.delete_left();
         }
         self.invalidate_engine_results();
-        self.stop_rerank();
         if self.composing.is_empty() {
             self.composing.reset();
             self.phase = Phase::Empty;
@@ -347,19 +444,46 @@ impl EngineBridge {
         }]))
     }
 
-    /// The list's reading starts of the chars of `text`, where the list is
-    /// `reading`'s: those of another reading (the list before a Backspace,
-    /// or one not yet replaced) do not fit it.
-    fn list_starts_for(&self, reading: &str, text: &str) -> Option<Vec<usize>> {
-        if self.comp.list_reading != reading {
-            return None;
-        }
-        self.comp.list_starts.get(text).cloned()
-    }
-
     /// Reading starts of the chars of each candidate in `list`: from the
     /// engine's alignment of the raw candidate it was made from (when the
     /// post-processing kept its length), else from the kana anchors.
+    fn shown_of_raw(&self, reading: &str, raw: &str) -> Option<String> {
+        let processed = crate::postprocess::apply(
+            reading,
+            vec![raw.to_string()],
+            self.cfg.symbol_width,
+            &self.ctx.context,
+            self.symbol_digits(),
+        );
+        let processed = if self.cfg.drop_untyped_symbols {
+            crate::postprocess::drop_untyped_symbols(reading, processed)
+        } else {
+            processed
+        };
+        processed
+            .first()
+            .map(|one| self.cfg.char_rules.apply_one(one))
+    }
+
+    pub(super) fn list_scores_of(
+        &self,
+        reading: &str,
+        raw: &[String],
+        scores: &[f32],
+        list: &[String],
+    ) -> HashMap<String, f32> {
+        let mut out: HashMap<String, f32> = HashMap::new();
+        for (r, &score) in raw.iter().zip(scores) {
+            let Some(shown) = self.shown_of_raw(reading, r) else {
+                continue;
+            };
+            if list.contains(&shown) {
+                out.entry(shown).or_insert(score);
+            }
+        }
+        out
+    }
+
     pub(super) fn list_starts_of(
         &self,
         reading: &str,
@@ -369,21 +493,9 @@ impl EngineBridge {
     ) -> HashMap<String, Vec<usize>> {
         let mut out: HashMap<String, Vec<usize>> = HashMap::new();
         for (r, pos) in raw.iter().zip(reading_pos) {
-            let processed = crate::postprocess::apply(
-                reading,
-                vec![r.clone()],
-                self.cfg.symbol_width,
-                &self.ctx.context,
-            );
-            let processed = if self.cfg.drop_untyped_symbols {
-                crate::postprocess::drop_untyped_symbols(reading, processed)
-            } else {
-                processed
-            };
-            let Some(one) = processed.first() else {
+            let Some(shown) = self.shown_of_raw(reading, r) else {
                 continue;
             };
-            let shown = self.cfg.char_rules.apply_one(one);
             if out.contains_key(&shown)
                 || !list.contains(&shown)
                 || shown.chars().count() != r.chars().count()
@@ -420,55 +532,8 @@ impl EngineBridge {
     }
 }
 
-/// Split each run of chars `starts` places at one reading char (a kanji
-/// run without the engine's positions: 東京 both at the と of とう), and
-/// each run of kanji, by the lexicon's readings of its chars
-/// (`Lexicon::split_reading`). The engine's positions inside a kanji run are
-/// the frames its tokens came out at, not where their readings start (会社
-/// of かいしゃ: 会 at か, 社 at ゃ, which left し with 会 and hid it when
-/// Backspace took 社). A kanji run the lexicon does not split goes as one
-/// (今日, きょう).
-fn split_runs(lex: &crate::lexicon::Lexicon, reading: &str, text: &str, starts: &mut [usize]) {
-    let r: Vec<char> = reading.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    if !starts_fit(starts, text, r.len()) {
-        return;
-    }
-    let mut i = 0;
-    while i < t.len() {
-        let mut j = i + 1;
-        while j < t.len() && (starts[j] == starts[i] || is_kanji(t[j - 1]) && is_kanji(t[j])) {
-            j += 1;
-        }
-        let end = if j < t.len() { starts[j] } else { r.len() };
-        if j - i > 1 && starts[i] < end {
-            let run: String = t[i..j].iter().collect();
-            let read: String = r[starts[i]..end].iter().collect();
-            match lex.split_reading(&run, &read).filter(|s| s.len() == j - i) {
-                Some(split) => {
-                    for (k, s) in split.into_iter().enumerate() {
-                        starts[i + k] = starts[i] + s;
-                    }
-                }
-                None => {
-                    let s = starts[i];
-                    starts[i..j].iter_mut().for_each(|x| *x = s);
-                }
-            }
-        }
-        i = j;
-    }
-}
+const CLOSING: [&str; 3] = ["助詞", "助動詞", "補助記号"];
 
-/// Whether `starts` can be the reading starts of the chars of `text` in a
-/// reading of `n` chars: one per char, in order, none past the end.
-pub(super) fn starts_fit(starts: &[usize], text: &str, n: usize) -> bool {
-    starts.len() == text.chars().count()
-        && starts.windows(2).all(|w| w[0] <= w[1])
-        && starts.last().is_none_or(|&s| s <= n)
-}
-
-/// A kanji, or an iteration or abbreviation mark read as one (々, 〆, ヶ).
-fn is_kanji(c: char) -> bool {
-    matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '々' | '〆' | 'ヶ')
+fn is_converted(c: char) -> bool {
+    crate::reading_align::is_kanji(c) || matches!(c, 'ァ'..='ヺ')
 }

@@ -404,3 +404,47 @@ fn ways_around_the_menu_put_the_text_back() {
         assert_eq!(mock.state.commits.borrow().len(), before, "{name}");
     }
 }
+
+/// 実装の残り 96：直前の確定は、何も打っていないときだけ選び直しに渡す。
+/// 読みは確定した組から引く（傘 → かさ）
+#[test]
+fn the_last_commit_is_offered_for_reconversion_only_when_idle() {
+    let (mut bridge, _mock) = bridge_after_kasa();
+    assert_eq!(bridge.last_commit_for_reconversion(), Some("傘"));
+    let out = bridge.start_reconversion("傘", None).expect("再変換に入る");
+    assert!(out.consumed);
+    assert!(bridge.is_converting());
+    assert_eq!(bridge.last_commit_for_reconversion(), None, "打っている（変換中の）ときは渡さない");
+    bridge.handle_escape();
+    let (mut bridge, _mock) = bridge_after_kasa();
+    type_str(&mut bridge, "a");
+    assert_eq!(bridge.last_commit_for_reconversion(), None, "打っている字があれば渡さない");
+    let (mut bridge, _mock) = bridge_after_kasa();
+    bridge.set_private_field(true);
+    assert_eq!(bridge.last_commit_for_reconversion(), None, "パスワード欄");
+    let (bridge, _mock) = bridge_with_mock();
+    assert_eq!(bridge.last_commit_for_reconversion(), None, "まだ確定していない");
+}
+
+/// 実装の残り 65：候補の窓を開いたまま、選んでいる候補と読みを単語の登録へ。
+/// 変換は続けたまま。変換していないときは渡さない
+#[test]
+fn ctrl_r_registers_the_candidate_shown_and_keeps_converting() {
+    let (mut bridge, mock) = bridge_with_mock();
+    assert!(bridge.register_shown_candidate().is_none(), "変換していない");
+    type_str(&mut bridge, "kasa");
+    mock.set_result("かさ", &["傘", "笠"]);
+    bridge.apply_async_result();
+    assert!(bridge.register_shown_candidate().is_none(), "打っている途中（窓が無い）");
+    bridge.handle_space();
+    bridge.handle_down();
+    let out = bridge.register_shown_candidate().expect("登録へ");
+    assert!(out.consumed && out.actions.is_empty(), "窓も字も替えない：{:?}", out.actions);
+    assert!(bridge.is_converting(), "変換は続けたまま");
+    assert_eq!(
+        bridge.take_menu_request(),
+        Some(MenuRequest::Register { word: "笠".into(), reading: "かさ".into() })
+    );
+    bridge.set_private_field(true);
+    assert!(bridge.register_shown_candidate().is_none(), "パスワード欄");
+}
