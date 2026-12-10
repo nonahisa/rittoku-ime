@@ -1,0 +1,22 @@
+# Release を公開すると、Discord の #リリース告知 へノートを送る。secret（DISCORD_RELEASE_WEBHOOK）が無いときは送らずに終わる
+name: リリースの告知（Discord）
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+jobs:
+  announce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+      - name: "リリース告知へ送る（送れなくても落とさない。案内BOT が控えで出す）"
+        run: node .github/scripts/release-webhook.mjs
+        env:
+          DISCORD_RELEASE_WEBHOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_PRODUCT: Rittoku IME
+          RELEASE_PRERELEASE: "true"
