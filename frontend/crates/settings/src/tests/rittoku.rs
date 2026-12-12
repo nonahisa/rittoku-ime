@@ -181,3 +181,17 @@ fn the_dictionary_page_has_the_kanji_search() {
     let r = setsuna_settings::kanji::answer(&json!({"type": "kanji", "yomi": "いき", "max_grade": 1}));
     assert!(r["rows"].as_array().unwrap().iter().any(|x| x["char"] == "生"));
 }
+
+/// IME-F-19：［変換］のページに「変換中の文字の線」があり、画面の選びの値を設定が読める
+#[test]
+fn the_convert_page_has_the_preedit_line() {
+    let i = INDEX.find("<section class=\"page\" data-page=\"convert\">").expect("変換のページ");
+    let j = i + INDEX[i..].find("</section>").expect("変換のページの終わり");
+    assert!(INDEX[i..j].contains("id=\"preedit_line\""));
+    assert!(INDEX.contains("segmented(\"preedit_line\", PREEDIT_LINES)"));
+    let at = INDEX.find("const PREEDIT_LINES = ").expect("選びの並び") + "const PREEDIT_LINES = ".len();
+    let end = at + INDEX[at..].find(';').unwrap();
+    let choices: Vec<(setsuna_core::config::PreeditLine, String)> = serde_json::from_str(&INDEX[at..end]).expect("設定が読める値");
+    assert_eq!(choices.len(), 4);
+    assert_eq!(choices[0].0, setsuna_core::config::PreeditLine::default(), "初めが既定");
+}

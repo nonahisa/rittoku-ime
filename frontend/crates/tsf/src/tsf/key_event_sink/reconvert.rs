@@ -10,6 +10,7 @@ pub(crate) const VK_CONVERT: u32 = 0x1C;
 pub(crate) const VK_NONCONVERT: u32 = 0x1D;
 /// R のキー（実装の残り 65：変換中の Ctrl＋R で単語の登録）
 pub(crate) const VK_R: u32 = 0x52;
+pub(crate) const VK_BACK: u32 = 0x08;
 
 /// カーソルのすぐ前の `units`（UTF-16 の数）の範囲。字を選んでいるとき・カーソルの前がそれより短いときは None
 fn before_caret(context: &ITfContext, client_id: u32, units: i32) -> Option<ITfRange> {
@@ -159,6 +160,34 @@ impl SetsunaTextService_Impl {
         let range = before_caret(context, client_id, text.encode_utf16().count() as i32)?;
         let sel = self.reconvertible(context, Some(range))?;
         (sel.text == text).then_some(sel)
+    }
+
+    /// アプリ連動の口の retract（案 5.3）：確定のすぐあとの Backspace（修飾なし）で、カーソルのすぐ前の字が、知らせた確定の
+    /// 残りと同じときだけ、1字消えることを知らせる。字を選んでいる・クリックで動いた・読めないアプリでは知らせない
+    pub(crate) fn note_backspace(&self, pic: Option<&ITfContext>, vk: u32) {
+        if vk != VK_BACK || shift_down() || ctrl_down() || alt_down() || win_down() {
+            return;
+        }
+        let Some(context) = pic else { return };
+        let Some((client_id, text)) = self
+            .inner
+            .try_borrow()
+            .ok()
+            .filter(|i| i.enabled)
+            .and_then(|i| Some((i.client_id, i.engine.committed_before_caret()?.to_string())))
+        else {
+            return;
+        };
+        let units = text.encode_utf16().count() as i32;
+        let same = before_caret(context, client_id, units)
+            .and_then(|r| range_text(context, client_id, Some(r)))
+            .is_some_and(|s| s.text == text);
+        if same {
+            if let Ok(mut inner) = self.inner.try_borrow_mut() {
+                inner.engine.backspace_on_commit();
+                inner.engine.flush_notices(true);
+            }
+        }
     }
 
     /// 実装の残り 65：変換中の Ctrl＋R（ほかの修飾なし）

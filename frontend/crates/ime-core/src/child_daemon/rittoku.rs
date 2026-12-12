@@ -48,7 +48,7 @@ pub(crate) const NOTICE_IDS: u64 = 1 << 61;
 
 impl Shared {
     /// 六徳 IME：確定の知らせを溜める（答えは待たない）
-    pub(crate) fn notice(&self, text: &str, reading: &str) {
+    pub(crate) fn notice(&self, notice: crate::engine_client::AppNotice) {
         let id = self.next_notice.fetch_add(1, Ordering::SeqCst);
         {
             let mut st = self.state.lock().unwrap();
@@ -62,7 +62,7 @@ impl Shared {
                 continue_beam: 0,
                 analyze: Vec::new(),
                 dispatched_at: Instant::now(),
-                notice: Some((text.to_string(), reading.to_string())),
+                notice: Some(notice),
             });
         }
         self.cv.notify_all();

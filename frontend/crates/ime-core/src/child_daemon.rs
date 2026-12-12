@@ -97,6 +97,9 @@ struct DaemonResponse {
     /// Rittoku IME：学習の鍵（`EngineResult::learn_key`）
     #[serde(default)]
     learn_key: Option<String>,
+    /// Rittoku IME：打っている原稿が縦書きか（`EngineResult::vertical`）
+    #[serde(default)]
+    vertical: Option<bool>,
     #[serde(default)]
     corrected_reading: Option<String>,
     #[serde(default)]
@@ -117,8 +120,8 @@ struct Pending {
     /// The texts of an analysis; empty for a conversion.
     analyze: Vec<AnalyzeRequest>,
     dispatched_at: Instant,
-    /// 六徳 IME：確定の知らせ（字・読み）。あれば変換の頼みでなく知らせの1行を送り、答えは捨てる
-    notice: Option<(String, String)>,
+    /// 六徳 IME：確定の知らせ。あれば変換の頼みでなく知らせの1行を送り、答えは捨てる
+    notice: Option<crate::engine_client::AppNotice>,
 }
 
 /// A request the writer has sent and is awaiting a response for.
@@ -418,8 +421,8 @@ impl EngineClient for ChildDaemonClient {
         self.shared.analyze(texts, timeout)
     }
 
-    fn notify_commit(&self, text: &str, reading: &str) {
-        self.shared.notice(text, reading);
+    fn notify(&self, notice: &crate::engine_client::AppNotice) {
+        self.shared.notice(notice.clone());
     }
 
     fn is_ready(&self) -> bool {
@@ -483,9 +486,9 @@ fn request_line(shared: &Shared, pending: &Pending) -> Option<String> {
     let context: String = pending.context.nfkc().collect();
     let reading: String = pending.reading.nfkc().collect();
     let hint = APP_HINT.lock().map(|h| h.clone()).unwrap_or_default();
-    if let Some((text, reading)) = &pending.notice {
+    if let Some(notice) = &pending.notice {
         // 六徳 IME：確定の知らせ。前面のアプリの exe の名前だけを添える（窓の題名は送らない）。字は記録に書かない
-        let mut v = serde_json::json!({"id": pending.req_id, "notice": {"commit": {"text": text, "reading": reading, "app": hint.0, "private": false}}});
+        let mut v = serde_json::json!({"id": pending.req_id, "notice": notice.to_json(&hint.0)});
         if crate::config::trial() {
             v["trial"] = serde_json::Value::Bool(true);
         }
@@ -666,6 +669,7 @@ fn deliver(shared: &Shared, resp: DaemonResponse, inflight: Option<InFlight>, no
             scores: resp.candidate_scores,
             pinned: resp.candidate_pinned,
             learn_key: resp.learn_key,
+            vertical: resp.vertical,
             corrected_reading: resp.corrected_reading,
             engine_ms: resp.engine_ms,
             round_trip_ms,

@@ -368,19 +368,14 @@ impl Engine {
     /// 確定の知らせ（アプリ連動の口の段2、案 5.1）。送らない時：private・試しの身なり・試しの作品（test-）・許された口が無い。
     /// どの時も中身はどこにも書かず、頼みの記録には「知らせ」の行（渡せた客の数だけ）を書く
     fn notice(&mut self, id: u64, n: &Value, trial: bool, t0: Instant) -> String {
-        let c = n.get("commit").cloned().unwrap_or(Value::Null);
-        let text = c.get("text").and_then(Value::as_str).unwrap_or("");
-        let app = c.get("app").and_then(Value::as_str).unwrap_or("");
-        let private = c.get("private").and_then(Value::as_bool).unwrap_or(false);
+        let app = n.get("commit").or_else(|| n.get("retract")).and_then(|c| c.get("app")).and_then(Value::as_str).unwrap_or("");
         let mut sent = 0;
-        if let Some(links) = self.links.clone() {
-            if !text.is_empty() && !private && !trial && !crate::record::is_test_work(&self.core.last_work) {
-                let targets = self.core.commit_targets(app);
-                if !targets.is_empty() {
-                    let at = chrono::Local::now().fixed_offset().to_rfc3339();
-                    let line = json!({"commit": {"text": text, "reading": c.get("reading").cloned().unwrap_or(Value::Null), "at": at}}).to_string();
-                    sent = targets.iter().map(|t| links.send(t, &line)).sum::<usize>();
-                }
+        // 本物の IME で打つ試しと、試しの作品の字は送らない
+        if let (Some(links), false) = (self.links.clone(), trial || crate::record::is_test_work(&self.core.last_work)) {
+            if let Some(o) = crate::link::outgoing(n, &chrono::Local::now().fixed_offset().to_rfc3339()) {
+                let targets = self.core.commit_targets(&o.app);
+                let line = o.body.to_string();
+                sent = targets.iter().map(|t| links.send(t, &line, o.retract)).sum::<usize>();
             }
         }
         if let Some(p) = &self.req_log {
@@ -503,6 +498,10 @@ impl Engine {
                 // いまの学習の鍵（ファイルの名前に使える形）。フロントエンドは自分の学習をこの名前のファイルに分ける
                 if !reading.is_empty() {
                     o["learn_key"] = json!(crate::data::safe_name(&self.core.last_work));
+                }
+                // 打っている原稿が縦書きか（原稿エディターの新しい知らせがあるときだけ）。フロントエンドは、字の形では縦書きの原稿を見分けられない
+                if let Some(v) = self.core.pick_vertical.filter(|_| !reading.is_empty()) {
+                    o["vertical"] = json!(v);
                 }
                 // 直し役が読みを直したときの直した読み（元の setsuna-engine と同じ欄）
                 if let Some((_, fixed)) = self.core.shown_corrected.as_ref().filter(|(typed, _)| *typed == reading) {

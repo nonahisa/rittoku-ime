@@ -5,8 +5,17 @@ use super::*;
 /// エンジンが答えないあいだに溜まった知らせは、決まった数を超えたら古いものから捨てる（打つ側は待たない）
 #[test]
 fn commit_notices_go_after_the_conversion_and_their_answers_go_nowhere() {
+    use crate::engine_client::{AppNotice, NoticeSegment};
+    let commit = |text: &str, reading: &str, id: u64| AppNotice::Commit { text: text.into(), reading: reading.into(), segments: Vec::new(), id, follows: None };
     let shared = Shared::new(&EngineCfg::default());
-    shared.notice("傘の", "かさの");
+    let seg = |s: &str, r: &str, picked| NoticeSegment { surface: s.into(), reading: r.into(), picked };
+    shared.notice(AppNotice::Commit {
+        text: "傘の".into(),
+        reading: "かさの".into(),
+        segments: vec![seg("傘", "かさ", "candidate"), seg("の", "の", "first")],
+        id: 12,
+        follows: Some(11),
+    });
     shared.state.lock().unwrap().pending = Some(Pending {
         notice: None,
         req_id: 7,
@@ -24,16 +33,22 @@ fn commit_notices_go_after_the_conversion_and_their_answers_go_nowhere() {
     let v: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(v["notice"]["commit"]["text"], "傘の");
     assert_eq!(v["notice"]["commit"]["reading"], "かさの");
+    assert_eq!(v["notice"]["commit"]["segments"][0], serde_json::json!({"surface": "傘", "reading": "かさ", "picked": "candidate"}));
+    assert_eq!((v["notice"]["commit"]["id"].as_u64(), v["notice"]["commit"]["follows"].as_u64()), (Some(12), Some(11)));
+    let r = AppNotice::Retract { id: 12, left: "傘".into() }.to_json("Code.exe");
+    assert_eq!(r, serde_json::json!({"retract": {"id": 12, "left": "傘", "app": "Code.exe", "private": false}}));
+    let plain = commit("AB", "", 13).to_json("");
+    assert!(plain["commit"].get("segments").is_none() && plain["commit"].get("follows").is_none(), "無い物は付けない");
     assert!(v.get("title").is_none() && v.get("reading").is_none(), "{line}");
     assert!(n.req_id >= NOTICE_IDS);
     assert!(take_response(&shared, &format!(r#"{{"id":{},"ok":true}}"#, n.req_id)).is_none(), "答えは窓へ渡さない");
     assert!(shared.state.lock().unwrap().in_flight.is_none(), "次の頼みを送れる");
     for i in 0..NOTICES + 5 {
-        shared.notice(&i.to_string(), "");
+        shared.notice(commit(&i.to_string(), "", 1));
     }
     let st = shared.state.lock().unwrap();
     assert_eq!(st.notices.len(), NOTICES);
-    assert_eq!(st.notices.front().and_then(|p| p.notice.as_ref()).map(|n| n.0.as_str()), Some("5"), "古いものから捨てる");
+    assert_eq!(st.notices.front().and_then(|p| p.notice.as_ref()), Some(&commit("5", "", 1)), "古いものから捨てる");
 }
 
 #[test]

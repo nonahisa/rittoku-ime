@@ -12,6 +12,8 @@ use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::TextServices::*;
 
+use setsuna_core::config::PreeditLine;
+
 use crate::globals::*;
 use crate::tsf::text_input_processor::SetsunaTextService_Impl;
 
@@ -45,6 +47,30 @@ impl ITfDisplayAttributeProvider_Impl for SetsunaTextService_Impl {
     }
 }
 
+/// rittoku: 変換中の字の線の形（設定の `frontend.preedit_line`。IME-F-19）。設定を読むたびに替え、アプリが見た目を訊いたときに答える。
+/// 紛らわしい所の波線（UncertainAttribute）は、別の設定（mark_uncertain）なので替えない
+static LINE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const LINES: [PreeditLine; 4] = [PreeditLine::Standard, PreeditLine::Dotted, PreeditLine::Solid, PreeditLine::None];
+
+pub(crate) fn set_line(l: PreeditLine) {
+    let i = LINES.iter().position(|x| *x == l).unwrap_or(0);
+    LINE.store(i as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn line() -> PreeditLine {
+    LINES[LINE.load(std::sync::atomic::Ordering::Relaxed) as usize % LINES.len()]
+}
+
+/// 線の種類と、太いか。`target`：選んでいる変換（false は打っている字）
+fn line_of(l: PreeditLine, target: bool) -> (TF_DA_LINESTYLE, bool) {
+    match l {
+        PreeditLine::Standard if target => (TF_LS_SOLID, true),
+        PreeditLine::Standard | PreeditLine::Dotted => (TF_LS_DOT, target),
+        PreeditLine::Solid => (TF_LS_SOLID, target),
+        PreeditLine::None => (TF_LS_NONE, false),
+    }
+}
+
 #[implement(ITfDisplayAttributeInfo)]
 struct InputAttribute;
 
@@ -69,8 +95,8 @@ impl ITfDisplayAttributeInfo_Impl for InputAttribute_Impl {
                     r#type: TF_CT_NONE,
                     ..Default::default()
                 },
-                lsStyle: TF_LS_DOT,
-                fBoldLine: FALSE,
+                lsStyle: line_of(line(), false).0,
+                fBoldLine: line_of(line(), false).1.into(),
                 crLine: TF_DA_COLOR {
                     r#type: TF_CT_NONE,
                     ..Default::default()
@@ -112,8 +138,8 @@ impl ITfDisplayAttributeInfo_Impl for ConvertedAttribute_Impl {
                     r#type: TF_CT_NONE,
                     ..Default::default()
                 },
-                lsStyle: TF_LS_SOLID,
-                fBoldLine: TRUE,
+                lsStyle: line_of(line(), true).0,
+                fBoldLine: line_of(line(), true).1.into(),
                 crLine: TF_DA_COLOR {
                     r#type: TF_CT_NONE,
                     ..Default::default()
@@ -243,5 +269,33 @@ impl IEnumTfDisplayAttributeInfo_Impl for DisplayAttributeEnum_Impl {
         let new_idx = self.index.get() + ulcount as usize;
         self.index.set(new_idx.min(self.attrs.len()));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shown(info: ITfDisplayAttributeInfo) -> (TF_DA_LINESTYLE, bool, TF_DA_ATTR_INFO) {
+        let mut d = TF_DISPLAYATTRIBUTE::default();
+        unsafe { info.GetAttributeInfo(&mut d).unwrap() };
+        (d.lsStyle, d.fBoldLine.as_bool(), d.bAttr)
+    }
+
+    /// IME-F-19：設定の線の形でアプリに答える。標準は前からの形。字の役目（打っている字・選んでいる変換）と、紛らわしい所の波線は替えない
+    #[test]
+    fn the_line_follows_the_setting() {
+        for (l, input, converted) in [
+            (PreeditLine::Standard, (TF_LS_DOT, false), (TF_LS_SOLID, true)),
+            (PreeditLine::Dotted, (TF_LS_DOT, false), (TF_LS_DOT, true)),
+            (PreeditLine::Solid, (TF_LS_SOLID, false), (TF_LS_SOLID, true)),
+            (PreeditLine::None, (TF_LS_NONE, false), (TF_LS_NONE, false)),
+        ] {
+            set_line(l);
+            assert_eq!(shown(InputAttribute.into()), (input.0, input.1, TF_ATTR_INPUT), "{l:?}");
+            assert_eq!(shown(ConvertedAttribute.into()), (converted.0, converted.1, TF_ATTR_TARGET_CONVERTED), "{l:?}");
+            assert_eq!(shown(UncertainAttribute.into()), (TF_LS_SQUIGGLE, true, TF_ATTR_INPUT), "{l:?}");
+        }
+        set_line(PreeditLine::Standard);
     }
 }

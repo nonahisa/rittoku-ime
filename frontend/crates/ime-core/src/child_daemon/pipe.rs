@@ -265,11 +265,11 @@ impl EngineClient for PipeEngineClient {
         self.shared.analyze(texts, timeout)
     }
 
-    fn notify_commit(&self, text: &str, reading: &str) {
+    fn notify(&self, notice: &crate::engine_client::AppNotice) {
         if let Some(child) = self.fallback.child.lock().unwrap().as_ref() {
-            return child.notify_commit(text, reading);
+            return child.notify(notice);
         }
-        self.shared.notice(text, reading);
+        self.shared.notice(notice.clone());
     }
 
     fn is_ready(&self) -> bool {

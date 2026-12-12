@@ -67,3 +67,13 @@ pub fn place_by_shape(caret: Rect, width: i32, height: i32, work: Rect, gap: i32
         place(caret, width, height, work, gap)
     }
 }
+
+/// rittoku：書く向き。アプリの答え（`app`：縦書きか。答えないアプリは None）が縦書きなら、それを先に使う。
+/// ほかは形で見る（縦書きの欄でも「縦でない」と答えるアプリがあるかもしれないので、Some(false) だけでは決めない）
+pub fn writing_direction_with(app: Option<bool>, r: Rect, chars: usize) -> Option<bool> {
+    if app == Some(true) {
+        Some(true)
+    } else {
+        writing_direction_of(r, chars)
+    }
+}

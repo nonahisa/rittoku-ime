@@ -39,9 +39,19 @@ impl ITfKeyEventSink_Impl for SetsunaTextService_Impl {
                 }
                 return Ok(BOOL::from(eat));
             }
+            if self.own_enter(vk, true) {
+                return Ok(FALSE);
+            }
+            // rittoku: 確定のすぐあとの Backspace（アプリ連動の口の retract）。字を消す前に、カーソルの前の字を確かめる
+            self.note_backspace(pic, vk);
             let eaten = self.test_key_down(pic, vk);
             if !eaten {
                 self.note_passthrough(vk);
+            } else if vk == VK_BACK {
+                if let Ok(mut inner) = self.inner.try_borrow_mut() {
+                    inner.engine.backspace_eaten();
+                    inner.backspace_tested = true;
+                }
             }
             Ok(BOOL::from(eaten))
         })
@@ -74,7 +84,26 @@ impl ITfKeyEventSink_Impl for SetsunaTextService_Impl {
             if let Some(eat) = self.own_arrow(vk) {
                 return Ok(BOOL::from(eat));
             }
-            self.key_down(pic, vk)
+            if self.own_enter(vk, false) {
+                return Ok(FALSE);
+            }
+            // rittoku: Chromium（Chrome・VS Code など）は OnTestKeyDown を呼ばずにここへ来る（窓の確かめ：
+            // Backspace の retract が1つも出なかった）。問い合わせで見ていなければ、ここで確定の残りを確かめて知らせる
+            let tested = self
+                .inner
+                .try_borrow_mut()
+                .is_ok_and(|mut inner| std::mem::take(&mut inner.backspace_tested));
+            let note = note_backspace_here(vk, tested);
+            if note {
+                self.note_backspace(pic, vk);
+            }
+            let eaten = self.key_down(pic, vk)?;
+            if note && eaten.as_bool() {
+                if let Ok(mut inner) = self.inner.try_borrow_mut() {
+                    inner.engine.backspace_eaten();
+                }
+            }
+            Ok(eaten)
         })
     }
 
@@ -113,6 +142,11 @@ impl ITfKeyEventSink_Impl for SetsunaTextService_Impl {
     }
 }
 
+/// rittoku: OnKeyDown で、確定のすぐあとの Backspace を確かめるか。`tested`：OnTestKeyDown で確かめて、受けると答えたあとか
+fn note_backspace_here(vk: u32, tested: bool) -> bool {
+    vk == VK_BACK && !tested
+}
+
 /// A key for the log: its code when it types no character (Enter, Space,
 /// an arrow, F7, a modifier), `char` when it does (a letter, a digit, a
 /// symbol, the numeric keypad's), so that what is typed, a password too,
@@ -149,6 +183,10 @@ fn breaks_context(vk: u32, ctrl_or_alt: bool) -> bool {
 impl SetsunaTextService_Impl {
     /// `OnKeyDown`'s body: what `vk` does, and whether the IME ate it.
     fn key_down(&self, pic: Option<&ITfContext>, vk: u32) -> Result<BOOL> {
+        // rittoku: 確定の知らせは、字が本文に入ってから（IME-F-05。`apply_actions` が送る）
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            inner.engine.set_hold_notices(true);
+        }
         // the on / off keys, Ctrl / Alt combinations among them
         if let Some(role) = self.on_off_role(vk) {
             return self.switch_by_key(role, pic);
@@ -696,6 +734,19 @@ pub(crate) fn apply_actions(
     context: &ITfContext,
     actions: Vec<Action>,
 ) -> Result<()> {
+    let done = apply_actions_inner(service, context, actions);
+    // rittoku: 控えた確定の知らせを、字が本文に入ったあとに送る（入らなかったら捨てる。IME-F-05）
+    if let Ok(mut inner) = service.inner.try_borrow_mut() {
+        inner.engine.flush_notices(done.is_ok());
+    }
+    done
+}
+
+fn apply_actions_inner(
+    service: &SetsunaTextService_Impl,
+    context: &ITfContext,
+    actions: Vec<Action>,
+) -> Result<()> {
     // rittoku: 再変換の元の字の守り（確定せずに終わる動きを、元の字の確定に替える）と、選んだ範囲
     let (actions, restore, start_range) = match service.inner.try_borrow_mut() {
         Ok(mut inner) => {
@@ -914,14 +965,17 @@ pub(crate) fn apply_actions(
     if active && service.inner.borrow().engine.vertical_hint().is_none() {
         if let Some(r) = current_caret_screen_rect(context, client_id, &composition_cell, 0) {
             let chars = service.inner.borrow().engine.shown_chars();
-            if let Some(v) = crate::placement::writing_direction_of(r, chars) {
+            // アプリが縦書きと答えたら、形より先に使う（縦書きの原稿エディターの形〔幅35・高さ16・4字〕は、横書きと見分けられない）
+            let app = crate::tsf::edit_session::caret_vertical(context, client_id);
+            if let Some(v) = crate::placement::writing_direction_with(app, r, chars) {
                 // 決めた時の形を数だけ書く（横書きの Chrome の欄で、記号の隣の数字が効かなかった。
                 // 半角1字の形〔幅が狭く縦に長い〕を縦書きと見誤った見込み。形を見てから縦の条件を決める）
                 setsuna_core::diagnostics::log(format!(
-                    "direction: {} w={} h={} n={chars}",
+                    "direction: {} w={} h={} n={chars} app={}",
                     if v { "vertical" } else { "horizontal" },
                     r.right - r.left,
-                    r.bottom - r.top
+                    r.bottom - r.top,
+                    match app { Some(true) => "vertical", Some(false) => "horizontal", None => "unknown" }
                 ));
                 service.inner.borrow_mut().engine.set_vertical_hint(Some(v));
             }
@@ -1350,6 +1404,14 @@ mod tests {
             merge_settled(vec![pre("きしゃの")], vec![pre("記者の"), pre("汽車の")]),
             vec![pre("汽車の")]
         );
+    }
+
+    /// 窓の確かめ：Chromium は OnTestKeyDown を呼ばないので、OnKeyDown で確かめる。呼ぶアプリでは二度確かめない
+    #[test]
+    fn a_backspace_is_looked_at_once_whether_or_not_the_app_asks_first() {
+        assert!(note_backspace_here(VK_BACK, false), "いきなり OnKeyDown（Chrome・VS Code）");
+        assert!(!note_backspace_here(VK_BACK, true), "問い合わせで確かめ済み");
+        assert!(!note_backspace_here(0x0D, false), "Backspace だけ");
     }
 
     #[test]

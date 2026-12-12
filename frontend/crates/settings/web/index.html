@@ -449,6 +449,14 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
     </div>
     <div class="control" data-switch="frontend.mark_uncertain"></div>
   </div>
+  <!-- rittoku：変換中の字の線の形（IME-F-19） -->
+  <div class="row" data-windows>
+    <div class="text">
+      <div class="title">変換中の文字の線</div>
+      <div class="desc">「標準」は、入力中が点線、選択中の変換が太い実線です。「なし」では、選択中の文節の目印も消えます。</div>
+    </div>
+    <div class="control"><div class="segmented" id="preedit_line"></div></div>
+  </div>
   <!-- rittoku：元の 1eb497e・89710bb の切り替え -->
   <div class="row">
     <div class="text">
@@ -1118,6 +1126,7 @@ function showVersion() {
 
 "use strict";
 
+const PREEDIT_LINES = [["standard", "標準"], ["dotted", "点線"], ["solid", "実線"], ["none", "なし"]];
 const WIDTHS = [["as_typed", "入力どおり"], ["full", "全角"], ["half", "半角"], ["auto", "自動"]];
 const NAME_CASES = [["off", "オフ"], ["proper", "固有名詞"], ["acronyms", "固有名詞・略語"]];
 const WINDOW_THEMES = [["auto", "自動"], ["setsuna", "ライト"], ["setsuna-dark", "ダーク"]];
@@ -1361,6 +1370,7 @@ function render() {
   }
 
   segmented("symbol_width", WIDTHS);
+  segmented("preedit_line", PREEDIT_LINES);
   segmented("name_case", NAME_CASES);
   renderRomaji();
   renderKeys();

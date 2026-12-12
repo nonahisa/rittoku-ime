@@ -110,6 +110,10 @@ pub(crate) struct Inner {
     pub(crate) own_arrows: Option<(u32, u32, std::time::Instant)>,
     /// オリジナルIME：OnTestKeyDown で食べると決めた自分の矢印（続く OnKeyDown も食べる）
     pub(crate) own_arrow_eaten: Option<u32>,
+    /// rittoku: OnTestKeyDown で見て「受ける」と答えた Backspace（すぐあとに OnKeyDown が来る）。確定の知らせの retract を二度出さないため
+    pub(crate) backspace_tested: bool,
+    /// rittoku: 括弧の対で、」の外へ出るために Chromium へ自分で送った Enter
+    pub(crate) own_enter: Option<crate::tsf::key_event_sink::OwnEnter>,
     /// Floating candidate window. None until ActivateEx creates one.
     pub(crate) candidate_window: Option<Rc<RefCell<GdiCandidateUi>>>,
     /// Configurable symbol outputs keyed by names such as `slash` or
@@ -219,7 +223,9 @@ impl SetsunaTextService {
                 last_preedit: String::new(),
                 pair_caret: None,
                 own_arrows: None,
+                own_enter: None,
                 own_arrow_eaten: None,
+                backspace_tested: false,
                 candidate_window: None,
                 symbols: setsuna_core::config::default_symbol_map(),
                 on_off_keys: OnOffKeys::default(),
@@ -925,6 +931,8 @@ impl SetsunaTextService_Impl {
                 inner.window_made = Some(window_key);
             }
             inner.symbols = cfg.frontend.symbols.clone();
+            // rittoku: 変換中の字の線の形（IME-F-19）
+            crate::tsf::display_attribute::set_line(cfg.frontend.preedit_line);
             inner.on_off_keys = on_off_keys;
             gone.2 = inner
                 .mode_popup

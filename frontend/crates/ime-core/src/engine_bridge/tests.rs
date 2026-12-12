@@ -18,6 +18,7 @@ struct MockState {
     analyses: RefCell<HashMap<String, Vec<crate::engine_client::Word>>>,
     /// 六徳 IME：確定の知らせ（字・読み）
     commits: RefCell<Vec<(String, String)>>,
+    notices: RefCell<Vec<crate::engine_client::AppNotice>>,
     asked: RefCell<Vec<crate::engine_client::AnalyzeRequest>>,
     /// Readings answered as soon as they are dispatched, within the
     /// wait of Enter (`wait_latest`).
@@ -132,8 +133,11 @@ impl EngineClient for MockClient {
         let a = self.state.analyses.borrow();
         texts.iter().map(|t| a.get(&t.text).cloned()).collect()
     }
-    fn notify_commit(&self, text: &str, reading: &str) {
-        self.state.commits.borrow_mut().push((text.to_string(), reading.to_string()));
+    fn notify(&self, notice: &crate::engine_client::AppNotice) {
+        self.state.notices.borrow_mut().push(notice.clone());
+        if let crate::engine_client::AppNotice::Commit { text, reading, .. } = notice {
+            self.state.commits.borrow_mut().push((text.clone(), reading.clone()));
+        }
     }
 }
 

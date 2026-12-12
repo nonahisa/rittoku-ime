@@ -31,3 +31,32 @@ fn a_key_that_types_a_char_is_logged_as_char() {
     assert_eq!(super::key_for_log(0x35), "char");
     assert_eq!(super::key_for_log(0x0D), "0xd");
 }
+
+/// 」の手前の Enter で自分が送った Enter は、1回だけそのまま通す（2回外へ出て、カーソルが1行余分に進んだ）
+#[test]
+fn the_enter_sent_to_step_out_passes_once() {
+    use super::{own_enter_passes, OwnEnter};
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let sent = || Some(OwnEnter { until: now + Duration::from_millis(1000), tested: false });
+    // OnTestKeyDown と OnKeyDown の両方が来るアプリ
+    let mut s = sent();
+    assert!(own_enter_passes(&mut s, true, now));
+    assert!(own_enter_passes(&mut s, false, now), "同じ Enter の OnKeyDown");
+    assert!(!own_enter_passes(&mut s, true, now), "次の Enter は、いつもどおり");
+    assert!(!own_enter_passes(&mut s, false, now));
+    // 通した Enter の OnKeyDown が来ないアプリ：次の Enter は別の物
+    let mut s = sent();
+    assert!(own_enter_passes(&mut s, true, now));
+    assert!(!own_enter_passes(&mut s, true, now));
+    assert!(!own_enter_passes(&mut s, false, now));
+    // OnKeyDown だけが来るアプリ
+    let mut s = sent();
+    assert!(own_enter_passes(&mut s, false, now));
+    assert!(!own_enter_passes(&mut s, false, now));
+    // 届かないまま時間が過ぎたら忘れる
+    let mut s = sent();
+    assert!(!own_enter_passes(&mut s, true, now + Duration::from_millis(1001)));
+    assert!(s.is_none());
+    assert!(!own_enter_passes(&mut None, true, now));
+}

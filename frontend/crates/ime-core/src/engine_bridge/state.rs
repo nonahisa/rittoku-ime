@@ -247,6 +247,18 @@ pub(super) struct ContextState {
     /// rittoku: 打っている欄が縦書きか（フロントエンドが変換中の字の形で見分けた。None：まだ分からない）。
     /// 記号の隣の数字は縦書きでは切
     pub(super) vertical: Option<bool>,
+    /// rittoku: エンジンが答えに添えた書く向き（原稿エディターの知らせ）。答えのたびに入れ直し、形の見立て（`vertical`）より先に使う。
+    /// 縦書きの原稿エディターは、形でもアプリの答えでも横書きと見分けられない（窓の確かめ）
+    pub(super) told_vertical: Option<bool>,
+    /// rittoku: すぐ前の確定の知らせの番号（次の確定の `follows`。キーがアプリへ行く・欄が替わる・Escape で切れる）
+    pub(super) last_notice: Option<u64>,
+    /// rittoku: 知らせた確定の番号と、カーソルのすぐ前に残っているはずの字（Backspace で消したことを知らせるため。メモリーだけ）
+    pub(super) committed: Option<(u64, String)>,
+    /// rittoku: いまアプリへ通している Backspace のあとの `committed`（`forget_context` で移す）
+    pub(super) committed_after: Option<(u64, String)>,
+    /// rittoku: 知らせを、字が本文に入るまで控える（TSF だけ。`flush_notices`）
+    pub(super) hold_notices: bool,
+    pub(super) held: Vec<crate::engine_client::AppNotice>,
 }
 
 pub(super) const LIVE_MIN_DISPATCH_CHARS: usize = 3;

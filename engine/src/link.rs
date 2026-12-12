@@ -18,7 +18,53 @@ const QUEUE: usize = 64;
 
 struct Client {
     app_id: String,
+    /// 消した確定の知らせ（`retract`）も欲しいと言った客か
+    retract: bool,
     tx: mpsc::SyncSender<String>,
+}
+
+/// フロントエンドの知らせ（`{"commit":{…}}` か `{"retract":{…}}`）を、客へ送る形にした物
+#[derive(Debug, PartialEq)]
+pub struct Outgoing {
+    /// 打ったときの前面のアプリ（送る口を選ぶのに使い、客へは渡さない）
+    pub app: String,
+    pub retract: bool,
+    pub body: Value,
+}
+
+/// 知らせから、客へ渡してよい欄だけを取り出す（案 5.3）。private・字の無い確定・形の違う物は None
+pub fn outgoing(n: &Value, at: &str) -> Option<Outgoing> {
+    let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    let open = |v: &Value| !v.get("private").and_then(Value::as_bool).unwrap_or(false);
+    if let Some(c) = n.get("commit").filter(|c| open(c)) {
+        let text = s(c, "text").filter(|t| !t.is_empty())?;
+        let mut o = serde_json::json!({"text": text, "reading": c.get("reading").cloned().unwrap_or(Value::Null), "at": at});
+        for k in ["id", "follows"] {
+            if let Some(x) = c.get(k).and_then(Value::as_u64) {
+                o[k] = x.into();
+            }
+        }
+        // 1つでも形の違う組があれば、全部付けない
+        let segs = c.get("segments").and_then(Value::as_array).and_then(|a| {
+            a.iter()
+                .map(|g| Some(serde_json::json!({"surface": s(g, "surface")?, "reading": s(g, "reading")?, "picked": s(g, "picked")?})))
+                .collect::<Option<Vec<Value>>>()
+        });
+        if let Some(segs) = segs.filter(|a| !a.is_empty()) {
+            o["segments"] = segs.into();
+        }
+        return Some(Outgoing { app: s(c, "app").unwrap_or_default(), retract: false, body: serde_json::json!({ "commit": o }) });
+    }
+    let r = n.get("retract").filter(|r| open(r))?;
+    let body = serde_json::json!({"retract": {"id": r.get("id").and_then(Value::as_u64)?, "left": s(r, "left")?, "at": at}});
+    Some(Outgoing { app: s(r, "app").unwrap_or_default(), retract: true, body })
+}
+
+/// 客の欲しいもの（`wants`）を、渡す・断るに分ける。`retract` は「確定した字を送る」（`commit`）の許しにまとめる
+/// （前に送った確定のうち、どこまで残ったかだけなので）。`commit` と一緒に頼まれたときだけ
+fn split_wants(wants: Vec<String>, commit_ok: bool) -> (Vec<String>, Vec<String>) {
+    let commit = commit_ok && wants.iter().any(|k| k == "commit");
+    wants.into_iter().partition(|k| commit && (k == "commit" || k == "retract"))
 }
 
 /// つながっている客（親の中で1つ）
@@ -28,12 +74,12 @@ pub struct Links {
 }
 
 impl Links {
-    /// `app_id` の客の全部へ1行を渡す（待たない）。渡せた客の数
-    pub fn send(&self, app_id: &str, line: &str) -> usize {
+    /// `app_id` の客の全部へ1行を渡す（待たない）。渡せた客の数。`retract` は、それを頼んだ客にだけ
+    pub fn send(&self, app_id: &str, line: &str, retract: bool) -> usize {
         let mut cs = self.clients.lock().unwrap_or_else(|e| e.into_inner());
         let mut n = 0;
         cs.retain(|c| {
-            if c.app_id != app_id {
+            if c.app_id != app_id || (retract && !c.retract) {
                 return true;
             }
             match c.tx.try_send(line.to_string()) {
@@ -119,7 +165,7 @@ fn serve_client(pipe: LinkPipe, links: &Links) {
     let (id, wants) = parse_hello(&line).unwrap_or_default();
     let mut picker = crate::pick::Picker::default();
     let ok = crate::pick::valid_app_id(&id);
-    let (grants, denied): (Vec<String>, Vec<String>) = wants.into_iter().partition(|k| ok && k == "commit" && picker.granted(&id, k));
+    let (grants, denied) = split_wants(wants, ok && picker.granted(&id, "commit"));
     let welcome = serde_json::json!({"welcome": {"grants": grants, "denied": denied}}).to_string() + "\n";
     if (&pipe).write_all(welcome.as_bytes()).is_err() {
         return;
@@ -130,7 +176,7 @@ fn serve_client(pipe: LinkPipe, links: &Links) {
         return;
     }
     let (tx, rx) = mpsc::sync_channel::<String>(QUEUE);
-    links.clients.lock().unwrap_or_else(|e| e.into_inner()).push(Client { app_id: id, tx });
+    links.clients.lock().unwrap_or_else(|e| e.into_inner()).push(Client { app_id: id, retract: grants.iter().any(|k| k == "retract"), tx });
     for msg in rx {
         if (&pipe).write_all((msg + "\n").as_bytes()).is_err() {
             break;
@@ -234,6 +280,7 @@ impl Drop for LinkPipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// 口のパイプは、このユーザーと SYSTEM だけ（AppContainer と低い整合性のプロセスは開けない）
     #[test]
@@ -251,19 +298,58 @@ mod tests {
         assert_eq!(parse_hello(r#"{"hello":{}}"#), None);
     }
 
+    #[test]
+    fn only_the_agreed_fields_go_out() {
+        let seg = json!([{"surface": "傘", "reading": "かさ", "picked": "candidate", "x": 1}, {"surface": "の", "reading": "の", "picked": "first"}]);
+        let n = json!({"commit": {"text": "傘の", "reading": "かさの", "app": "C:/x/Editor.exe", "private": false, "id": 12, "follows": 11, "segments": seg, "extra": "渡さない"}});
+        let o = outgoing(&n, "T").unwrap();
+        assert_eq!((o.app.as_str(), o.retract), ("C:/x/Editor.exe", false));
+        assert_eq!(
+            o.body,
+            json!({"commit": {"text": "傘の", "reading": "かさの", "at": "T", "id": 12, "follows": 11,
+                "segments": [{"surface": "傘", "reading": "かさ", "picked": "candidate"}, {"surface": "の", "reading": "の", "picked": "first"}]}})
+        );
+        // 前の形の知らせ（古いフロントエンド）は、前の形のまま
+        let old = outgoing(&json!({"commit": {"text": "傘", "reading": "かさ", "app": "a.exe", "private": false}}), "T").unwrap();
+        assert_eq!(old.body, json!({"commit": {"text": "傘", "reading": "かさ", "at": "T"}}));
+        let bad = outgoing(&json!({"commit": {"text": "傘", "reading": "かさ", "segments": [{"surface": "傘"}]}}), "T").unwrap();
+        assert!(bad.body["commit"].get("segments").is_none(), "形の違う組は付けない");
+        let r = outgoing(&json!({"retract": {"id": 12, "left": "", "app": "a.exe", "private": false}}), "T").unwrap();
+        assert!(r.retract);
+        assert_eq!(r.body, json!({"retract": {"id": 12, "left": "", "at": "T"}}));
+        for none in [json!({"commit": {"text": "", "reading": ""}}), json!({"commit": {"text": "秘密", "private": true}}), json!({"retract": {"id": 1, "left": "秘", "private": true}}), json!({"retract": {"left": ""}}), json!({})] {
+            assert_eq!(outgoing(&none, "T"), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn retract_goes_with_the_commit_grant_to_those_who_asked() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(split_wants(v(&["commit", "retract", "reconvert"]), true), (v(&["commit", "retract"]), v(&["reconvert"])));
+        assert_eq!(split_wants(v(&["commit", "retract"]), false), (v(&[]), v(&["commit", "retract"])));
+        assert_eq!(split_wants(v(&["retract"]), true), (v(&[]), v(&["retract"])), "確定を受けない口には送らない");
+        let l = Links::default();
+        let (tx, rx) = mpsc::sync_channel(QUEUE);
+        let (tx2, rx2) = mpsc::sync_channel(QUEUE);
+        l.clients.lock().unwrap().push(Client { app_id: "a.b.c".into(), retract: true, tx });
+        l.clients.lock().unwrap().push(Client { app_id: "a.b.c".into(), retract: false, tx: tx2 });
+        assert_eq!((l.send("a.b.c", "確定", false), l.send("a.b.c", "消した", true)), (2, 1));
+        assert_eq!((rx.try_iter().count(), rx2.try_iter().count()), (2, 1));
+    }
+
     /// 読まない客の列がいっぱいになっても、send は待たずに捨てる。いなくなった客は外す
     #[test]
     fn a_full_or_gone_client_never_blocks_the_sender() {
         let l = Links::default();
         let (tx, rx) = mpsc::sync_channel(QUEUE);
-        l.clients.lock().unwrap().push(Client { app_id: "a.b.c".into(), tx });
+        l.clients.lock().unwrap().push(Client { app_id: "a.b.c".into(), retract: false, tx });
         let t = std::time::Instant::now();
-        let sent: usize = (0..QUEUE * 3).map(|i| l.send("a.b.c", &i.to_string())).sum();
+        let sent: usize = (0..QUEUE * 3).map(|i| l.send("a.b.c", &i.to_string(), false)).sum();
         assert_eq!(sent, QUEUE);
         assert!(t.elapsed() < std::time::Duration::from_millis(50));
-        assert_eq!(l.send("x.y.z", "ほかの口"), 0);
+        assert_eq!(l.send("x.y.z", "ほかの口", false), 0);
         drop(rx);
-        assert_eq!(l.send("a.b.c", "いない"), 0);
+        assert_eq!(l.send("a.b.c", "いない", false), 0);
         assert!(l.clients.lock().unwrap().is_empty());
     }
 }

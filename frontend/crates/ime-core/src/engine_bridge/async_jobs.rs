@@ -31,6 +31,8 @@ impl EngineBridge {
     /// client keeps the latest only.
     fn take_result(&mut self) -> Option<EngineResult> {
         let result = self.client.as_ref()?.take_latest()?;
+        // rittoku: 書く向きの知らせは、並べる前に入れる（この答えの、記号の隣の数字から効かせる）
+        self.ctx.told_vertical = result.vertical;
         if self
             .comp
             .live_out

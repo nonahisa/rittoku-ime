@@ -1076,6 +1076,47 @@ fn symbol_digits_are_off_in_a_vertical_field() {
     assert_eq!(crate::postprocess::apply("ごじゅう%おふ", vec!["五十%オフ".into()], crate::config::SymbolWidth::AsTyped, "", true), ["50%オフ"]);
 }
 
+/// 窓の確かめ：縦書きの原稿エディターは、形でも、アプリの答えでも横書きに見え、「50％オフ」が1番目に出た。
+/// エンジンが答えに添えた向き（原稿エディターの知らせ）を、形の見立てより先に、その答えから使う。向きが替われば次の答えから替わる
+#[test]
+fn the_engines_word_on_the_writing_direction_comes_before_the_shape() {
+    let (mut bridge, mock) = bridge_with_mock();
+    let first = |bridge: &mut EngineBridge, mock: &MockClient, told: Option<bool>| {
+        type_str(bridge, "gojuu");
+        bridge.handle_punctuation("％");
+        type_str(bridge, "ofu");
+        bridge.set_vertical_hint(Some(false)); // 形は横と出る
+        let (req_id, _, reading) = mock.state.dispatched.borrow().last().cloned().unwrap();
+        *mock.state.next.borrow_mut() = Some(EngineResult {
+            req_id,
+            reading,
+            candidates: vec!["五十％オフ".into(), "ごじゅう％おふ".into()],
+            vertical: told,
+            ..Default::default()
+        });
+        bridge.apply_async_result();
+        let (list, _) = shown(&bridge.handle_space().actions).unwrap();
+        bridge.handle_escape();
+        bridge.handle_escape();
+        bridge.handle_escape();
+        list[0].clone()
+    };
+    let digits = |s: &str| s.starts_with("50");
+    let kanji = |s: &str| s.starts_with("五十");
+    let got = first(&mut bridge, &mock, Some(true));
+    assert!(kanji(&got), "縦書きと知らされた：{got}");
+    let got = first(&mut bridge, &mock, Some(false));
+    assert!(digits(&got), "同じ欄で横書きに替わった：{got}");
+    let got = first(&mut bridge, &mock, Some(true));
+    assert!(kanji(&got), "また縦書きに：{got}");
+    let got = first(&mut bridge, &mock, None);
+    assert!(digits(&got), "知らせが無くなれば形で：{got}");
+    // 欄が替われば、前の知らせは残さない
+    first(&mut bridge, &mock, Some(true));
+    bridge.forget_context();
+    assert!(bridge.symbol_digits());
+}
+
 /// 日付になる読みの一覧で、
 /// 日付の形は、漢字の候補（昨日・今日・明日…）より上に置かない。答えの1番目がかなのときも同じ
 #[test]
@@ -1193,4 +1234,163 @@ fn a_pause_s_marks_are_kept_until_the_commit_counts_them() {
     bridge.comp.uncertain_due = Some(Instant::now());
     bridge.tick();
     assert!(bridge.shown_marks.is_none());
+}
+
+/// 知らせの中の確定だけ（字・文節の組〔字・読み・選び方〕・番号・つながり）
+fn told(mock: &MockClient) -> Vec<(String, Vec<(String, String, &'static str)>, u64, Option<u64>)> {
+    mock.state
+        .notices
+        .borrow()
+        .iter()
+        .filter_map(|n| match n {
+            crate::engine_client::AppNotice::Commit { text, segments, id, follows, .. } => {
+                Some((text.clone(), segments.iter().map(|s| (s.surface.clone(), s.reading.clone(), s.picked)).collect(), *id, *follows))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn retracts(mock: &MockClient) -> Vec<(u64, String)> {
+    mock.state
+        .notices
+        .borrow()
+        .iter()
+        .filter_map(|n| match n {
+            crate::engine_client::AppNotice::Retract { id, left } => Some((*id, left.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// アプリ連動の口の案 5.3 の試し1・3：文節ごとの字・読み・選び方を添える。変換を通らない確定には付けない
+#[test]
+fn a_commit_notice_carries_its_segments() {
+    let (mut bridge, mock) = live_kisha_scored(&[-1.0, -1.5, -9.0]);
+    bridge.handle_tab(false);
+    bridge.handle_enter();
+    let t = told(&mock);
+    let seg = |s: &str, r: &str, p| (s.to_string(), r.to_string(), p);
+    assert_eq!((t[0].0.as_str(), &t[0].1), ("記者の汽車", &vec![seg("記者の", "きしゃの", "first"), seg("汽車", "きしゃ", "candidate")]));
+    // 区切らずに候補から選ぶ：1つの組
+    let (mut bridge, mock) = bridge_with_mock();
+    type_str(&mut bridge, "kasano");
+    mock.set_result("かさの", &["傘の", "笠の"]);
+    bridge.apply_async_result();
+    bridge.handle_space();
+    bridge.handle_down();
+    bridge.handle_enter();
+    bridge.handle_shifted_alpha('A');
+    bridge.handle_shifted_alpha('B');
+    bridge.handle_enter();
+    let t = told(&mock);
+    assert_eq!(t[0].1, vec![seg("笠の", "かさの", "candidate")]);
+    assert_eq!((t[1].0.as_str(), t[1].1.len()), ("AB", 0), "変換を通らない確定");
+}
+
+/// 試し2：つないだ字か読みが合わない組は付けない
+#[test]
+fn segments_that_do_not_add_up_are_left_out() {
+    use crate::engine_client::NoticeSegment;
+    let seg = |s: &str, r: &str| NoticeSegment { surface: s.into(), reading: r.into(), picked: "first" };
+    let (mut bridge, mock) = bridge_with_mock();
+    bridge.tell_commit_parts("かさの", "傘の", vec![seg("傘", "かさ"), seg("の", "の")]);
+    bridge.tell_commit_parts("かさの", "傘の", vec![seg("傘", "かさ")]);
+    bridge.tell_commit_parts("かさの", "傘の", vec![seg("傘", "かさの"), seg("の", "")]);
+    bridge.tell_commit_parts("かさの", "傘の", vec![seg("傘", "かさ"), seg("が", "の")]);
+    assert_eq!(told(&mock).iter().map(|t| t.1.len()).collect::<Vec<_>>(), vec![2, 0, 2, 0]);
+}
+
+/// 続けて打った確定だけをつなぐ。番号は確定ごとに違う
+#[test]
+fn a_commit_follows_the_one_before_until_something_comes_between() {
+    let (mut bridge, mock) = bridge_with_mock();
+    let commit = |bridge: &mut EngineBridge| {
+        type_str(bridge, "kasano");
+        mock.set_result("かさの", &["傘の"]);
+        bridge.apply_async_result();
+        bridge.handle_enter();
+    };
+    commit(&mut bridge);
+    commit(&mut bridge);
+    bridge.forget_context(); // キーがアプリへ行った（カーソルの移動・改行など）・欄が替わった
+    commit(&mut bridge);
+    type_str(&mut bridge, "ka");
+    bridge.handle_escape();
+    bridge.handle_escape();
+    commit(&mut bridge);
+    let t = told(&mock);
+    assert_eq!(t[0].3, None);
+    assert_eq!(t[1].3, Some(t[0].2));
+    assert_eq!(t[2].3, None, "間に何かあれば、つながない");
+    assert_eq!(t[3].3, None, "取り消したあとも、つながない");
+    assert_ne!(t[0].2, t[1].2);
+    assert!(t[0].2 < 1 << 53, "JSON の数で正しく書ける");
+}
+
+/// 試し4・5・6：確定のすぐあとの Backspace だけを、残った字と一緒に知らせる
+#[test]
+fn erasing_a_commit_right_after_it_is_told() {
+    let (mut bridge, mock) = bridge_with_mock();
+    let commit = |bridge: &mut EngineBridge| {
+        type_str(bridge, "kasano");
+        mock.set_result("かさの", &["傘の"]);
+        bridge.apply_async_result();
+        bridge.handle_enter();
+    };
+    // フロントエンドは、カーソルの前の字を確かめてから知らせ、キーをアプリへ通す
+    let back = |bridge: &mut EngineBridge| {
+        if bridge.committed_before_caret().is_some() {
+            bridge.backspace_on_commit();
+        }
+        bridge.forget_context();
+    };
+    commit(&mut bridge);
+    assert_eq!(bridge.committed_before_caret(), Some("傘の"));
+    back(&mut bridge);
+    assert_eq!(bridge.committed_before_caret(), Some("傘"));
+    back(&mut bridge);
+    assert_eq!(bridge.committed_before_caret(), None);
+    back(&mut bridge);
+    let id = told(&mock)[0].2;
+    assert_eq!(retracts(&mock), vec![(id, "傘".to_string()), (id, String::new())]);
+    // ほかのキーがアプリへ行ったら追わない
+    commit(&mut bridge);
+    bridge.forget_context();
+    assert_eq!(bridge.committed_before_caret(), None);
+    // 打っているあいだ・パスワード欄では追わない
+    commit(&mut bridge);
+    type_str(&mut bridge, "ka");
+    assert_eq!(bridge.committed_before_caret(), None);
+    bridge.handle_escape();
+    bridge.handle_escape();
+    bridge.set_private_field(true);
+    assert_eq!(bridge.committed_before_caret(), None);
+    assert_eq!(retracts(&mock).len(), 2);
+}
+
+/// 絵文字など、いくつかの字で1つに見える字で終わるときは、何字消えるか分からないので知らせない
+#[test]
+fn erasing_an_emoji_is_not_guessed() {
+    let (mut bridge, mock) = bridge_with_mock();
+    bridge.tell_commit("ほん", "本📚\u{FE0F}");
+    bridge.backspace_on_commit();
+    assert!(retracts(&mock).is_empty());
+    assert_eq!(bridge.committed_before_caret(), None);
+}
+
+/// IME-F-05：知らせは、字が本文に入ってから出す。入れられなかったら捨てる
+#[test]
+fn held_notices_go_once_the_text_has_landed() {
+    let (mut bridge, mock) = bridge_with_mock();
+    bridge.set_hold_notices(true);
+    bridge.tell_commit("かさ", "傘");
+    assert!(told(&mock).is_empty(), "本文に入るまで出さない");
+    bridge.flush_notices(true);
+    assert_eq!(told(&mock).len(), 1);
+    bridge.tell_commit("かさ", "笠");
+    bridge.flush_notices(false);
+    bridge.flush_notices(true);
+    assert_eq!(told(&mock).len(), 1, "入らなかった字は知らせない");
+    assert_eq!(bridge.committed_before_caret(), None);
 }

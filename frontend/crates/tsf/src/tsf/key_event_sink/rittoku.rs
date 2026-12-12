@@ -117,12 +117,24 @@ pub(crate) fn send_step_out(
         },
     };
     let inputs = [event(arrow, false, true), event(arrow, true, true), event(VK_RETURN, false, false), event(VK_RETURN, true, false)];
-    service.inner.borrow_mut().own_arrows = Some((arrow.0 as u32, 1, std::time::Instant::now() + std::time::Duration::from_millis(1000)));
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+    {
+        let mut inner = service.inner.borrow_mut();
+        inner.own_arrows = Some((arrow.0 as u32, 1, until));
+        inner.own_enter = Some(OwnEnter { until, tested: false });
+    }
     let sent = unsafe { SendInput(&inputs, core::mem::size_of::<INPUT>() as i32) };
     if sent as usize != inputs.len() {
         let err = unsafe { windows::Win32::Foundation::GetLastError() };
-        if sent == 0 {
-            service.inner.borrow_mut().own_arrows = None;
+        {
+            let mut inner = service.inner.borrow_mut();
+            if sent == 0 {
+                inner.own_arrows = None;
+            }
+            // 3つめが Enter を押すキー
+            if sent < 3 {
+                inner.own_enter = None;
+            }
         }
         setsuna_core::diagnostics::log(format!("pair: chromium ({how}) step out {key} sent={sent}/{} failed: {err:?}", inputs.len()));
         return sent > 0;
@@ -306,5 +318,44 @@ impl SetsunaTextService_Impl {
             if eat { "held (composing)" } else { "passed" }
         ));
         Some(eat)
+    }
+}
+
+/// rittoku: 」の手前の Enter で外へ出るとき、自分で送った Enter（`send_step_out`）。届いたら1回だけ、そのままアプリへ通す。
+/// → を送ってもアプリの字の並びがまだ替わっていないと、カーソルのすぐ後ろは 」 のままに見え、もう一度外へ出る動きを
+/// していた（統合の原稿エディターで見た。カーソルが1行余分に進む）
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OwnEnter {
+    pub(crate) until: std::time::Instant,
+    /// OnTestKeyDown で1回通した（続く OnKeyDown も同じ Enter。次の OnTestKeyDown は別の Enter）
+    pub(crate) tested: bool,
+}
+
+/// いま来た Enter（`test`：OnTestKeyDown）が、自分で送った Enter か
+pub(crate) fn own_enter_passes(state: &mut Option<OwnEnter>, test: bool, now: std::time::Instant) -> bool {
+    let Some(own) = state.take() else { return false };
+    if now > own.until || (test && own.tested) {
+        return false;
+    }
+    if test {
+        *state = Some(OwnEnter { tested: true, ..own });
+    }
+    true
+}
+
+impl SetsunaTextService_Impl {
+    /// `vk` が、」の外へ出るために自分で送った Enter なら、アプリへ通す（変換が始まっていれば、いつもどおりに扱う）
+    pub(crate) fn own_enter(&self, vk: u32, test: bool) -> bool {
+        if vk != 0x0D {
+            return false;
+        }
+        let Ok(mut inner) = self.inner.try_borrow_mut() else { return false };
+        if !own_enter_passes(&mut inner.own_enter, test, std::time::Instant::now()) || inner.engine.is_active() {
+            return false;
+        }
+        drop(inner);
+        setsuna_core::diagnostics::log("pair: own enter passed".to_string());
+        self.note_passthrough(vk);
+        true
     }
 }

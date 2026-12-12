@@ -57,3 +57,18 @@ fn one_half_width_char_does_not_decide_the_writing_direction() {
     assert_eq!(writing_direction_of(column(1000, 100, 1), 1), None);
     assert_eq!(writing_direction_of(Rect::default(), 5), None);
 }
+
+/// 統合の縦書きの原稿エディターで見た形：4字で 幅35・高さ16。横書きの4字（幅77・高さ35）と比がほぼ同じで、
+/// 形では分けられず、縦書きでも「50％オフ」が1番目に出た。アプリが縦書きと答えたら、形より先に使う
+#[test]
+fn the_apps_word_for_vertical_writing_comes_before_the_shape() {
+    let shape = |w: i32, h: i32| Rect { left: 100, top: 200, right: 100 + w, bottom: 200 + h };
+    assert_eq!(writing_direction_with(Some(true), shape(35, 16), 4), Some(true), "縦書きの原稿エディター");
+    assert_eq!(writing_direction_with(Some(true), shape(35, 9), 1), Some(true), "1字のうちでも、答えがあれば決める");
+    assert_eq!(writing_direction_with(Some(false), shape(77, 35), 4), Some(false), "横書きの原稿エディター");
+    // 答えない・縦でないと答えるアプリでは、今までどおり形で見る
+    assert_eq!(writing_direction_with(None, shape(77, 35), 4), Some(false));
+    assert_eq!(writing_direction_with(None, shape(14, 29), 1), None);
+    assert_eq!(writing_direction_with(Some(false), shape(14, 29), 1), None);
+    assert_eq!(writing_direction_with(Some(false), column(1000, 100, 3), 3), Some(true));
+}

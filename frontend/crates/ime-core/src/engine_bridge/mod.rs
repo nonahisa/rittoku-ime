@@ -708,6 +708,10 @@ impl EngineBridge {
         self.composing.set_before(&self.ctx.context);
         // rittoku: 欄が替わったかもしれないので、縦書きの見分けも測り直す
         self.ctx.vertical = None;
+        self.ctx.told_vertical = None;
+        // rittoku: 続けて打った確定のつながりはここで切れる。消した字を追うのは、Backspace を通したときだけ続ける
+        self.ctx.last_notice = None;
+        self.ctx.committed = self.ctx.committed_after.take();
     }
 
     /// rittoku: 打っている欄が縦書きか（None：まだ分からない）。フロントエンドが、変換中の字の画面の形で見分けて渡す
@@ -727,7 +731,7 @@ impl EngineBridge {
     /// rittoku: 記号の隣の漢数字を数字にするか（設定が入で、縦書きと分かっていない欄。分からないときは横として入。
     ///）
     pub(super) fn symbol_digits(&self) -> bool {
-        self.cfg.symbol_digits && self.ctx.vertical != Some(true)
+        self.cfg.symbol_digits && self.ctx.told_vertical.or(self.ctx.vertical) != Some(true)
     }
 
     /// The text before the caret as the app holds it, read as a composition

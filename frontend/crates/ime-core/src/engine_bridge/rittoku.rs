@@ -2,6 +2,7 @@
 #[allow(unused_imports)]
 use super::*;
 use super::state::consumed;
+use crate::engine_client::{AppNotice, NoticeSegment};
 
 /// オリジナルIME：手が止まってから、zenz の並べ直しを頼むまで
 pub(crate) const REORDER_IDLE_MS: u64 = 300;
@@ -191,13 +192,87 @@ impl EngineBridge {
 
     /// 六徳 IME：アプリ連動の口の段2。確定した字と読み（変換を通らない確定は空）をエンジンへ知らせる。
     /// パスワード欄・学習しない欄と、鍵や URL のような字は出さない（privacy::is_sensitive）
-    pub(crate) fn tell_commit(&self, reading: &str, text: &str) {
+    pub(crate) fn tell_commit(&mut self, reading: &str, text: &str) {
+        self.tell_commit_parts(reading, text, Vec::new());
+    }
+
+    /// 文節の組つき。つないだ字か読みが合わない組は付けない（誤った組を渡すより、付けないほうを取る）
+    pub(crate) fn tell_commit_parts(&mut self, reading: &str, text: &str, parts: Vec<NoticeSegment>) {
+        let follows = self.ctx.last_notice.take();
+        self.ctx.committed = None;
+        self.ctx.committed_after = None;
         if self.ctx.private_field || text.is_empty() || crate::privacy::is_sensitive(text) || crate::privacy::is_sensitive(reading) {
             return;
         }
-        if let Some(c) = self.client.as_ref() {
-            c.notify_commit(text, reading);
+        let whole = |f: fn(&NoticeSegment) -> &str| parts.iter().map(f).collect::<String>();
+        let fits = !reading.is_empty() && whole(|p| &p.surface) == text && whole(|p| &p.reading) == reading && parts.iter().all(|p| !p.surface.is_empty());
+        let id = next_notice_id();
+        self.ctx.last_notice = Some(id);
+        self.ctx.committed = Some((id, text.to_string()));
+        self.send_notice(AppNotice::Commit {
+            text: text.to_string(),
+            reading: reading.to_string(),
+            segments: if fits { parts } else { Vec::new() },
+            id,
+            follows,
+        });
+    }
+
+    fn send_notice(&mut self, notice: AppNotice) {
+        if self.ctx.hold_notices {
+            if self.ctx.held.len() < 16 {
+                self.ctx.held.push(notice);
+            }
+        } else if let Some(c) = self.client.as_ref() {
+            c.notify(&notice);
         }
+    }
+
+    /// 知らせを、字が本文に入るまで控えるか（IME-F-05。フロントエンドが `flush_notices` を呼ぶときだけ入れる）
+    pub fn set_hold_notices(&mut self, hold: bool) {
+        self.ctx.hold_notices = hold;
+    }
+
+    /// 控えた知らせを送る。`landed` が false（字を本文に入れられなかった）なら捨てる
+    pub fn flush_notices(&mut self, landed: bool) {
+        if self.ctx.held.is_empty() {
+            return;
+        }
+        let held = std::mem::take(&mut self.ctx.held);
+        if !landed {
+            self.ctx.last_notice = None;
+            self.ctx.committed = None;
+            return;
+        }
+        if let Some(c) = self.client.as_ref() {
+            held.iter().for_each(|n| c.notify(n));
+        }
+    }
+
+    /// カーソルのすぐ前にあるはずの、知らせた確定の字（残っている分）。何も打っていないときだけ
+    pub fn committed_before_caret(&self) -> Option<&str> {
+        let (_, t) = self.ctx.committed.as_ref().filter(|_| !self.is_active() && !self.ctx.private_field)?;
+        (!t.is_empty()).then_some(t.as_str())
+    }
+
+    /// 確定の字のすぐ後ろで Backspace を押した（呼ぶ側が、カーソルの前の字が `committed_before_caret` と同じなのを確かめてから）。
+    /// 1字消えたことを知らせる。いくつかの字で1つに見える字（絵文字・結合文字など）で終わるときは、何字消えるか分からないので追うのをやめる
+    pub fn backspace_on_commit(&mut self) {
+        let Some((id, mut left)) = self.ctx.committed.take() else { return };
+        let simple = |c: char| matches!(c, '\u{20}'..='\u{7E}' | '\u{3000}'..='\u{3098}' | '\u{309B}'..='\u{30FF}' | '\u{3400}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FF01}'..='\u{FFEF}' | '\u{2010}'..='\u{2027}');
+        if !left.pop().is_some_and(simple) {
+            return;
+        }
+        self.send_notice(AppNotice::Retract { id, left: left.clone() });
+        if !left.is_empty() {
+            self.ctx.committed = Some((id, left.clone()));
+            self.ctx.committed_after = Some((id, left));
+        }
+    }
+
+    /// Backspace を IME が受けた（括弧の対を消した）ので、アプリへは行かない
+    pub fn backspace_eaten(&mut self) {
+        self.ctx.committed_after = None;
     }
 }
 
@@ -255,4 +330,11 @@ impl EngineBridge {
             other as u8
         ));
     }
+}
+
+/// 知らせの番号。プロセスが違っても重ならないよう、プロセスの番号を頭に付ける（JSON の数で正しく書ける大きさまで）
+fn next_notice_id() -> u64 {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 999_999 + 1;
+    u64::from(std::process::id()) % 1_000_000_000 * 1_000_000 + n
 }

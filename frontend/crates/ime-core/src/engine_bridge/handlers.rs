@@ -3,6 +3,7 @@
 use chrono::Local;
 
 use crate::char_forms::{self, Form};
+use crate::engine_client::NoticeSegment;
 
 use super::state::{consumed, not_consumed, FormShown, Phase, LIVE_MIN_DISPATCH_CHARS};
 use super::{Action, EngineBridge, KeyOutcome};
@@ -837,7 +838,8 @@ impl EngineBridge {
                         actions: vec![Action::EndComposition],
                     };
                 }
-                self.record_commit(&reading, &text);
+                let picked = if text == reading { "kana" } else { "first" };
+                self.record_commit(&reading, &text, vec![NoticeSegment { surface: text.clone(), reading: reading.clone(), picked }]);
                 self.append_context(&text);
                 KeyOutcome {
                     consumed: true,
@@ -852,6 +854,8 @@ impl EngineBridge {
     /// typed, and Escape on the kana clears the composition. Without it the
     /// window goes back to the live conversion, and Escape there clears.
     pub fn handle_escape(&mut self) -> KeyOutcome {
+        // rittoku: 取り消したら、前の確定とは続いていない
+        self.ctx.last_notice = None;
         // rittoku: 再変換の Escape は、読みに戻さず元の字を戻す
         if let Some(out) = self.flush_reconversion() {
             return out;
@@ -1575,7 +1579,9 @@ impl EngineBridge {
     }
 
     /// Record a commit for prediction (and as the commit before the next).
-    fn record_commit(&mut self, reading: &str, text: &str) {
+    fn record_commit(&mut self, reading: &str, text: &str, parts: Vec<NoticeSegment>) {
+        // rittoku: 前の確定の字は、もうカーソルのすぐ前に無い
+        self.ctx.committed = None;
         if self.ctx.private_field {
             return;
         }
@@ -1586,7 +1592,7 @@ impl EngineBridge {
             self.ctx.last_commit = text.to_string();
             return;
         }
-        self.tell_commit(reading, text);
+        self.tell_commit_parts(reading, text, parts);
         // 六徳 IME：鍵や URL のような字は予測にも書かない
         if crate::privacy::is_sensitive(text) || crate::privacy::is_sensitive(reading) {
             self.ctx.last_commit = text.to_string();
@@ -1693,6 +1699,24 @@ impl EngineBridge {
                 None => self.is_external_word(&self.comp.list_reading, &text),
             },
         };
+        // rittoku: 確定の知らせに添える文節の組（読みは下の `reading`。区切っていなければ1つ）
+        let picked = |selected: usize| if selected == 0 { "first" } else { "candidate" };
+        let parts: Option<Vec<NoticeSegment>> = seg.as_ref().map(|s| {
+            (0..s.segs.len())
+                .map(|k| NoticeSegment {
+                    surface: s.segs[k].cands.get(s.segs[k].selected).cloned().unwrap_or_default(),
+                    reading: s.reading_of(k),
+                    picked: picked(s.segs[k].selected),
+                })
+                .collect()
+        });
+        let whole_picked = if prediction.is_some() {
+            "prediction"
+        } else if self.form_shown().is_some() {
+            "kana"
+        } else {
+            picked(*selected)
+        };
         let learn = learn.filter(|(reading, _)| {
             !self.ctx.private_field
                 && !unrecorded
@@ -1725,7 +1749,8 @@ impl EngineBridge {
         if external {
             self.ctx.last_commit.clear();
         } else {
-            self.record_commit(&reading, &text);
+            let parts = parts.unwrap_or_else(|| vec![NoticeSegment { surface: text.clone(), reading: reading.clone(), picked: whole_picked }]);
+            self.record_commit(&reading, &text, parts);
         }
         let text = format!("{text}{tail}");
         self.invalidate_engine_results();

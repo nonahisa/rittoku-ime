@@ -512,6 +512,8 @@ pub struct FrontendCfg {
     #[serde(default, skip_serializing)]
     pub escape_to_kana: serde::de::IgnoredAny,
     pub mark_uncertain: bool,
+    /// rittoku: 変換中の字の線の形（IME-F-19。Windows だけ。どこに・どう描くかはアプリが決める）
+    pub preedit_line: PreeditLine,
     pub end_hold_ms: u64,
     #[serde(default, skip_serializing)]
     pub preedit_cursor_at_start: serde::de::IgnoredAny,
@@ -568,6 +570,21 @@ pub enum NameCase {
     /// few that can but are written so (ok, api, id -> OK, API, ID).
     #[default]
     Acronyms,
+}
+
+/// rittoku: 変換中の字の線の形（IME-F-19）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreeditLine {
+    /// 打っている字は点線、選んでいる変換は太い実線（前からの形）
+    #[default]
+    Standard,
+    /// どちらも点線（選んでいる変換は太く）
+    Dotted,
+    /// どちらも実線（選んでいる変換は太く）
+    Solid,
+    /// 線なし
+    None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -699,6 +716,7 @@ impl Default for FrontendCfg {
             escape_to_kana: Default::default(),
             // rittoku: 入（元の既定と同じ。母艦経由。エンジンの点数を直したあと）
             mark_uncertain: true,
+            preedit_line: PreeditLine::Standard,
             // rittoku: 400（元の既定と同じ。母艦経由）
             end_hold_ms: 400,
             preedit_cursor_at_start: Default::default(),
@@ -1652,6 +1670,15 @@ mixed_model = \"C:/p/mixed\"
         // オリジナルIME：既定は 、。
         assert!(!Config::default().frontend.english_punctuation);
         assert!(Config::load_from_str("[frontend]\nenglish_punctuation = true").unwrap().frontend.english_punctuation);
+    }
+
+    /// rittoku: 変換中の字の線の形。書いていない設定では前からの形のまま
+    #[test]
+    fn the_preedit_line_defaults_to_the_look_before_and_parses() {
+        assert_eq!(Config::load_from_str("").unwrap().frontend.preedit_line, PreeditLine::Standard);
+        for (s, want) in [("standard", PreeditLine::Standard), ("dotted", PreeditLine::Dotted), ("solid", PreeditLine::Solid), ("none", PreeditLine::None)] {
+            assert_eq!(Config::load_from_str(&format!("[frontend]\npreedit_line = \"{s}\"")).unwrap().frontend.preedit_line, want);
+        }
     }
 
     #[test]

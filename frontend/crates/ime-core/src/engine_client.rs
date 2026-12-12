@@ -37,6 +37,8 @@ pub struct EngineResult {
     pub pinned: Vec<bool>,
     /// Rittoku IME：エンジンの学習の鍵（作品・アプリ。ファイルの名前に使える形）。フロントエンドは自分の学習をこの鍵で分ける（`Learnings`）。無ければ前のエンジン
     pub learn_key: Option<String>,
+    /// Rittoku IME：打っている原稿が縦書きか（統合の小説エディターなどの知らせ。知らせが無い・古い・ほかのアプリなら None）
+    pub vertical: Option<bool>,
     /// The engine's reading corrector's reading, when it changed `reading`:
     /// `candidates` holds both readings' (their `reading_pos` still on
     /// `reading`), so a kana spelling of it is a candidate, not a slip.
@@ -145,8 +147,52 @@ pub trait EngineClient {
     }
 
     /// 六徳 IME：確定した字と読みを、エンジンへ知らせる（答えは待たない。アプリ連動の口の段2：エンジンが、作者の許した口のアプリへ
-    /// だけ渡す）。知らせを受けない backend では何もしない
-    fn notify_commit(&self, text: &str, reading: &str) {
-        let _ = (text, reading);
+    /// だけ渡す。・5.3）。知らせを受けない backend では何もしない
+    fn notify(&self, notice: &AppNotice) {
+        let _ = notice;
+    }
+}
+
+/// rittoku: アプリ連動の口へ送る知らせ（commit・retract。案 5.3）
+#[derive(Debug, Clone, PartialEq)]
+pub enum AppNotice {
+    Commit {
+        text: String,
+        /// 変換を通らない確定は空
+        reading: String,
+        /// 文節ごとの字と読み（変換を通らない確定・つないだ字や読みが合わないときは空）
+        segments: Vec<NoticeSegment>,
+        id: u64,
+        /// すぐ前に続けて打った確定の番号
+        follows: Option<u64>,
+    },
+    /// 確定した字を、すぐあとの Backspace で消した。`left` は残った字
+    Retract { id: u64, left: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoticeSegment {
+    pub surface: String,
+    pub reading: String,
+    /// first（第一候補）・candidate（候補から）・prediction（予測から）・kana（変換しない）
+    pub picked: &'static str,
+}
+
+impl AppNotice {
+    /// エンジンへ渡す形。`app` は前面のアプリの exe の名前
+    pub fn to_json(&self, app: &str) -> serde_json::Value {
+        match self {
+            AppNotice::Commit { text, reading, segments, id, follows } => {
+                let mut c = serde_json::json!({"text": text, "reading": reading, "app": app, "private": false, "id": id});
+                if !segments.is_empty() {
+                    c["segments"] = segments.iter().map(|s| serde_json::json!({"surface": s.surface, "reading": s.reading, "picked": s.picked})).collect();
+                }
+                if let Some(f) = follows {
+                    c["follows"] = (*f).into();
+                }
+                serde_json::json!({ "commit": c })
+            }
+            AppNotice::Retract { id, left } => serde_json::json!({"retract": {"id": id, "left": left, "app": app, "private": false}}),
+        }
     }
 }
