@@ -63,6 +63,9 @@ impl Shared {
                 analyze: Vec::new(),
                 dispatched_at: Instant::now(),
                 notice: Some(notice),
+                translate: None,
+                ahead: false,
+                async_translate: false,
             });
         }
         self.cv.notify_all();

@@ -1,9 +1,10 @@
 //! setsuna-bench: the IME benchmark (`sets/`): `check` the sets, type them
 //! into the IME session (`harness`), or through a Windows input method in a
-//! real text field (`tsf`), and `score` the runs.
+//! real text field (`tsf`), `score` / `report` the runs, or run the mixed
+//! Japanese / English input bench (`mixed`).
 
 mod harness;
-mod romaji;
+mod mixed;
 mod score;
 mod set;
 #[cfg(windows)]
@@ -102,6 +103,10 @@ enum Cmd {
         /// The directory holding one directory per run (rows.jsonl, meta.json).
         runs: PathBuf,
     },
+    Mixed {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// The IME's order of an engine bench run's candidates (neo-ime's
     /// `*__beam.full.jsonl`: reading, context, candidates, candidate_scores,
     /// references) with each reading lexicon given and with none: EM1 of
@@ -124,10 +129,12 @@ fn main() -> Result<()> {
         Cmd::Keys { reading } => {
             println!(
                 "{}",
-                romaji::keys(&reading).map_err(|c| anyhow::anyhow!("cannot type {c:?}"))?
+                setsuna_core::char_forms::keys(&reading)
+                    .map_err(|c| anyhow::anyhow!("cannot type {c:?}"))?
             );
         }
         Cmd::Check { sets, analyze } => check(&sets, analyze)?,
+        Cmd::Mixed { args } => mixed::main(args)?,
         Cmd::Harness {
             sets,
             out,
@@ -474,7 +481,7 @@ fn check(sets: &std::path::Path, analyze: bool) -> Result<()> {
             println!("{}: duplicate id", r.id);
             bad += 1;
         }
-        if let Err(c) = romaji::keys(&r.reading) {
+        if let Err(c) = setsuna_core::char_forms::keys(&r.reading) {
             println!("{}: cannot type {c:?} in {}", r.id, r.reading);
             bad += 1;
         }

@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 
 use crate::char_forms::annotation;
+pub use crate::char_forms::InputMode;
 use crate::config::Config;
 use crate::engine_bridge::{Action, EngineBridge, KeyKind, KeyOutcome};
 use crate::engine_client::EngineClient;
@@ -141,6 +142,7 @@ pub struct Session {
     bridge: EngineBridge,
     symbols: BTreeMap<String, String>,
     on_off: keys::OnOffKeys,
+    translate_keys: keys::TranslateKeys,
     /// Off: every key but the on / off keys goes to the app.
     enabled: bool,
     view: View,
@@ -150,6 +152,14 @@ fn on_off_keys(cfg: &Config) -> keys::OnOffKeys {
     let (keys, bad) = keys::OnOffKeys::from_config(&cfg.frontend);
     if !bad.is_empty() {
         crate::diagnostics::log(format!("unknown on/off keys ignored: {bad:?}"));
+    }
+    keys
+}
+
+fn translate_keys(cfg: &Config) -> keys::TranslateKeys {
+    let (keys, bad) = keys::TranslateKeys::from_config(&cfg.frontend);
+    if !bad.is_empty() {
+        crate::diagnostics::log(format!("unknown translate keys ignored: {bad:?}"));
     }
     keys
 }
@@ -172,12 +182,13 @@ impl Session {
         bridge.set_saves_settings(true);
         bridge.use_user_dictionary_file();
         bridge.open_predictor(&cfg.frontend);
-        bridge.set_candidate_paging(crate::config::PAGE_SIZE, true);
+        bridge.set_candidate_paging(cfg.ui.candidate_window.page(), true);
         bridge.set_live_conversion(live_conversion(cfg));
         Self {
             bridge,
             symbols: cfg.frontend.symbols.clone(),
             on_off: on_off_keys(cfg),
+            translate_keys: translate_keys(cfg),
             enabled: true,
             view: View::default(),
         }
@@ -190,8 +201,8 @@ impl Session {
     }
 
     /// `configure`, converting through `client` from now on when given (the
-    /// last one's daemon exited): a new bridge, without the reranker and
-    /// rewriter of the old one, as on Windows.
+    /// last one's daemon exited): a new bridge, without the rewriter of the
+    /// old one, as on Windows.
     pub fn configure_with(&mut self, cfg: &Config, client: Option<Box<dyn EngineClient>>) {
         crate::diagnostics::set_log_typed_text(cfg.diagnostics.log_typed_text);
         match client {
@@ -206,10 +217,11 @@ impl Session {
         self.bridge.use_user_dictionary_file();
         self.bridge.open_predictor(&cfg.frontend);
         self.bridge
-            .set_candidate_paging(crate::config::PAGE_SIZE, true);
+            .set_candidate_paging(cfg.ui.candidate_window.page(), true);
         self.bridge.set_live_conversion(live_conversion(cfg));
         self.symbols = cfg.frontend.symbols.clone();
         self.on_off = on_off_keys(cfg);
+        self.translate_keys = translate_keys(cfg);
         self.view = View::default();
     }
 
@@ -238,8 +250,26 @@ impl Session {
         self.enabled = on;
     }
 
+    pub fn input_mode(&self) -> InputMode {
+        self.bridge.input_mode()
+    }
+
+    /// Switch the input mode (`Hiragana`, `Katakana`, `HalfKatakana`,
+    /// `FullAlnum`, `HalfAlnum`), preserving and re-rendering any uncommitted
+    /// buffer in-place.
+    pub fn set_input_mode(&mut self, mode: InputMode) {
+        self.view.commits.clear();
+        self.enabled = true;
+        let actions = self.bridge.set_input_mode(mode);
+        self.apply(actions);
+    }
+
     pub fn has_client(&self) -> bool {
         self.bridge.has_client()
+    }
+
+    pub fn has_translator(&self) -> bool {
+        self.bridge.has_translator()
     }
 
     pub fn has_rewriter(&self) -> bool {
@@ -293,7 +323,7 @@ impl Session {
     }
 
     pub fn page_size(&self) -> usize {
-        crate::config::PAGE_SIZE
+        self.bridge.page_size()
     }
 
     /// Handle a key press in a normal field whose text cannot be read;
@@ -334,6 +364,9 @@ impl Session {
         if !self.enabled {
             return false;
         }
+        if self.bridge.is_active() && self.translate_keys.matches(key) {
+            return self.translate_async();
+        }
         let kind = keys::classify(key, &self.symbols);
         if let Some(kind) = &kind {
             if !self.bridge.is_active() && self.bridge.would_consume(kind) {
@@ -347,6 +380,7 @@ impl Session {
                 self.bridge.set_app_context(before_caret);
             }
         }
+        let clear_translate = self.bridge.cancel_translate();
         let outcome = match kind {
             Some(kind) => self.dispatch(kind),
             None => KeyOutcome {
@@ -355,14 +389,21 @@ impl Session {
             },
         };
         if !outcome.consumed {
+            if let Some(a) = clear_translate {
+                self.apply(vec![a]);
+            }
             if !self.bridge.is_active() && keys::breaks_context(key) {
                 self.bridge.forget_context();
             }
             return false;
         }
+        if let Some(a) = clear_translate {
+            self.apply(vec![a]);
+        }
         self.apply(outcome.actions);
         // the conversion the key asked for, drawn with it when in at once
-        let settled = self.bridge.settle_live(crate::engine_bridge::LIVE_SETTLE);
+        let wait = self.bridge.live_settle();
+        let settled = self.bridge.settle_live(wait);
         self.apply(settled);
         true
     }
@@ -393,6 +434,7 @@ impl Session {
             KeyKind::ShiftTab => b.handle_tab(true),
             KeyKind::ShiftSpace => b.handle_shift_space(),
             KeyKind::ConvertTo(form) => b.handle_convert_to(form),
+            KeyKind::SwitchMode(switch) => b.handle_switch_mode(switch),
             KeyKind::Comma => b.handle_punctuation("、"),
             KeyKind::Period => b.handle_punctuation("。"),
             KeyKind::Exclaim => b.handle_punctuation("！"),
@@ -412,9 +454,31 @@ impl Session {
         changed
     }
 
+    /// Translate the current composition to English, starting asynchronously
+    /// when the engine client supports it (showing `英訳中…` until
+    /// [`Self::apply_async_result`]) and falling back to synchronous
+    /// translation otherwise.
+    pub fn translate_async(&mut self) -> bool {
+        self.view.commits.clear();
+        let outcome = self.bridge.handle_translate_async();
+        self.apply(outcome.actions);
+        outcome.consumed
+    }
+
+    /// Translate the current composition to English synchronously.
+    pub fn translate(&mut self) -> bool {
+        self.view.commits.clear();
+        let outcome = self.bridge.handle_translate();
+        self.apply(outcome.actions);
+        outcome.consumed
+    }
+
     /// Pick candidate `index` of the open list (a click in the panel).
     pub fn select(&mut self, index: usize) -> bool {
         self.view.commits.clear();
+        if let Some(a) = self.bridge.cancel_translate() {
+            self.apply(vec![a]);
+        }
         let outcome = self.bridge.handle_select(index);
         self.apply(outcome.actions);
         outcome.consumed
@@ -425,6 +489,9 @@ impl Session {
     /// moves to the next (committing after the last), matching digit keys.
     pub fn pick(&mut self, index: usize) -> bool {
         self.view.commits.clear();
+        if let Some(a) = self.bridge.cancel_translate() {
+            self.apply(vec![a]);
+        }
         let outcome = self.bridge.handle_pick(index);
         self.apply(outcome.actions);
         outcome.consumed
@@ -477,7 +544,7 @@ impl Session {
         // at most a page of the conversion, so the panel never grows past it
         self.view.suggestions = suggestions
             .iter()
-            .take(crate::config::PAGE_SIZE)
+            .take(self.bridge.page_size())
             .cloned()
             .collect();
         self.view.suggestion_comments = self
@@ -512,6 +579,9 @@ mod tests {
         last: Rc<RefCell<Option<(u64, String, String)>>>,
         /// `wait_latest` sees an answer in (else it cannot wait).
         waits: Rc<std::cell::Cell<bool>>,
+        translations: Rc<RefCell<BTreeMap<String, String>>>,
+        pending_translation: Rc<RefCell<Option<(u64, String)>>>,
+        ready_translation: Rc<RefCell<Option<(u64, Option<String>)>>>,
     }
 
     impl Echo {
@@ -523,6 +593,12 @@ mod tests {
         }
         fn context(&self) -> String {
             self.last.borrow().as_ref().map(|l| l.1.clone()).unwrap()
+        }
+        fn deliver_translation(&self) {
+            if let Some((id, text)) = self.pending_translation.borrow_mut().take() {
+                let out = self.translations.borrow().get(&text).cloned();
+                *self.ready_translation.borrow_mut() = Some((id, out));
+            }
         }
     }
 
@@ -550,6 +626,19 @@ mod tests {
         }
         fn is_ready(&self) -> bool {
             true
+        }
+        fn has_translator(&self) -> bool {
+            !self.translations.borrow().is_empty()
+        }
+        fn start_translate(&self, req_id: u64, text: &str) -> bool {
+            if self.translations.borrow().is_empty() {
+                return false;
+            }
+            *self.pending_translation.borrow_mut() = Some((req_id, text.to_string()));
+            true
+        }
+        fn take_translation(&self) -> Option<(u64, Option<String>)> {
+            self.ready_translation.borrow_mut().take()
         }
     }
 
@@ -994,5 +1083,197 @@ mod tests {
         assert!(!type_in(&mut s, " ", Field::Direct, None));
         type_str(&mut s, "desuyo");
         assert_eq!(echo.context(), "");
+    }
+
+    #[test]
+    fn f11_and_async_translate_update_the_view_and_typing_cancels_in_flight() {
+        // rittoku: Rittoku の既定は英訳のキーが空なので、元の既定（F11）を入れて試す
+        let (mut s, echo) = session_with(|c| c.frontend.translate_keys = vec!["F11".into()]);
+        echo.translations
+            .borrow_mut()
+            .insert("今日は".into(), "Today".into());
+        assert!(s.has_translator());
+        // nothing composed: F11 is not consumed
+        assert!(!press(&mut s, keys::F11, 0));
+
+        type_str(&mut s, "kyouha");
+        echo.answer("きょうは", &["今日は"]);
+        assert!(s.apply_async_result());
+
+        // F11 starts async translation and shows status
+        assert!(press(&mut s, keys::F11, 0));
+        assert_eq!(s.view().status, "英訳中…");
+        assert_eq!(s.view().preedit, vec!["今日は"]);
+
+        // delivery swaps preedit to English and clears status
+        echo.deliver_translation();
+        assert!(s.apply_async_result());
+        assert_eq!(s.view().preedit, vec!["Today"]);
+        assert_eq!(s.view().form, Some(("英訳", "F11")));
+        assert!(s.view().status.is_empty());
+
+        // Backspace returns to the converted Japanese preedit without deleting
+        assert!(press(&mut s, 0xff08, 0));
+        assert_eq!(s.view().preedit, vec!["今日は"]);
+        assert!(s.view().form.is_none());
+
+        // Typing while a translation is in flight cancels it and clears status
+        assert!(s.translate_async());
+        assert_eq!(s.view().status, "英訳中…");
+        type_str(&mut s, "a");
+        assert!(s.view().status.is_empty());
+        echo.deliver_translation();
+        assert!(!s.apply_async_result());
+        assert_ne!(s.view().preedit, vec!["Today"]);
+    }
+
+    #[test]
+    fn session_implicitly_commits_active_conversion_on_next_printable_key() {
+        let (mut s, echo) = session();
+        type_str(&mut s, "kisha");
+        echo.answer("きしゃ", &["記者", "汽車"]);
+        s.apply_async_result();
+        assert!(press(&mut s, SPACE, 0));
+        assert!(press(&mut s, DOWN, 0));
+        assert_eq!(s.view().preedit, vec!["汽車"]);
+        // Next letter commits "汽車" and immediately begins the new buffer with "n"
+        assert!(press(&mut s, 'n' as u32, 0));
+        assert_eq!(s.view().commits, vec!["汽車"]);
+        assert_eq!(s.view().preedit, vec!["n"]);
+        assert!(s.view().candidates.is_empty());
+        assert!(press(&mut s, 'i' as u32, 0));
+        assert_eq!(s.view().preedit, vec!["に"]);
+
+        // F7 form display: digits also implicitly commit the form and start typing
+        assert!(press(&mut s, 0xffc4, 0)); // F7
+        assert_eq!(s.view().preedit, vec!["ニ"]);
+        assert!(press(&mut s, '2' as u32, 0));
+        assert_eq!(s.view().commits, vec!["ニ"]);
+        assert_eq!(s.view().preedit, vec!["2"]);
+    }
+
+    #[test]
+    fn session_preserves_uncommitted_buffer_across_mode_switches() {
+        let (mut s, echo) = session();
+        type_str(&mut s, "kishak");
+        assert_eq!(s.view().preedit, vec!["きしゃk"]);
+
+        // Mode-switch key (Katakana 0xff26) transforms buffer without committing
+        assert!(press(&mut s, 0xff26, 0));
+        assert_eq!(s.input_mode(), InputMode::Katakana);
+        assert!(s.view().commits.is_empty());
+        assert_eq!(s.view().preedit, vec!["キシャk"]);
+
+        // Muhenkan (0xff22) cycles Katakana -> HalfKatakana -> Hiragana
+        assert!(press(&mut s, 0xff22, 0));
+        assert_eq!(s.input_mode(), InputMode::HalfKatakana);
+        assert_eq!(s.view().preedit, vec!["ｷｼｬk"]);
+
+        // Programmatic Session::set_input_mode to FullAlnum and HalfAlnum
+        s.set_input_mode(InputMode::FullAlnum);
+        assert!(s.view().commits.is_empty());
+        assert_eq!(s.view().preedit, vec!["ｋｉｓｈａｋ"]);
+
+        s.set_input_mode(InputMode::HalfAlnum);
+        assert_eq!(s.view().preedit, vec!["kishak"]);
+
+        // Back to Hiragana, complete syllable, open candidates, and switch mode while converting
+        s.set_input_mode(InputMode::Hiragana);
+        assert_eq!(s.view().preedit, vec!["きしゃk"]);
+        type_str(&mut s, "u");
+        echo.answer("きしゃく", &["貴爵", "希釈"]);
+        s.apply_async_result();
+        assert!(press(&mut s, SPACE, 0));
+        assert!(!s.view().candidates.is_empty());
+
+        s.set_input_mode(InputMode::Katakana);
+        assert!(s.view().commits.is_empty());
+        assert!(s.view().candidates.is_empty());
+        assert_eq!(s.view().preedit, vec!["キシャク"]);
+        assert!(press(&mut s, RETURN, 0));
+        assert_eq!(s.view().commits, vec!["キシャク"]);
+    }
+
+    #[test]
+    fn session_auto_ascii_handles_urls_paths_and_cli_flags_from_empty_buffer() {
+        let (mut s, _) = session_with(|c| {
+            c.frontend.mixed_model =
+                Some(concat!(env!("CARGO_MANIFEST_DIR"), "/data/mixed").into());
+            // rittoku: 元の既定（入）を明示する（一度、Rittoku の既定を切にしていた）
+            c.frontend.auto_ascii = true;
+        });
+        for sample in [
+            "https://example.com/sakura/neko",
+            "./crates/ime-core/src/lib.rs",
+            "--manifest-path",
+        ] {
+            type_str(&mut s, sample);
+            assert_eq!(s.view().preedit, vec![sample], "{sample}");
+            assert!(press(&mut s, RETURN, 0));
+            assert_eq!(s.view().commits, vec![sample], "{sample}");
+        }
+    }
+
+    #[test]
+    fn session_same_mode_switch_keeps_mixed_english() {
+        let (mut s, _) = session_with(|c| {
+            c.frontend.mixed_model =
+                Some(concat!(env!("CARGO_MANIFEST_DIR"), "/data/mixed").into());
+        });
+        type_str(&mut s, "Tokyoni");
+        assert_eq!(s.view().preedit, vec!["Tokyoに"]);
+        assert!(press(&mut s, 0xff25, 0));
+        assert_eq!(s.input_mode(), InputMode::Hiragana);
+        assert!(s.view().commits.is_empty());
+        assert_eq!(s.view().preedit, vec!["Tokyoに"]);
+    }
+
+    #[test]
+    fn session_mode_round_trips_keep_mixed_english() {
+        let (mut s, _) = session_with(|c| {
+            c.frontend.mixed_model =
+                Some(concat!(env!("CARGO_MANIFEST_DIR"), "/data/mixed").into());
+        });
+        type_str(&mut s, "Tokyoni");
+        assert!(press(&mut s, 0xff26, 0));
+        assert_eq!(s.view().preedit, vec!["Tokyoニ"]);
+        assert!(press(&mut s, 0xff25, 0));
+        assert_eq!(s.view().preedit, vec!["Tokyoに"]);
+        assert!(press(&mut s, 0xff30, 0));
+        assert_eq!(s.view().preedit, vec!["Tokyoni"]);
+        assert!(press(&mut s, 0xff30, 0));
+        assert_eq!(s.view().preedit, vec!["Tokyoに"]);
+        assert!(press(&mut s, RETURN, 0));
+        assert_eq!(s.view().commits, vec!["Tokyoに"]);
+
+        type_str(&mut s, "GitHubno");
+        assert!(press(&mut s, 0xff26, 0));
+        assert_eq!(s.view().preedit, vec!["GitHubノ"]);
+        assert!(press(&mut s, 0xff22, 0));
+        assert_eq!(s.view().preedit, vec!["GitHubﾉ"]);
+        assert!(press(&mut s, 0xff22, 0));
+        assert_eq!(s.view().preedit, vec!["GitHubの"]);
+
+        let (mut s, _) = session_with(|c| {
+            c.frontend.mixed_model =
+                Some(concat!(env!("CARGO_MANIFEST_DIR"), "/data/mixed").into());
+        });
+        assert!(press(&mut s, 0xff26, 0));
+        type_str(&mut s, "kyanpu");
+        assert_eq!(s.view().preedit, vec!["キャンプ"]);
+    }
+
+    #[test]
+    fn session_slash_at_start_stays_nakaguro() {
+        for mixed in [false, true] {
+            let (mut s, _) = session_with(|c| {
+                if mixed {
+                    c.frontend.mixed_model =
+                        Some(concat!(env!("CARGO_MANIFEST_DIR"), "/data/mixed").into());
+                }
+            });
+            type_str(&mut s, "/neko");
+            assert_eq!(s.view().preedit, vec!["・ねこ"], "mixed={mixed}");
+        }
     }
 }

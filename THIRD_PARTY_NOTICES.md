@@ -48,7 +48,7 @@ SOFTWARE.
 
 ## 元の setsuna-ime の THIRD_PARTY_NOTICES（写し）
 
-元の setsuna-ime の main `11365a6`（2026-12-03）の THIRD_PARTY_NOTICES.md の写し（見出しの深さだけ替えた）。
+元の setsuna-ime の main `ed20e2d`（2026-12-10）の THIRD_PARTY_NOTICES.md の写し（見出しの深さだけ替えた。11365a6 からの違いは、vibrato-packed の置き場が vendor/ から crates/ へ移ったのと、Android の Material Icons の節）。
 
 ## karukan-tsf
 
@@ -317,11 +317,18 @@ authorization of the copyright holder.
 
 ### vibrato
 
-`vendor/vibrato-packed` is vibrato 0.5.3 (<https://github.com/daac-tools/vibrato>),
-dual licensed under MIT or Apache-2.0, with changes to its dictionary layout
-listed in `vendor/vibrato-packed/VENDORED.md`. Its license texts are
-`vendor/vibrato-packed/LICENSE-MIT` (Copyright (c) 2022 legalforce-research)
-and `vendor/vibrato-packed/LICENSE-APACHE`.
+`crates/vibrato-packed` is vibrato 0.5.3 (<https://github.com/daac-tools/vibrato>),
+dual licensed under MIT or Apache-2.0, with changes listed in
+`crates/vibrato-packed/VENDORED.md`. Its license texts are
+`crates/vibrato-packed/LICENSE-MIT` (Copyright (c) 2022 legalforce-research)
+and `crates/vibrato-packed/LICENSE-APACHE`.
+
+### Material Icons
+
+The Android app's toolbar and key vector icons
+(`crates/android/app/src/main/res/drawable/ic_*.xml`) use Google Material Icons
+(<https://fonts.google.com/icons>), licensed under the Apache License, Version
+2.0 (see `crates/vibrato-packed/LICENSE-APACHE`).
 
 ### ChatGPT logo
 

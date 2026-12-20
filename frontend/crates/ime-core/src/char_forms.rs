@@ -8,6 +8,71 @@
 
 use crate::kana_candidates::to_katakana;
 
+/// Persistent input / conversion mode of an IME session or engine bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputMode {
+    #[default]
+    Hiragana,
+    Katakana,
+    HalfKatakana,
+    FullAlnum,
+    HalfAlnum,
+}
+
+impl InputMode {
+    pub fn is_alnum(self) -> bool {
+        matches!(self, Self::FullAlnum | Self::HalfAlnum)
+    }
+
+    pub fn is_kana(self) -> bool {
+        !self.is_alnum()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hiragana => "ひらがな",
+            Self::Katakana => "全角カタカナ",
+            Self::HalfKatakana => "半角カタカナ",
+            Self::FullAlnum => "全角英数",
+            Self::HalfAlnum => "半角英数",
+        }
+    }
+
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Self::Hiragana => "あ",
+            Self::Katakana => "カ",
+            Self::HalfKatakana => "ｶ",
+            Self::FullAlnum => "Ａ",
+            Self::HalfAlnum => "A",
+        }
+    }
+
+    pub fn toggle_kana(self) -> Self {
+        match self {
+            Self::Hiragana => Self::Katakana,
+            Self::Katakana => Self::Hiragana,
+            _ => Self::Hiragana,
+        }
+    }
+
+    pub fn cycle_kana(self) -> Self {
+        match self {
+            Self::Hiragana => Self::Katakana,
+            Self::Katakana => Self::HalfKatakana,
+            Self::HalfKatakana | Self::FullAlnum | Self::HalfAlnum => Self::Hiragana,
+        }
+    }
+
+    pub fn toggle_alnum(self) -> Self {
+        match self {
+            Self::HalfAlnum => Self::Hiragana,
+            _ => Self::HalfAlnum,
+        }
+    }
+}
+
 /// A form F6–F10 convert the composition to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Form {
@@ -16,6 +81,7 @@ pub enum Form {
     HalfKatakana,
     FullAlnum,
     HalfAlnum,
+    English,
 }
 
 impl Form {
@@ -27,6 +93,7 @@ impl Form {
             Form::HalfKatakana => ("半角カタカナ", "F8"),
             Form::FullAlnum => ("全角英数", "F9"),
             Form::HalfAlnum => ("半角英数", "F10"),
+            Form::English => ("英訳", "F11"),
         }
     }
 
@@ -47,6 +114,7 @@ pub fn convert(form: Form, reading: &str, romaji: &str, case: usize) -> String {
         Form::HalfKatakana => to_half_katakana(&to_katakana(reading)),
         Form::FullAlnum => to_full_ascii(&with_case(romaji, case)),
         Form::HalfAlnum => with_case(romaji, case),
+        Form::English => reading.to_string(),
     }
 }
 
@@ -77,7 +145,7 @@ pub fn to_full_ascii(s: &str) -> String {
 }
 
 /// Full-width ASCII and the kana punctuation as the ASCII typed for them.
-fn to_half_ascii(c: char) -> Option<char> {
+pub(crate) fn to_half_ascii(c: char) -> Option<char> {
     Some(match c {
         '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xff01 + 0x21)?,
         '\u{3000}' => ' ',
@@ -97,34 +165,61 @@ fn to_half_ascii(c: char) -> Option<char> {
 /// is spelled back from the romaji table (longest kana match first), the
 /// kana punctuation goes back to its key.
 pub fn romaji_of(text: &str) -> String {
+    spelled(text, Spelling::Written).unwrap_or_default()
+}
+
+pub fn keys(reading: &str) -> Result<String, char> {
+    spelled(reading, Spelling::Typed)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Spelling {
+    Written,
+    Typed,
+}
+
+fn spelled(text: &str, how: Spelling) -> Result<String, char> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::new();
     let mut i = 0;
     while i < chars.len() {
         // small っ: double the next consonant
-        if chars[i] == 'っ' && i + 1 < chars.len() {
-            if let Some((r, _)) = spell(&chars[i + 1..]) {
-                if let Some(c) = r.chars().next().filter(|c| !"aiueon".contains(*c)) {
-                    out.push(c);
-                    i += 1;
-                    continue;
-                }
-            }
+        if let Some(c) = doubled(&chars[i..]) {
+            out.push(c);
+            i += 1;
+            continue;
         }
         if let Some((r, n)) = spell(&chars[i..]) {
-            out.push_str(r);
+            let rest = &chars[i + n..];
+            let after = doubled(rest).or_else(|| spell(rest)?.0.chars().next());
+            out.push_str(match (how, chars[i]) {
+                (Spelling::Typed, 'ん') if after.is_some_and(|c| !"aiueoyn".contains(c)) => "n",
+                (Spelling::Typed, 'っ') => "xtu",
+                _ => r,
+            });
             i += n;
             continue;
         }
         let c = chars[i];
-        if let Some(h) = to_half_ascii(c) {
-            out.push(h);
-        } else {
-            out.push(c);
+        match (how, to_half_ascii(c)) {
+            (Spelling::Written, h) => out.push(h.unwrap_or(c)),
+            (Spelling::Typed, Some(h)) if h.is_ascii_graphic() => out.push(h),
+            (Spelling::Typed, _) => return Err(c),
         }
         i += 1;
     }
-    out
+    Ok(out)
+}
+
+fn doubled(chars: &[char]) -> Option<char> {
+    match chars {
+        ['っ', rest @ ..] if !rest.starts_with(&['っ']) => spell(rest)?
+            .0
+            .chars()
+            .next()
+            .filter(|c| !"aiueon".contains(*c)),
+        _ => None,
+    }
 }
 
 /// The romaji of the longest kana prefix of `chars` (2 chars for yōon), and
@@ -157,6 +252,10 @@ const KANA_ROMAJI: &[(&str, &str)] = &[
     ("pya", "ぴゃ"), ("pyu", "ぴゅ"), ("pyo", "ぴょ"),
     ("mya", "みゃ"), ("myu", "みゅ"), ("myo", "みょ"),
     ("rya", "りゃ"), ("ryu", "りゅ"), ("ryo", "りょ"),
+    ("dya", "ぢゃ"), ("dyu", "ぢゅ"), ("dyo", "ぢょ"),
+    ("qwa", "くぁ"), ("qwi", "くぃ"), ("qwu", "くぅ"), ("qwe", "くぇ"), ("qwo", "くぉ"),
+    ("gwa", "ぐぁ"), ("gwi", "ぐぃ"), ("gwu", "ぐぅ"), ("gwe", "ぐぇ"), ("gwo", "ぐぉ"),
+    ("twu", "とぅ"), ("dwu", "どぅ"), ("ye", "いぇ"),
     ("thi", "てぃ"), ("dhi", "でぃ"), ("fa", "ふぁ"), ("fi", "ふぃ"),
     ("fe", "ふぇ"), ("fo", "ふぉ"), ("wi", "うぃ"), ("we", "うぇ"),
     ("va", "ゔぁ"), ("vi", "ゔぃ"), ("ve", "ゔぇ"), ("vo", "ゔぉ"),
@@ -305,6 +404,79 @@ mod tests {
         assert_eq!(romaji_of("abc"), "abc");
         assert_eq!(romaji_of("らーめん、"), "ra-menn,");
         assert_eq!(romaji_of("ちょっと"), "chotto");
+    }
+
+    #[test]
+    fn keys_are_as_a_person_types_them() {
+        assert_eq!(
+            keys("きょうはいちにちあめだったね。").unwrap(),
+            "kyouhaichinichiamedattane."
+        );
+        assert_eq!(keys("しんかんせん").unwrap(), "shinkansenn");
+        assert_eq!(keys("こんや").unwrap(), "konnya");
+        assert_eq!(keys("ほんの").unwrap(), "honnno");
+        assert_eq!(keys("いっちょう").unwrap(), "icchou");
+        assert_eq!(keys("ふぁいる").unwrap(), "fairu");
+        assert_eq!(keys("ぱーてぃー").unwrap(), "pa-thi-");
+        assert_eq!(keys("2026ねん11がつ").unwrap(), "2026nenn11gatsu");
+        assert_eq!(keys("あっ！").unwrap(), "axtu!");
+        assert_eq!(keys("「はい」、どうぞ").unwrap(), "[hai],douzo");
+        assert_eq!(keys("くぉーたー").unwrap(), "qwo-ta-");
+        assert_eq!(keys("カタカナ"), Err('カ'));
+        assert_eq!(keys("かな 漢字"), Err(' '));
+        assert_eq!(romaji_of("しんかんせん"), "shinnkannsenn");
+        assert_eq!(romaji_of("あっ！"), "axtsu!");
+        assert_eq!(romaji_of("カタカナ"), "カタカナ");
+    }
+
+    fn typed(keys: &str) -> String {
+        let mut c = crate::composing_text::ComposingText::new();
+        for k in keys.chars() {
+            c.input_char(k);
+        }
+        c.commit()
+    }
+
+    #[test]
+    fn spelled_kana_types_back_as_the_kana() {
+        let mut readings = Vec::new();
+        for (_, k) in KANA_ROMAJI {
+            for around in [
+                "{}",
+                "ん{}",
+                "っ{}",
+                "んっ{}",
+                "っん{}",
+                "んん{}",
+                "っっ{}",
+                "{}ん",
+                "{}っ",
+                "{}ー",
+                "{}ん{}",
+                "{}っ{}",
+                "{}んっ{}",
+                "{}{}",
+            ] {
+                readings.push(around.replace("{}", k));
+            }
+        }
+        let mut wrong = Vec::new();
+        for r in &readings {
+            let k = keys(r).unwrap();
+            for spelling in [romaji_of(r), k] {
+                let got = typed(&spelling);
+                if got != *r {
+                    wrong.push(format!("{r} as {spelling} types {got}"));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of {}: {:?}",
+            wrong.len(),
+            readings.len(),
+            &wrong[..wrong.len().min(40)]
+        );
     }
 
     #[test]

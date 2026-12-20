@@ -62,6 +62,10 @@ struct DaemonRequest<'a> {
     /// 六徳 IME：試しの窓の中からの頼み（`config::trial`。エンジンは作者の学習・断りに何も残さない）
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     trial: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    translate: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pretranslate: Option<&'a str>,
 }
 
 /// オリジナルIME：いまのアプリの名前と窓の題名を置く（題名は200字まで）
@@ -81,7 +85,7 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct DaemonResponse {
     #[serde(default)]
     id: u64,
@@ -108,6 +112,8 @@ struct DaemonResponse {
     #[serde(default)]
     analyses: Option<Vec<Vec<Word>>>,
     #[serde(default)]
+    translation: Option<String>,
+    #[serde(default)]
     error: Option<String>,
 }
 
@@ -119,9 +125,18 @@ struct Pending {
     continue_beam: u32,
     /// The texts of an analysis; empty for a conversion.
     analyze: Vec<AnalyzeRequest>,
+    translate: Option<String>,
+    ahead: bool,
+    async_translate: bool,
     dispatched_at: Instant,
     /// 六徳 IME：確定の知らせ。あれば変換の頼みでなく知らせの1行を送り、答えは捨てる
     notice: Option<crate::engine_client::AppNotice>,
+}
+
+#[derive(Default)]
+struct Answer {
+    words: Option<Vec<Vec<Word>>>,
+    translation: Option<String>,
 }
 
 /// A request the writer has sent and is awaiting a response for.
@@ -134,6 +149,7 @@ struct InFlight {
     analyze: bool,
     /// 六徳 IME：確定の知らせ（答えはどこへも渡さない）
     notice: bool,
+    async_translate: bool,
 }
 
 #[derive(Default)]
@@ -156,9 +172,12 @@ struct Shared {
     alive: AtomicBool,
     /// The engine was started with an analyzer.
     has_analyzer: bool,
+    has_translator: bool,
     /// The last analysis answered: its id and words (none on an error).
-    analyzed: Mutex<Option<(u64, Option<Vec<Vec<Word>>>)>>,
+    analyzed: Mutex<Option<(u64, Answer)>>,
     analyzed_cv: Condvar,
+    /// The last async translation answered: its id and text (none on error).
+    translation: Mutex<Option<(u64, Option<String>)>>,
     next_analysis: AtomicU64,
     next_notice: AtomicU64,
     /// Requests answered with no result (an error, a line that did not
@@ -176,8 +195,10 @@ impl Shared {
             ready: AtomicBool::new(false),
             alive: AtomicBool::new(true),
             has_analyzer: analyzer_of(cfg).is_some(),
+            has_translator: translator_of(cfg).is_some(),
             analyzed: Mutex::new(None),
             analyzed_cv: Condvar::new(),
+            translation: Mutex::new(None),
             next_analysis: AtomicU64::new(ANALYZE_IDS),
             next_notice: AtomicU64::new(NOTICE_IDS),
             unanswered: AtomicU64::new(0),
@@ -233,22 +254,99 @@ impl Shared {
     /// Queue an analysis of `texts` before any conversion and wait for it,
     /// at most `timeout`.
     fn analyze(&self, texts: &[AnalyzeRequest], timeout: Duration) -> Option<Vec<Vec<Word>>> {
-        if !self.has_analyzer
-            || texts.is_empty()
+        if !self.has_analyzer || texts.is_empty() {
+            return None;
+        }
+        let answer = self.side_request(texts.to_vec(), None, timeout)?;
+        answer.words.filter(|w| w.len() == texts.len())
+    }
+
+    fn translate(&self, text: &str, timeout: Duration) -> Option<String> {
+        if !self.has_translator || text.trim().is_empty() {
+            return None;
+        }
+        let answer = self.side_request(Vec::new(), Some(text.to_string()), timeout)?;
+        answer.translation.filter(|t| !t.is_empty())
+    }
+
+    fn pretranslate(&self, text: &str) {
+        if !self.has_translator
+            || text.trim().is_empty()
             || !self.ready.load(Ordering::SeqCst)
             || !self.alive.load(Ordering::SeqCst)
         {
+            return;
+        }
+        let mut st = lock(&self.state);
+        if st.analysis.is_some() {
+            return;
+        }
+        st.analysis = Some(Pending {
+            req_id: self.next_analysis.fetch_add(1, Ordering::SeqCst),
+            context: String::new(),
+            reading: String::new(),
+            continue_beam: 0,
+            analyze: Vec::new(),
+            translate: Some(text.to_string()),
+            ahead: true,
+            async_translate: false,
+            dispatched_at: Instant::now(),
+            notice: None,
+        });
+        drop(st);
+        self.cv.notify_all();
+    }
+
+    fn start_translate(&self, req_id: u64, text: &str) -> bool {
+        if !self.has_translator
+            || text.trim().is_empty()
+            || !self.ready.load(Ordering::SeqCst)
+            || !self.alive.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        lock(&self.state).analysis = Some(Pending {
+            req_id,
+            context: String::new(),
+            reading: String::new(),
+            continue_beam: 0,
+            analyze: Vec::new(),
+            translate: Some(text.to_string()),
+            ahead: false,
+            async_translate: true,
+            dispatched_at: Instant::now(),
+            notice: None,
+        });
+        self.cv.notify_all();
+        true
+    }
+
+    fn take_translation(&self) -> Option<(u64, Option<String>)> {
+        lock(&self.translation).take()
+    }
+
+    fn side_request(
+        &self,
+        analyze: Vec<AnalyzeRequest>,
+        translate: Option<String>,
+        timeout: Duration,
+    ) -> Option<Answer> {
+        if !self.ready.load(Ordering::SeqCst) || !self.alive.load(Ordering::SeqCst) {
             return None;
         }
         let id = self.next_analysis.fetch_add(1, Ordering::SeqCst);
         let deadline = Instant::now() + timeout;
+        let texts = analyze.len();
         lock(&self.state).analysis = Some(Pending {
             notice: None,
             req_id: id,
             context: String::new(),
             reading: String::new(),
             continue_beam: 0,
-            analyze: texts.to_vec(),
+            analyze,
+            translate,
+            ahead: false,
+            async_translate: false,
             dispatched_at: Instant::now(),
         });
         self.cv.notify_all();
@@ -256,19 +354,19 @@ impl Shared {
         loop {
             if let Some((answered, _)) = slot.as_ref() {
                 if *answered == id {
-                    let words = slot.take().and_then(|(_, w)| w);
+                    let answer = slot.take().map(|(_, a)| a).unwrap_or_default();
                     crate::diagnostics::log(format!(
-                        "analysis id={id} texts={} words={:?} in {:.1} ms",
-                        texts.len(),
-                        words
+                        "analysis id={id} texts={texts} words={:?} translated={} in {:.1} ms",
+                        answer
+                            .words
                             .as_ref()
                             .map(|w| w.iter().map(Vec::len).sum::<usize>()),
+                        answer.translation.is_some(),
                         (timeout - deadline.saturating_duration_since(Instant::now()))
                             .as_secs_f64()
                             * 1000.0
                     ));
-                    // a list for each text sent
-                    return words.filter(|w| w.len() == texts.len());
+                    return Some(answer);
                 }
             }
             let now = Instant::now();
@@ -403,6 +501,9 @@ impl EngineClient for ChildDaemonClient {
                 reading: reading.to_string(),
                 continue_beam,
                 analyze: Vec::new(),
+                translate: None,
+                ahead: false,
+                async_translate: false,
                 dispatched_at: Instant::now(),
             });
         }
@@ -423,6 +524,26 @@ impl EngineClient for ChildDaemonClient {
 
     fn notify(&self, notice: &crate::engine_client::AppNotice) {
         self.shared.notice(notice.clone());
+    }
+
+    fn translate(&self, text: &str, timeout: Duration) -> Option<String> {
+        self.shared.translate(text, timeout)
+    }
+
+    fn pretranslate(&self, text: &str) {
+        self.shared.pretranslate(text);
+    }
+
+    fn has_translator(&self) -> bool {
+        self.shared.has_translator
+    }
+
+    fn start_translate(&self, req_id: u64, text: &str) -> bool {
+        self.shared.start_translate(req_id, text)
+    }
+
+    fn take_translation(&self) -> Option<(u64, Option<String>)> {
+        self.shared.take_translation()
     }
 
     fn is_ready(&self) -> bool {
@@ -472,7 +593,8 @@ fn next_request(shared: &Shared) -> Option<Pending> {
         reading: p.reading.clone(),
         context: p.context.nfkc().collect(),
         dispatched_at: p.dispatched_at,
-        analyze: !p.analyze.is_empty(),
+        analyze: (!p.analyze.is_empty() || p.translate.is_some()) && !p.async_translate,
+        async_translate: p.async_translate,
     });
     Some(p)
 }
@@ -506,6 +628,8 @@ fn request_line(shared: &Shared, pending: &Pending) -> Option<String> {
         recheck: pending.req_id != 0 && pending.req_id == recheck_req(),
         reorder: pending.req_id != 0 && pending.req_id == reorder_req(),
         trial: crate::config::trial(),
+        translate: pending.translate.as_deref().filter(|_| !pending.ahead),
+        pretranslate: pending.translate.as_deref().filter(|_| pending.ahead),
     };
     crate::diagnostics::log(format!(
         "writer send req_id={} {}",
@@ -556,7 +680,11 @@ fn reader_pump(shared: &Shared, stdout: ChildStdout, notify: &Notify) {
         &mut reader,
         "reader",
         |_| shared.ready.store(true, Ordering::SeqCst),
-        || unanswered(shared),
+        || {
+            if let Some((resp, inflight)) = unanswered(shared) {
+                deliver(shared, resp, inflight, notify);
+            }
+        },
         |trimmed| {
             if let Some((resp, inflight)) = take_response(shared, trimmed) {
                 deliver(shared, resp, inflight, notify);
@@ -568,15 +696,27 @@ fn reader_pump(shared: &Shared, stdout: ChildStdout, notify: &Notify) {
 /// The request in flight is answered with nothing (a line that does not
 /// parse, or is too long, in its place): it is out of flight, so that the
 /// next one goes, and whoever waits for it stops waiting.
-fn unanswered(shared: &Shared) {
+fn unanswered(shared: &Shared) -> Option<(DaemonResponse, Option<InFlight>)> {
     let inflight = lock(&shared.state).in_flight.take();
     shared.cv.notify_all();
     match inflight {
+        Some(f) if f.async_translate => Some((
+            DaemonResponse {
+                id: f.req_id,
+                error: Some("unanswered".to_string()),
+                ..DaemonResponse::default()
+            },
+            Some(f),
+        )),
         Some(f) if f.analyze => {
-            *lock(&shared.analyzed) = Some((f.req_id, None));
+            *lock(&shared.analyzed) = Some((f.req_id, Answer::default()));
             shared.analyzed_cv.notify_all();
+            None
         }
-        _ => shared.answered_none(),
+        _ => {
+            shared.answered_none();
+            None
+        }
     }
 }
 
@@ -595,8 +735,7 @@ fn take_response(shared: &Shared, line: &str) -> Option<(DaemonResponse, Option<
                 "reader parse failed: {e}; {}",
                 crate::diagnostics::text_field("line", trimmed)
             ));
-            unanswered(shared);
-            return None;
+            return unanswered(shared);
         }
     };
     crate::diagnostics::log(format!(
@@ -628,12 +767,19 @@ fn take_response(shared: &Shared, line: &str) -> Option<(DaemonResponse, Option<
     }
     if inflight.as_ref().is_some_and(|f| f.analyze) {
         // to its caller, not the frontend
-        let words = resp.analyses.filter(|_| resp.error.is_none());
-        *lock(&shared.analyzed) = Some((resp.id, words));
+        let ok = resp.error.is_none();
+        let answer = Answer {
+            words: resp.analyses.filter(|_| ok),
+            translation: resp.translation.filter(|_| ok),
+        };
+        *lock(&shared.analyzed) = Some((resp.id, answer));
         shared.analyzed_cv.notify_all();
         return None;
     }
     if resp.error.is_some() {
+        if inflight.as_ref().is_some_and(|f| f.async_translate) {
+            return Some((resp, inflight));
+        }
         shared.answered_none();
         return None;
     }
@@ -642,6 +788,26 @@ fn take_response(shared: &Shared, line: &str) -> Option<(DaemonResponse, Option<
 
 /// Make a result the latest and tell the frontend, as soon as it arrives.
 fn deliver(shared: &Shared, resp: DaemonResponse, inflight: Option<InFlight>, notify: &Notify) {
+    if inflight.as_ref().is_some_and(|f| f.async_translate) {
+        let text = resp
+            .translation
+            .filter(|t| resp.error.is_none() && !t.is_empty());
+        let elapsed_ms = inflight
+            .as_ref()
+            .map_or(0.0, |f| f.dispatched_at.elapsed().as_secs_f64() * 1000.0);
+        *lock(&shared.translation) = Some((resp.id, text.clone()));
+        if shared.alive.load(Ordering::SeqCst) {
+            crate::diagnostics::log(format!(
+                "notify translate req_id={} translated={} engine_ms={} round_trip_ms={elapsed_ms:.1}",
+                resp.id,
+                text.is_some(),
+                resp.engine_ms
+                    .map_or("-".to_string(), |ms| format!("{ms:.1}"))
+            ));
+            notify(resp.id);
+        }
+        return;
+    }
     let (reading, context, dispatched_at) = match inflight {
         Some(f) => (f.reading, f.context, f.dispatched_at),
         None => (String::new(), String::new(), Instant::now()),
@@ -825,6 +991,12 @@ fn analyzer_of(cfg: &crate::config::EngineCfg) -> Option<&Path> {
         .filter(|p| !p.as_os_str().is_empty())
 }
 
+fn translator_of(cfg: &crate::config::EngineCfg) -> Option<&Path> {
+    cfg.translator_manifest
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
 /// The reading corrector's manifest (`[engine] corrector_manifest`), when one is set.
 fn corrector_of(cfg: &crate::config::EngineCfg) -> Option<&Path> {
     cfg.corrector_manifest
@@ -844,6 +1016,10 @@ fn decode_flags(engine_cfg: &crate::config::EngineCfg) -> Vec<String> {
     };
     flag("analyzer", analyzer_of(c).map(|p| p.display().to_string()));
     flag(
+        "translator",
+        translator_of(c).map(|p| p.display().to_string()),
+    );
+    flag(
         "corrector",
         corrector_of(c).map(|p| p.display().to_string()),
     );
@@ -856,6 +1032,35 @@ fn decode_flags(engine_cfg: &crate::config::EngineCfg) -> Vec<String> {
             .or_else(|| corrector_of(c).map(|_| crate::config::DEFAULT_CORRECTOR_THRESHOLD))
             .map(|t| t.to_string()),
     );
+    use crate::config as d;
+    let unless = |v: u64, default: u64| (v != default).then(|| v.to_string());
+    let chars = if c.context_reading {
+        c.context_chars
+    } else {
+        0
+    };
+    flag(
+        "context-chars",
+        unless(chars as u64, d::DEFAULT_CONTEXT_CHARS as u64),
+    );
+    flag(
+        "context-reading-max",
+        unless(
+            c.context_reading_max as u64,
+            d::DEFAULT_CONTEXT_READING_MAX as u64,
+        ),
+    );
+    flag(
+        "analyzer-idle-secs",
+        unless(c.analyzer_idle_secs, d::DEFAULT_ANALYZER_IDLE_SECS),
+    );
+    flag(
+        "translator-idle-secs",
+        unless(c.translator_idle_secs, d::DEFAULT_TRANSLATOR_IDLE_SECS),
+    );
+    if !c.translate_by_sentence {
+        args.push("--translate-whole".to_string());
+    }
     args
 }
 
@@ -870,6 +1075,33 @@ mod tests {
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn engine_knobs_go_to_the_engine_only_when_changed() {
+        let changed = EngineCfg {
+            context_chars: 16,
+            context_reading_max: 40,
+            analyzer_idle_secs: 30,
+            translator_idle_secs: 600,
+            translate_by_sentence: false,
+            ..EngineCfg::default()
+        };
+        let args = args_of(&changed);
+        for want in [
+            "--context-chars=16",
+            "--context-reading-max=40",
+            "--analyzer-idle-secs=30",
+            "--translator-idle-secs=600",
+            "--translate-whole",
+        ] {
+            assert!(args.iter().any(|a| a == want), "{want}: {args:?}");
+        }
+        let off = EngineCfg {
+            context_reading: false,
+            ..EngineCfg::default()
+        };
+        assert!(args_of(&off).iter().any(|a| a == "--context-chars=0"));
     }
 
     #[test]
@@ -960,6 +1192,9 @@ mod tests {
             reading: "きょう".into(),
             continue_beam: 0,
             analyze: Vec::new(),
+            translate: None,
+            ahead: false,
+            async_translate: false,
             dispatched_at: Instant::now(),
         });
         // the engine's side: the analysis is sent first, then the conversion
@@ -1006,6 +1241,7 @@ mod tests {
             context: String::new(),
             dispatched_at: Instant::now(),
             analyze: false,
+            async_translate: false,
         });
         assert!(shared
             .analyze(&[AnalyzeRequest::of("今日")], Duration::from_millis(20))
@@ -1030,6 +1266,7 @@ mod tests {
                     context: String::new(),
                     dispatched_at: Instant::now(),
                     analyze: false,
+                    async_translate: false,
                 });
                 let line = r#"{"id":3,"candidates":["今日"],"engine_ms":0.1}"#;
                 let (resp, inflight) = take_response(&shared, line).unwrap();
@@ -1046,6 +1283,142 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_translation_goes_before_conversions_and_comes_back_to_its_caller() {
+        let cfg = EngineCfg {
+            translator_manifest: Some(PathBuf::from("t.json")),
+            ..EngineCfg::default()
+        };
+        assert!(decode_flags(&cfg)
+            .iter()
+            .any(|f| f.starts_with("--translator=")));
+        let shared = Arc::new(Shared::new(&cfg));
+        shared.ready.store(true, Ordering::SeqCst);
+        lock(&shared.state).pending = Some(Pending {
+            req_id: 7,
+            context: String::new(),
+            reading: "きょう".into(),
+            continue_beam: 0,
+            analyze: Vec::new(),
+            translate: None,
+            ahead: false,
+            async_translate: false,
+            dispatched_at: Instant::now(),
+            notice: None,
+        });
+        let engine = {
+            let shared = shared.clone();
+            thread::spawn(move || {
+                while lock(&shared.state).analysis.is_none() {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                let first = next_request(&shared).unwrap();
+                let line = request_line(&shared, &first).unwrap();
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(v["translate"], "今日は晴れ");
+                assert!(v.get("analyze").is_none());
+                let answer = format!(
+                    r#"{{"id":{},"translation":"It is sunny today.","engine_ms":0.1}}"#,
+                    first.req_id
+                );
+                assert!(take_response(&shared, &answer).is_none());
+                let second = next_request(&shared).unwrap();
+                assert_eq!(second.req_id, 7);
+            })
+        };
+        let text = shared.translate("今日は晴れ", Duration::from_secs(5));
+        engine.join().unwrap();
+        assert_eq!(text.as_deref(), Some("It is sunny today."));
+        let none = Shared::new(&EngineCfg::default());
+        none.ready.store(true, Ordering::SeqCst);
+        assert!(none.translate("今日", Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn a_translation_ahead_is_sent_unwaited_and_its_answer_goes_to_no_one() {
+        let cfg = EngineCfg {
+            translator_manifest: Some(PathBuf::from("t.json")),
+            ..EngineCfg::default()
+        };
+        let shared = Shared::new(&cfg);
+        shared.pretranslate("今日は晴れ");
+        assert!(lock(&shared.state).analysis.is_none());
+        shared.ready.store(true, Ordering::SeqCst);
+        shared.pretranslate("今日は晴れ");
+        let first = next_request(&shared).unwrap();
+        let line = request_line(&shared, &first).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["pretranslate"], "今日は晴れ");
+        assert!(v.get("translate").is_none());
+        let answer = format!(
+            r#"{{"id":{},"translation":"","engine_ms":0.1}}"#,
+            first.req_id
+        );
+        assert!(take_response(&shared, &answer).is_none());
+        assert!(lock(&shared.latest).is_none());
+        assert!(lock(&shared.state).in_flight.is_none());
+        lock(&shared.state).analysis = Some(Pending {
+            req_id: 9,
+            context: String::new(),
+            reading: String::new(),
+            continue_beam: 0,
+            analyze: vec![AnalyzeRequest::of("今日")],
+            translate: None,
+            ahead: false,
+            async_translate: false,
+            dispatched_at: Instant::now(),
+            notice: None,
+        });
+        shared.pretranslate("明日");
+        assert_eq!(
+            lock(&shared.state).analysis.as_ref().map(|p| p.req_id),
+            Some(9)
+        );
+        let none = Shared::new(&EngineCfg::default());
+        none.ready.store(true, Ordering::SeqCst);
+        none.pretranslate("今日");
+        assert!(lock(&none.state).analysis.is_none());
+    }
+
+    #[test]
+    fn an_async_translation_notifies_and_returns_through_take_translation() {
+        let cfg = EngineCfg {
+            translator_manifest: Some(PathBuf::from("t.json")),
+            ..EngineCfg::default()
+        };
+        let shared = Shared::new(&cfg);
+        shared.ready.store(true, Ordering::SeqCst);
+        assert!(shared.start_translate(42, "今日は晴れ"));
+        let req = next_request(&shared).unwrap();
+        assert_eq!(req.req_id, 42);
+        let line = request_line(&shared, &req).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["translate"], "今日は晴れ");
+        let answer = r#"{"id":42,"translation":"It is sunny today.","engine_ms":12.5}"#;
+        let (resp, inflight) = take_response(&shared, answer).unwrap();
+        let woken = Arc::new(AtomicU64::new(0));
+        let woken_cb = woken.clone();
+        let notify: Notify = Box::new(move |id| {
+            woken_cb.store(id, Ordering::SeqCst);
+        });
+        deliver(&shared, resp, inflight, &notify);
+        assert_eq!(woken.load(Ordering::SeqCst), 42);
+        assert_eq!(
+            shared.take_translation(),
+            Some((42, Some("It is sunny today.".to_string())))
+        );
+        assert!(lock(&shared.latest).is_none());
+
+        // error answer still wakes the caller with None
+        assert!(shared.start_translate(43, "だめ"));
+        let _ = next_request(&shared).unwrap();
+        let (resp, inflight) =
+            take_response(&shared, r#"{"id":43,"translation":"","error":"failed"}"#).unwrap();
+        deliver(&shared, resp, inflight, &notify);
+        assert_eq!(woken.load(Ordering::SeqCst), 43);
+        assert_eq!(shared.take_translation(), Some((43, None)));
+    }
+
     /// A request answered with an error, or with a line that does not
     /// parse, ends the wait for its result at once and lets the next one
     /// go; the client stopped wakes whoever waits.
@@ -1059,6 +1432,7 @@ mod tests {
                 context: String::new(),
                 dispatched_at: Instant::now(),
                 analyze: false,
+                async_translate: false,
             });
         };
         for line in [r#"{"id":4,"error":"bad"}"#, "not json"] {

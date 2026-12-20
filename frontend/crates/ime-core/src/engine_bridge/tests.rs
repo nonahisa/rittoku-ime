@@ -20,6 +20,9 @@ struct MockState {
     commits: RefCell<Vec<(String, String)>>,
     notices: RefCell<Vec<crate::engine_client::AppNotice>>,
     asked: RefCell<Vec<crate::engine_client::AnalyzeRequest>>,
+    translations: RefCell<HashMap<String, String>>,
+    translated: RefCell<Vec<String>>,
+    ahead: RefCell<Vec<String>>,
     /// Readings answered as soon as they are dispatched, within the
     /// wait of Enter (`wait_latest`).
     answers: RefCell<HashMap<String, Vec<String>>>,
@@ -138,6 +141,13 @@ impl EngineClient for MockClient {
         if let crate::engine_client::AppNotice::Commit { text, reading, .. } = notice {
             self.state.commits.borrow_mut().push((text.clone(), reading.clone()));
         }
+    }
+    fn translate(&self, text: &str, _timeout: std::time::Duration) -> Option<String> {
+        self.state.translated.borrow_mut().push(text.to_string());
+        self.state.translations.borrow().get(text).cloned()
+    }
+    fn pretranslate(&self, text: &str) {
+        self.state.ahead.borrow_mut().push(text.to_string());
     }
 }
 
@@ -1769,6 +1779,83 @@ fn backspace_takes_a_kanji_s_whole_reading_where_the_engine_put_it_late() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[test]
+fn a_broken_first_candidate_gives_way_to_a_close_one_the_lexicon_knows_far_better() {
+    let table = "家事\tかじ\t5.0\tnoun\n家\tか\t9.0\tnoun\n事\tじ\t9.0\tnoun\nカ\tか\t20.0\tnoun\n";
+    let path = std::env::temp_dir().join(format!(
+        "setsuna-bridge-broken-first-{}.lexicon",
+        std::process::id()
+    ));
+    std::fs::write(&path, crate::lexicon::Lexicon::build(table, None).unwrap()).unwrap();
+    let lex = crate::lexicon::Lexicon::open(&path).unwrap();
+    let ordered = |scores: [f32; 2]| {
+        let mut r = EngineResult {
+            reading: "かじ".into(),
+            candidates: vec!["カ事".into(), "家事".into()],
+            scores: scores.to_vec(),
+            ..Default::default()
+        };
+        super::ranking::order_candidates(Some(&lex), &mut r);
+        r.candidates
+    };
+    assert_eq!(ordered([-1.3, -2.3])[0], "家事");
+    assert_eq!(ordered([-0.1, -2.3])[0], "カ事");
+    let mut r = EngineResult {
+        reading: "かじ".into(),
+        candidates: vec!["カ事".into(), "家事".into()],
+        scores: vec![-1.3, -2.3],
+        ..Default::default()
+    };
+    super::ranking::order_candidates_with(Some(&lex), &mut r, super::ranking::Order::Whole, false);
+    assert_eq!(r.candidates[0], "カ事");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// rittoku: 崩れた1番目の差し替えは、打った読みのとおりに読める候補へだけ。読みの直し役が「〜っす」を「〜です」の打ち間違いと見て
+/// 足した候補へ替えると、台詞の言い方が替わる（さすがっす → 流石です、そうっす → そうです）
+#[test]
+fn a_broken_first_candidate_does_not_give_way_to_another_reading() {
+    let table = "流石\tさすが\t5.0\tadverb\nです\tです\t3.0\tparticle\n家事\tかじ\t5.0\tnoun\n\
+                 家\tか\t9.0\tnoun\n事\tじ\t9.0\tnoun\nカ\tか\t20.0\tnoun\n";
+    let path = std::env::temp_dir().join(format!(
+        "setsuna-bridge-broken-reading-{}.lexicon",
+        std::process::id()
+    ));
+    std::fs::write(&path, crate::lexicon::Lexicon::build(table, None).unwrap()).unwrap();
+    let lex = crate::lexicon::Lexicon::open(&path).unwrap();
+    let first = |reading: &str, corrected: &str, candidates: [&str; 2]| {
+        let mut r = EngineResult {
+            reading: reading.into(),
+            corrected_reading: Some(corrected.into()),
+            candidates: candidates.iter().map(|c| c.to_string()).collect(),
+            scores: vec![-1.3, -2.3],
+            ..Default::default()
+        };
+        super::ranking::order_candidates(Some(&lex), &mut r);
+        r.candidates[0].clone()
+    };
+    assert_eq!(
+        first("さすがっす", "さすがです", ["さすがっす", "流石です"]),
+        "さすがっす"
+    );
+    // 打った読みのとおりに読める候補へは、直した読みがあっても今までどおり替える
+    assert_eq!(first("かじ", "かし", ["カ事", "家事"]), "家事");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn the_live_conversion_starts_at_the_length_set() {
+    let (mut bridge, mock) = bridge_with_mock();
+    bridge.set_live_conversion(true);
+    type_str(&mut bridge, "ka");
+    assert!(mock.dispatched_readings().is_empty());
+    let (mut bridge, mock) = bridge_with_mock();
+    bridge.set_live_conversion(true);
+    bridge.cfg.live_min_chars = 1;
+    type_str(&mut bridge, "ka");
+    assert_eq!(mock.dispatched_readings(), ["か"]);
+}
+
 /// A letter typed before a kana stays in the reading as it is (`kna` is
 /// kな) and goes back to romaji pending when the kana after it goes:
 /// what Backspace keeps shown leaves it to the pending romaji (含め and
@@ -3152,7 +3239,7 @@ fn a_live_preview_goes_without_the_lexicons_costs_until_the_idle_makes_the_list(
     answer_scored(
         &mock,
         &["続頭", "続当", "続投", "続騰"],
-        &[-0.5, -0.6, -1.0, -1.5],
+        &[-0.5, -0.6, -2.1, -2.5],
     );
     let actions = bridge.apply_async_result();
     // the preview: the engine's first, which the lexicon's order keeps first
@@ -3176,6 +3263,38 @@ fn a_live_preview_goes_without_the_lexicons_costs_until_the_idle_makes_the_list(
     };
     assert_eq!(candidates[..2], ["続頭", "続投"]);
     assert!(!candidates.contains(&"続当".to_string()), "{candidates:?}");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_broken_preview_is_mended_once_the_idle_makes_the_list() {
+    let table = "家事\tかじ\t5.0\tnoun\n家\tか\t9.0\tnoun\n事\tじ\t9.0\tnoun\nカ\tか\t20.0\tnoun\n\
+                 の\tの\t3.0\tparticle\n";
+    let path = std::env::temp_dir().join(format!(
+        "setsuna-bridge-broken-preview-{}.lexicon",
+        std::process::id()
+    ));
+    std::fs::write(&path, crate::lexicon::Lexicon::build(table, None).unwrap()).unwrap();
+    let (mut bridge, mock) = bridge_with_mock();
+    // rittoku: 元の既定（入）を明示する（一度、Rittoku の既定を切にしていた）
+    bridge.cfg.replace_broken_top = true;
+    bridge.set_live_conversion(true);
+    bridge.set_lexicon(&crate::config::LexiconCfg {
+        file: Some(path.to_string_lossy().into_owned()),
+    });
+    type_str(&mut bridge, "kajino");
+    answer_scored(&mock, &["カ事の", "家事の"], &[-1.3, -2.3]);
+    let actions = bridge.apply_async_result();
+    assert!(
+        matches!(actions.last(), Some(Action::UpdatePreedit { text }) if text == "カ事の"),
+        "{actions:?}"
+    );
+    let actions = bridge.tick();
+    assert!(
+        matches!(actions.last(), Some(Action::UpdatePreedit { text }) if text == "家事の"),
+        "{actions:?}"
+    );
+    assert_eq!(commits(&bridge.handle_enter().actions), vec!["家事の"]);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -3311,7 +3430,7 @@ fn a_reading_of_one_kana_lists_its_one_char_words() {
     // after it cheapest first, a Latin letter not
     assert_eq!(
         list,
-        ["亜", "あ", "ア", "娃", "亞", "阿", "吾", "唖", "我"],
+        ["亜", "娃", "あ", "ア", "亞", "阿", "吾", "唖", "我"],
         "{list:?}"
     );
     let _ = std::fs::remove_file(&path);
@@ -3519,6 +3638,138 @@ fn function_keys_convert_the_composition_to_a_form() {
     assert!(!bridge.is_active());
     // nothing composed: left to the app
     assert!(!bridge.handle_convert_to(Form::Katakana).consumed);
+}
+
+#[test]
+fn the_translate_key_shows_the_conversion_in_english_for_enter_to_commit() {
+    let (mut bridge, mock) = bridge_with_mock();
+    mock.state
+        .translations
+        .borrow_mut()
+        .insert("傘の".into(), "of the umbrella".into());
+    type_str(&mut bridge, "kasano");
+    mock.set_result("かさの", &["傘の", "笠の"]);
+    bridge.apply_async_result();
+    let out = bridge.handle_translate();
+    assert!(out.consumed);
+    assert_eq!(preedit(&out.actions).as_deref(), Some("of the umbrella"));
+    assert_eq!(mock.state.translated.borrow().as_slice(), ["傘の"]);
+    assert_eq!(bridge.shown_form(), Some(Form::English));
+    assert!(bridge.handle_translate().actions.is_empty());
+    assert_eq!(mock.state.translated.borrow().len(), 1);
+    let out = bridge.handle_escape();
+    assert_eq!(preedit(&out.actions).as_deref(), Some("かさの"));
+    bridge.handle_space();
+    bridge.handle_down();
+    let out = bridge.handle_translate();
+    assert!(out.consumed);
+    assert_eq!(
+        mock.state.translated.borrow().last().map(String::as_str),
+        Some("笠の")
+    );
+    assert!(out
+        .actions
+        .iter()
+        .any(|a| matches!(a, Action::Status { text } if text == "英訳できませんでした")));
+    assert_eq!(bridge.shown_form(), None);
+    let out = bridge.handle_up();
+    assert!(out.consumed);
+    let out = bridge.handle_translate();
+    assert_eq!(preedit(&out.actions).as_deref(), Some("of the umbrella"));
+    assert_eq!(
+        commits(&bridge.handle_enter().actions),
+        vec!["of the umbrella"]
+    );
+    assert!(!bridge.is_active());
+    assert!(!bridge.handle_translate().consumed);
+}
+
+#[test]
+fn a_pause_has_the_conversion_translated_ahead_for_the_translate_key() {
+    let (mut bridge, mock) = bridge_with_mock();
+    type_str(&mut bridge, "kasano");
+    mock.set_result("かさの", &["傘の", "笠の"]);
+    bridge.apply_async_result();
+    assert!(bridge.deferred_for().is_some());
+    bridge.tick();
+    assert!(mock.state.ahead.borrow().is_empty());
+    bridge.comp.translate_due = Some(Instant::now());
+    bridge.tick();
+    assert_eq!(mock.state.ahead.borrow().as_slice(), ["傘の"]);
+    bridge.tick();
+    assert_eq!(mock.state.ahead.borrow().len(), 1);
+    bridge.handle_translate();
+    assert_eq!(mock.state.translated.borrow().as_slice(), ["傘の"]);
+
+    let (mut bridge, mock) = bridge_with_mock();
+    type_str(&mut bridge, "kasano");
+    mock.set_result("かさの", &["傘の", "笠の"]);
+    bridge.apply_async_result();
+    type_str(&mut bridge, "ka");
+    bridge.comp.translate_due = Some(Instant::now());
+    bridge.tick();
+    assert!(mock.state.ahead.borrow().is_empty());
+
+    let (mut bridge, mock) = bridge_with_mock();
+    bridge.cfg.translate_ahead = None;
+    type_str(&mut bridge, "kasano");
+    mock.set_result("かさの", &["傘の", "笠の"]);
+    bridge.apply_async_result();
+    assert!(bridge.comp.translate_due.is_none());
+}
+
+#[test]
+fn a_pause_among_the_candidates_has_the_one_chosen_translated_ahead() {
+    fn paused(bridge: &mut EngineBridge) {
+        if let Some((_, Some(due))) = &mut bridge.comp.conversion_ahead {
+            *due = Instant::now();
+        }
+        bridge.tick();
+    }
+    let (mut bridge, mock) = bridge_with_mock();
+    // rittoku: Rittoku の既定は英訳のキーが空（先の英訳なし）なので、元の既定（300ms）で試す
+    bridge.cfg.translate_ahead = Some(Duration::from_millis(300));
+    mock.state
+        .translations
+        .borrow_mut()
+        .insert("傘の".into(), "of the umbrella".into());
+    type_str(&mut bridge, "kasano");
+    mock.set_result("かさの", &["傘の", "笠の"]);
+    bridge.apply_async_result();
+    bridge.handle_space();
+    assert_eq!(bridge.translate_ahead_for(), Some(Duration::ZERO));
+    bridge.tick();
+    assert!(mock.state.ahead.borrow().is_empty());
+    assert!(bridge.translate_ahead_for().is_some_and(|d| !d.is_zero()));
+    paused(&mut bridge);
+    assert_eq!(mock.state.ahead.borrow().as_slice(), ["傘の"]);
+    assert_eq!(bridge.translate_ahead_for(), None);
+    paused(&mut bridge);
+    assert_eq!(mock.state.ahead.borrow().len(), 1);
+
+    bridge.handle_down();
+    assert_eq!(bridge.translate_ahead_for(), Some(Duration::ZERO));
+    bridge.tick();
+    paused(&mut bridge);
+    assert_eq!(mock.state.ahead.borrow().as_slice(), ["傘の", "笠の"]);
+
+    bridge.handle_up();
+    let out = bridge.handle_translate();
+    assert_eq!(preedit(&out.actions).as_deref(), Some("of the umbrella"));
+    assert_eq!(bridge.translate_ahead_for(), None);
+    paused(&mut bridge);
+    assert_eq!(mock.state.ahead.borrow().len(), 2);
+
+    let (mut bridge, mock) = bridge_with_mock();
+    bridge.cfg.translate_ahead = None;
+    type_str(&mut bridge, "kasano");
+    mock.set_result("かさの", &["傘の", "笠の"]);
+    bridge.apply_async_result();
+    bridge.handle_space();
+    assert_eq!(bridge.translate_ahead_for(), None);
+    bridge.tick();
+    assert!(bridge.comp.conversion_ahead.is_none());
+    assert!(mock.state.ahead.borrow().is_empty());
 }
 
 #[test]
@@ -4375,7 +4626,7 @@ fn a_list_leaves_out_what_takes_more_words_than_the_models_first() {
             &["月曜日", "月曜び", "月曜美"][..],
             &[-0.1, -9.0, -10.0][..],
             &["月曜日"][..],
-            &["月曜び", "月曜美"][..],
+            &["月曜び"][..],
         ),
         (
             "kyou",
@@ -4684,6 +4935,14 @@ fn composition_state_clear_resets_all_transient_fields() {
         corrected_reading: Some("きょう".into()),
         uncertain_due: Some(Instant::now()),
         uncertain: Some(super::uncertain::Checked::default()),
+        conversion_ahead: Some(("今日".into(), Some(Instant::now()))),
+        translate_due: Some(Instant::now()),
+        translate: Some(TranslateJob {
+            req_id: 1,
+            source: "今日".into(),
+            live: true,
+        }),
+        translate_status: true,
         external_shown: [("a".to_string(), "b".to_string())].into_iter().collect(),
     };
     comp.clear();
@@ -4711,6 +4970,10 @@ fn composition_state_clear_resets_all_transient_fields() {
     assert!(comp.corrected_reading.is_none());
     assert!(comp.uncertain_due.is_none());
     assert!(comp.uncertain.is_none());
+    assert!(comp.conversion_ahead.is_none());
+    assert!(comp.translate_due.is_none());
+    assert!(comp.translate.is_none());
+    assert!(!comp.translate_status);
     assert!(comp.external_shown.is_empty());
 }
 
@@ -4718,3 +4981,278 @@ fn composition_state_clear_resets_all_transient_fields() {
 mod rittoku;
 // rittoku: 再変換の試しは tests/reconvert.rs
 mod reconvert;
+
+#[test]
+fn implicit_commit_on_printable_keys_across_candidate_list_segments_and_forms() {
+    // 1. Candidate selection: pressing letter, shifted uppercase, hyphen, or punctuation
+    // commits the currently highlighted candidate and starts a new buffer with that key.
+    let (mut bridge, mock) = bridge_with_mock();
+    bridge.set_candidate_paging(9, true);
+    type_str(&mut bridge, "kisha");
+    mock.set_result("きしゃ", &["記者", "汽車", "帰社"]);
+    bridge.apply_async_result();
+    bridge.handle_space();
+    bridge.handle_down(); // select "汽車"
+    let out = bridge.handle_char('n');
+    assert_eq!(commits(&out.actions), vec!["汽車"]);
+    assert!(out.actions.contains(&Action::HideCandidates));
+    assert_eq!(preedit(&out.actions).as_deref(), Some("n"));
+    assert!(!bridge.is_converting() && bridge.is_active());
+    let out = bridge.handle_char('i');
+    assert_eq!(preedit(&out.actions).as_deref(), Some("に"));
+    assert_eq!(commits(&bridge.handle_enter().actions), vec!["に"]);
+
+    // Shifted uppercase while candidate window is open commits and starts ASCII buffer
+    type_str(&mut bridge, "kisha");
+    mock.set_result("きしゃ", &["記者", "汽車"]);
+    bridge.apply_async_result();
+    bridge.handle_space();
+    bridge.handle_down();
+    let out = bridge.handle_shifted_alpha('T');
+    assert_eq!(commits(&out.actions), vec!["汽車"]);
+    assert!(out.actions.contains(&Action::HideCandidates));
+    assert_eq!(preedit(&out.actions).as_deref(), Some("T"));
+    type_str(&mut bridge, "okyo");
+    assert_eq!(commits(&bridge.handle_enter().actions), vec!["Tokyo"]);
+
+    // Punctuation while candidate window is open commits and starts punctuation buffer
+    type_str(&mut bridge, "kisha");
+    mock.set_result("きしゃ", &["記者", "汽車"]);
+    bridge.apply_async_result();
+    bridge.handle_space();
+    let out = bridge.handle_punctuation("。");
+    assert_eq!(commits(&out.actions), vec!["記者"]);
+    assert!(out.actions.contains(&Action::HideCandidates));
+    assert_eq!(preedit(&out.actions).as_deref(), Some("。"));
+    bridge.handle_enter();
+
+    // 2. Segment editing (including resized / edited segments): next printable key commits
+    // all edited segments and starts the new composition buffer.
+    let (mut bridge, _mock) = converting_kisha();
+    bridge.set_candidate_paging(9, true);
+    bridge.handle_move_cursor(1); // enter segment editing on segment 0 ("記者の")
+    bridge.handle_move_cursor(1); // move to segment 1 ("記者")
+    bridge.handle_convert_to(Form::Katakana); // segment 1 -> "キシャ"
+    let out = bridge.handle_char('k');
+    assert_eq!(commits(&out.actions), vec!["記者のキシャ"]);
+    assert!(out.actions.contains(&Action::HideCandidates));
+    assert_eq!(preedit(&out.actions).as_deref(), Some("k"));
+    let out = bridge.handle_char('a');
+    assert_eq!(preedit(&out.actions).as_deref(), Some("か"));
+    bridge.handle_enter();
+
+    // 3. F6–F10 & F11 form display: digits (even with digit_select = true), letters,
+    // and punctuation commit the shown form and start typing the pressed key.
+    let (mut bridge, mock) = bridge_with_mock();
+    bridge.set_candidate_paging(9, true);
+    mock.state
+        .translations
+        .borrow_mut()
+        .insert("傘の".into(), "umbrella".into());
+    type_str(&mut bridge, "kasano");
+    mock.set_result("かさの", &["傘の"]);
+    bridge.apply_async_result();
+    let out = bridge.handle_convert_to(Form::Katakana);
+    assert_eq!(preedit(&out.actions).as_deref(), Some("カサノ"));
+    let out = bridge.handle_char('5');
+    assert_eq!(commits(&out.actions), vec!["カサノ"]);
+    assert_eq!(preedit(&out.actions).as_deref(), Some("5"));
+    bridge.handle_enter();
+
+    // F11 English translation form + next printable letter
+    type_str(&mut bridge, "kasano");
+    mock.set_result("かさの", &["傘の"]);
+    bridge.apply_async_result();
+    let out = bridge.handle_translate();
+    assert_eq!(preedit(&out.actions).as_deref(), Some("umbrella"));
+    let out = bridge.handle_char('a');
+    assert_eq!(commits(&out.actions), vec!["umbrella"]);
+    assert_eq!(preedit(&out.actions).as_deref(), Some("あ"));
+}
+
+#[test]
+fn mode_switching_preserves_and_transforms_uncommitted_buffer_in_composing_and_converting() {
+    for with_mixed in [false, true] {
+        let (mut bridge, mock) = if with_mixed {
+            voicing_bridge()
+        } else {
+            bridge_with_mock()
+        };
+        // Composing with completed kana + pending romaji
+        type_str(&mut bridge, "kishak");
+        let actions = bridge.set_input_mode(InputMode::Katakana);
+        assert!(commits(&actions).is_empty());
+        assert_eq!(preedit(&actions).as_deref(), Some("キシャk"));
+
+        let actions = bridge.set_input_mode(InputMode::HalfKatakana);
+        assert!(commits(&actions).is_empty());
+        assert_eq!(preedit(&actions).as_deref(), Some("ｷｼｬk"));
+
+        let actions = bridge.set_input_mode(InputMode::FullAlnum);
+        assert!(commits(&actions).is_empty());
+        assert_eq!(preedit(&actions).as_deref(), Some("ｋｉｓｈａｋ"));
+
+        let actions = bridge.set_input_mode(InputMode::HalfAlnum);
+        assert!(commits(&actions).is_empty());
+        assert_eq!(preedit(&actions).as_deref(), Some("kishak"));
+
+        // Switch via ModeSwitch keys and continue typing seamlessly
+        let out = bridge.handle_switch_mode(ModeSwitch::To(InputMode::Hiragana));
+        assert_eq!(preedit(&out.actions).as_deref(), Some("きしゃk"));
+        let out = bridge.handle_char('u');
+        assert_eq!(preedit(&out.actions).as_deref(), Some("きしゃく"));
+
+        // Enter Converting (candidate window + segment editing), then switch mode:
+        // must NOT commit or discard, must hide candidates and transform buffer.
+        mock.set_result("きしゃく", &["貴爵", "希釈"]);
+        bridge.apply_async_result();
+        bridge.handle_space();
+        assert!(bridge.is_converting());
+        let out = bridge.handle_switch_mode(ModeSwitch::ToggleKana);
+        assert_eq!(bridge.input_mode(), InputMode::Katakana);
+        assert!(commits(&out.actions).is_empty());
+        assert!(out.actions.contains(&Action::HideCandidates));
+        assert_eq!(preedit(&out.actions).as_deref(), Some("キシャク"));
+        assert!(!bridge.is_converting() && bridge.is_active());
+        assert_eq!(commits(&bridge.handle_enter().actions), vec!["キシャク"]);
+
+        // Reset mode to Hiragana and verify uppercase case preservation across mode switches
+        bridge.set_input_mode(InputMode::Hiragana);
+        bridge.handle_shifted_alpha('T');
+        type_str(&mut bridge, "okyo");
+        let actions = bridge.set_input_mode(InputMode::Katakana);
+        let katakana = if with_mixed { "Tokyo" } else { "トキョ" };
+        assert_eq!(preedit(&actions).as_deref(), Some(katakana));
+        let actions = bridge.set_input_mode(InputMode::FullAlnum);
+        assert_eq!(preedit(&actions).as_deref(), Some("Ｔｏｋｙｏ"));
+        let actions = bridge.set_input_mode(InputMode::HalfAlnum);
+        assert_eq!(preedit(&actions).as_deref(), Some("Tokyo"));
+        assert_eq!(commits(&bridge.handle_enter().actions), vec!["Tokyo"]);
+    }
+}
+
+#[test]
+fn auto_ascii_handles_initial_urls_paths_flags_and_uppercase_without_breaking_mixed_input() {
+    for with_mixed in [false, true] {
+        for sample in [
+            "http://127.0.0.1:3000/health",
+            "https://github.com/setsuna-ime/setsuna?tab=readme",
+            "/usr/local/share/setsuna",
+            "./crates/ime-core/src/config.rs",
+            "../README.md",
+            "~/notes/todo.md",
+            r"C:\Dev\setsuna-ime\Cargo.toml",
+            "C:/Dev/setsuna-ime/src",
+            "--manifest-path",
+            "--release",
+            "RUST_LOG=info",
+            "FOO_BAR",
+        ] {
+            let (mut bridge, mock) = if with_mixed {
+                voicing_bridge()
+            } else {
+                bridge_with_mock()
+            };
+            // rittoku: 元の既定（入）を明示する（一度、Rittoku の既定を切にしていた）
+            bridge.set_auto_ascii(true);
+            for c in sample.chars() {
+                if c.is_ascii_uppercase() {
+                    bridge.handle_shifted_alpha(c);
+                } else {
+                    bridge.handle_char(c);
+                }
+            }
+            assert_eq!(
+                bridge.live_preedit(),
+                sample,
+                "mixed={with_mixed} sample={sample}"
+            );
+            assert!(
+                mock.dispatched_readings().is_empty()
+                    || !bridge
+                        .live_preedit()
+                        .chars()
+                        .any(|c| ('ぁ'..='ゖ').contains(&c)),
+                "mixed={with_mixed} sample={sample}"
+            );
+            // Space in auto-ASCII mode appends a literal space instead of opening candidates
+            let spaced = bridge.handle_space();
+            assert!(!bridge.is_converting());
+            assert_eq!(
+                preedit(&spaced.actions).as_deref(),
+                Some(format!("{sample} ").as_str())
+            );
+            bridge.handle_backspace();
+            assert_eq!(commits(&bridge.handle_enter().actions), vec![sample]);
+        }
+    }
+
+    // Leading & consecutive uppercase without MixedModel stays intact ASCII
+    let (mut bridge, _mock) = bridge_with_mock();
+    // rittoku: 元の既定（入）を明示する（切のときは前からの Alphabet の動き）
+    bridge.set_auto_ascii(true);
+    bridge.handle_shifted_alpha('H');
+    bridge.handle_shifted_alpha('T');
+    bridge.handle_shifted_alpha('T');
+    bridge.handle_shifted_alpha('P');
+    assert_eq!(bridge.live_preedit(), "HTTP");
+    assert_eq!(commits(&bridge.handle_enter().actions), vec!["HTTP"]);
+
+    // Existing MixedModel & 6f0c016 behaviors stay completely intact
+    let (mut bridge, _mock) = voicing_bridge();
+    bridge.set_auto_ascii(true);
+    for c in "annA".chars() {
+        if c.is_ascii_uppercase() {
+            bridge.handle_shifted_alpha(c);
+        } else {
+            bridge.handle_char(c);
+        }
+    }
+    assert_eq!(bridge.composing.preedit(), "あんA");
+    bridge.handle_escape();
+
+    for c in "iPhonewokatta".chars() {
+        if c.is_ascii_uppercase() {
+            bridge.handle_shifted_alpha(c);
+        } else {
+            bridge.handle_char(c);
+        }
+    }
+    assert_eq!(bridge.composing.preedit(), "iPhoneをかった");
+    bridge.handle_escape();
+
+    // Disabling `[frontend] auto_ascii = false` turns off auto-ASCII detection
+    let mut cfg = crate::config::FrontendCfg::default();
+    cfg.auto_ascii = false;
+    let mut bridge = EngineBridge::with_frontend(None, &cfg);
+    type_str(&mut bridge, "--foo");
+    assert_eq!(bridge.live_preedit(), "ーーふぉお");
+}
+
+#[test]
+fn a_conversion_of_one_word_lists_the_lexicons_compounds_of_its_homophones() {
+    let table = "研修員\tけんしゅういん\t13.4\tnoun\n研修\tけんしゅう\t8.8\tnoun\n\
+                 検収\tけんしゅう\t14.0\tnoun\n院\tいん\t11.0\tsuff\n印\tいん\t12.0\tsuff\n\
+                 員\tいん\t10.4\tsuff\n";
+    let path = std::env::temp_dir().join(format!(
+        "setsuna-bridge-compounds-{}.lexicon",
+        std::process::id()
+    ));
+    std::fs::write(&path, crate::lexicon::Lexicon::build(table, None).unwrap()).unwrap();
+    for answer in [&["研修員"][..], &["研修員", "研修院"][..]] {
+        let (mut bridge, mock) = bridge_with_mock();
+        bridge.set_lexicon(&crate::config::LexiconCfg {
+            file: Some(path.to_string_lossy().into_owned()),
+        });
+        type_str(&mut bridge, "kensyuuinn");
+        let scores: Vec<f32> = (0..answer.len()).map(|i| -0.1 - 4.0 * i as f32).collect();
+        answer_scored(&mock, answer, &scores);
+        bridge.apply_async_result();
+        let (list, _) = shown(&bridge.handle_space().actions).unwrap();
+        assert_eq!(list[0], "研修員", "{list:?}");
+        for w in ["研修院", "検収印"] {
+            assert!(list.contains(&w.to_string()), "{w} not in {list:?}");
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+}

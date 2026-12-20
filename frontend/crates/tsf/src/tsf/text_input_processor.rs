@@ -31,7 +31,7 @@ use crate::globals::{
     WM_APP_CANDIDATE_CLICK, WM_APP_CANDIDATE_PIN, WM_APP_CONVERT_DONE, WM_APP_FIELD, WM_APP_PAIR_CARET,
     WM_APP_TOGGLE,
 };
-use crate::keymap::{OnOff, OnOffKeys};
+use crate::keymap::{OnOff, OnOffKeys, TranslateKeys};
 use crate::tsf::mode::{self, ModeItem, ModeState};
 use crate::tsf::mode_popup::ModePopup;
 use crate::ui::gdi_window::GdiCandidateUi;
@@ -74,6 +74,9 @@ pub(crate) struct Inner {
     pub(crate) enabled: bool,
     /// The thread's on / off compartment and our sink's cookie on it.
     pub(crate) open_close: Option<(ITfCompartment, u32)>,
+    /// The thread's conversion-mode compartment (`GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION`)
+    /// and our sink's cookie on it.
+    pub(crate) conversion_mode: Option<(ITfCompartment, u32)>,
     /// The taskbar's mode item (あ / A) and what it shows.
     pub(crate) mode: Option<(Rc<ModeState>, ITfLangBarItemButton)>,
     /// The notice shown by the caret when the mode changes.
@@ -123,6 +126,7 @@ pub(crate) struct Inner {
     /// `on_keys`, `off_keys`), and those preserved with TSF (unpreserved in
     /// Deactivate).
     pub(crate) on_off_keys: OnOffKeys,
+    pub(crate) translate_keys: TranslateKeys,
     pub(crate) preserved: Vec<(GUID, TF_PRESERVEDKEY)>,
     /// Msg-only HWND the engine daemon's reader thread `PostMessage`s to
     /// when a conversion result is ready. Destroyed FIRST in Deactivate so
@@ -134,7 +138,7 @@ pub(crate) struct Inner {
     /// was read from and that file's modification time and size then.
     pub(crate) cfg: Config,
     pub(crate) config_path: Option<PathBuf>,
-    pub(crate) config_stamp: Option<(SystemTime, u64)>,
+    pub(crate) config_stamp: Option<ConfigStamp>,
     /// When the file was last looked at from the key path.
     pub(crate) config_checked: Option<Instant>,
     /// What the engine client and the candidate window were
@@ -211,6 +215,7 @@ impl SetsunaTextService {
                 preedit_attrs: false,
                 enabled: true,
                 open_close: None,
+                conversion_mode: None,
                 mode: None,
                 mode_popup: None,
                 auto_off: false,
@@ -229,6 +234,7 @@ impl SetsunaTextService {
                 candidate_window: None,
                 symbols: setsuna_core::config::default_symbol_map(),
                 on_off_keys: OnOffKeys::default(),
+                translate_keys: TranslateKeys::default(),
                 preserved: Vec::new(),
                 notify_hwnd: HWND::default(),
                 rewriter_started: None,
@@ -597,9 +603,16 @@ fn installed_files() -> Config {
 }
 
 /// The file's modification time and size: a save changes them.
-fn config_stamp(path: Option<&Path>) -> Option<(SystemTime, u64)> {
+fn file_stamp(path: Option<&Path>) -> Option<(SystemTime, u64)> {
     let meta = std::fs::metadata(path?).ok()?;
     Some((meta.modified().ok()?, meta.len()))
+}
+
+pub(crate) type ConfigStamp = (Option<(SystemTime, u64)>, Option<(SystemTime, u64)>);
+
+fn config_stamp(path: Option<&Path>) -> Option<ConfigStamp> {
+    let installed = dll_dir().map(|d| d.join(setsuna_core::config::INSTALLED_TOML));
+    Some((file_stamp(path), file_stamp(installed.as_deref())))
 }
 
 /// Read `path`; a missing file is the defaults.
@@ -878,6 +891,10 @@ impl SetsunaTextService_Impl {
         if !bad_keys.is_empty() {
             setsuna_core::diagnostics::log(format!("on / off keys not understood: {bad_keys:?}"));
         }
+        let (translate_keys, bad_keys) = TranslateKeys::from_config(&cfg.frontend);
+        if !bad_keys.is_empty() {
+            setsuna_core::diagnostics::log(format!("translate keys not understood: {bad_keys:?}"));
+        }
         // What this replaces goes after the borrow: the old bridge's threads
         // are joined and the old windows destroyed, which may call back in.
         let mut gone = (None, None, None);
@@ -925,7 +942,7 @@ impl SetsunaTextService_Impl {
             // the GDI window shows 10 per page, labelled 1–9, 0
             inner
                 .engine
-                .set_candidate_paging(setsuna_core::config::PAGE_SIZE, true);
+                .set_candidate_paging(cfg.ui.candidate_window.page(), true);
             if let Some(w) = window {
                 gone.1 = inner.candidate_window.replace(w);
                 inner.window_made = Some(window_key);
@@ -934,6 +951,7 @@ impl SetsunaTextService_Impl {
             // rittoku: 変換中の字の線の形（IME-F-19）
             crate::tsf::display_attribute::set_line(cfg.frontend.preedit_line);
             inner.on_off_keys = on_off_keys;
+            inner.translate_keys = translate_keys;
             gone.2 = inner
                 .mode_popup
                 .replace(ModePopup::new(&cfg.ui.candidate_window));
@@ -976,6 +994,7 @@ impl SetsunaTextService_Impl {
                 inner.mode.as_ref().map(|(s, _)| s.clone()),
             )
         };
+        // rittoku: 入れ替えの確かめ（tsf-shim の check.rs の verdict）がこの行を見る。字を替えるなら両方
         setsuna_core::diagnostics::log(format!("rewriter on={rewriting}"));
         if let Some(state) = state {
             state.rewrite.set(rewriting);
@@ -1187,7 +1206,26 @@ impl SetsunaTextService_Impl {
             let inner = self.inner.borrow();
             state.rewrite.set(inner.engine.rewrite_mode());
             state.converts.set(inner.engine.has_client());
+            state.input_mode.set(inner.engine.input_mode());
         }
+        let conversion_mode = mode::conversion_compartment(thread_mgr).and_then(|c| {
+            if let Some(m) = mode::read_conversion(&c) {
+                let mut inner = self.inner.borrow_mut();
+                let _ = inner.engine.set_input_mode(m);
+                state.input_mode.set(m);
+            } else {
+                let _ =
+                    mode::write_conversion(&c, tid, setsuna_core::char_forms::InputMode::Hiragana);
+            }
+            let sink: ITfCompartmentEventSink = self.cast_interface().ok()?;
+            let cookie = unsafe {
+                c.cast::<ITfSource>()
+                    .ok()?
+                    .AdviseSink(&ITfCompartmentEventSink::IID, &sink)
+                    .ok()?
+            };
+            Some((c, cookie))
+        });
         let item: ITfLangBarItemButton = ModeItem::new(state.clone()).into();
         let added = unsafe {
             thread_mgr
@@ -1211,6 +1249,7 @@ impl SetsunaTextService_Impl {
                 inner.switched_in = s.switched_in;
             }
             inner.open_close = open_close;
+            inner.conversion_mode = conversion_mode;
             inner.mode = added.is_ok().then_some((state, item));
         }
         // a URL or a number field focused already starts off
@@ -1266,11 +1305,12 @@ impl SetsunaTextService_Impl {
             }
         }
         // the mode: off the taskbar, no more compartment changes
-        let (mode, open_close, popup) = {
+        let (mode, open_close, conversion_mode, popup) = {
             let mut inner = self.inner.borrow_mut();
             (
                 inner.mode.take(),
                 inner.open_close.take(),
+                inner.conversion_mode.take(),
                 inner.mode_popup.take(),
             )
         };
@@ -1283,6 +1323,13 @@ impl SetsunaTextService_Impl {
             }
         }
         if let Some((compartment, cookie)) = open_close {
+            unsafe {
+                if let Ok(source) = compartment.cast::<ITfSource>() {
+                    let _ = source.UnadviseSink(cookie);
+                }
+            }
+        }
+        if let Some((compartment, cookie)) = conversion_mode {
             unsafe {
                 if let Ok(source) = compartment.cast::<ITfSource>() {
                     let _ = source.UnadviseSink(cookie);
@@ -1388,22 +1435,43 @@ impl ITfCompartmentEventSink_Impl for SetsunaTextService_Impl {
     /// The on / off compartment changed (the key, the taskbar item, another
     /// program): turn the IME on or off to match.
     fn OnChange(&self, rguid: *const GUID) -> Result<()> {
-        if rguid.is_null() || unsafe { *rguid } != GUID_COMPARTMENT_KEYBOARD_OPENCLOSE {
+        if rguid.is_null() {
             return Ok(());
         }
-        self.guarded("compartment OnChange", None, Ok(()), || {
-            let compartment = self
-                .inner
-                .borrow()
-                .open_close
-                .as_ref()
-                .map(|(c, _)| c.clone());
-            if let Some(on) = compartment.as_ref().and_then(mode::read_open) {
-                setsuna_core::diagnostics::log(format!("open/close compartment: {on}"));
-                self.set_mode(on, None);
-            }
-            Ok(())
-        })
+        let guid = unsafe { *rguid };
+        if guid == GUID_COMPARTMENT_KEYBOARD_OPENCLOSE {
+            return self.guarded("compartment OnChange", None, Ok(()), || {
+                let compartment = self
+                    .inner
+                    .borrow()
+                    .open_close
+                    .as_ref()
+                    .map(|(c, _)| c.clone());
+                if let Some(on) = compartment.as_ref().and_then(mode::read_open) {
+                    setsuna_core::diagnostics::log(format!("open/close compartment: {on}"));
+                    self.set_mode(on, None);
+                }
+                Ok(())
+            });
+        }
+        if guid == mode::COMPARTMENT_INPUTMODE_CONVERSION {
+            return self.guarded("conversion compartment OnChange", None, Ok(()), || {
+                let compartment = self
+                    .inner
+                    .borrow()
+                    .conversion_mode
+                    .as_ref()
+                    .map(|(c, _)| c.clone());
+                if let Some(conv_mode) = compartment.as_ref().and_then(mode::read_conversion) {
+                    setsuna_core::diagnostics::log(format!(
+                        "conversion compartment: {conv_mode:?}"
+                    ));
+                    self.set_conversion_mode(conv_mode, None);
+                }
+                Ok(())
+            });
+        }
+        Ok(())
     }
 }
 

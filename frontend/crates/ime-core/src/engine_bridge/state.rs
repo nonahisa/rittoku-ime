@@ -120,6 +120,14 @@ pub(super) struct RewriteJob {
     pub(super) text: Option<String>,
 }
 
+/// An async translation in flight: its request id, the text it translates, and
+/// whether the live conversion covered the whole reading when it was asked.
+pub(super) struct TranslateJob {
+    pub(super) req_id: u64,
+    pub(super) source: String,
+    pub(super) live: bool,
+}
+
 /// An F6–F10 conversion on screen: the form, the press count (F9 / F10
 /// cycle the case), the text and the candidates it stands in for, which
 /// Space / Escape return to.
@@ -209,6 +217,10 @@ pub(super) struct CompositionState {
     pub(super) corrected_reading: Option<String>,
     pub(super) uncertain_due: Option<Instant>,
     pub(super) uncertain: Option<super::uncertain::Checked>,
+    pub(super) conversion_ahead: Option<(String, Option<Instant>)>,
+    pub(super) translate_due: Option<Instant>,
+    pub(super) translate: Option<TranslateJob>,
+    pub(super) translate_status: bool,
     pub(super) external_shown: std::collections::HashSet<(String, String)>,
 }
 
@@ -261,9 +273,9 @@ pub(super) struct ContextState {
     pub(super) held: Vec<crate::engine_client::AppNotice>,
 }
 
-pub(super) const LIVE_MIN_DISPATCH_CHARS: usize = 3;
-
 pub(super) const END_HOLD_MAX_MS: u64 = 500;
+
+pub(super) const LIVE_SETTLE_MAX_MS: u64 = 50;
 
 /// Frontend and runtime knobs applied to conversions and key handling.
 pub(super) struct BridgeConfig {
@@ -282,6 +294,11 @@ pub(super) struct BridgeConfig {
     /// `[frontend.symbols]` output was typed as. Typed symbols go into the
     /// composition as ASCII, shown per span.
     pub(super) mixed_symbols: HashMap<String, char>,
+    /// All `[frontend.symbols]` reverse-mapped to their ASCII char, plus
+    /// `[frontend.symbols]` itself.
+    pub(super) symbol_to_ascii: HashMap<String, char>,
+    pub(super) symbols: std::collections::BTreeMap<String, String>,
+    pub(super) auto_ascii: bool,
     /// `/command` and the like go to the app (`pass_through_commands`).
     pub(super) pass_commands: bool,
     /// Candidates per page of the frontend's window: what PageUp / PageDown
@@ -303,7 +320,13 @@ pub(super) struct BridgeConfig {
     /// conversions offered by [`super::EngineBridge::suggestions`]).
     pub(super) live_conversion: bool,
     pub(super) mark_uncertain: bool,
+    pub(super) translate_ahead: Option<Duration>,
     pub(super) end_hold: Duration,
+    pub(super) live_min_chars: usize,
+    pub(super) live_settle: Duration,
+    pub(super) uncertain_idle: Duration,
+    pub(super) translate_wait: Duration,
+    pub(super) replace_broken_top: bool,
     pub(super) external: Vec<crate::config::ExternalDictCfg>,
     /// Rewrite mode: the conversion key also asks for a rewrite.
     pub(super) rewrite_mode: bool,
@@ -322,6 +345,12 @@ impl BridgeConfig {
             typo_correction: frontend.typo_correction,
             emoji_enabled: frontend.emoji_candidates,
             mixed_symbols: HashMap::new(),
+            symbol_to_ascii: crate::config::SYMBOL_CHARS
+                .iter()
+                .filter_map(|(name, c)| frontend.symbols.get(*name).map(|s| (s.clone(), *c)))
+                .collect(),
+            symbols: frontend.symbols.clone(),
+            auto_ascii: frontend.auto_ascii,
             pass_commands: frontend.pass_through_commands,
             page_size: 10,
             digit_select: false,
@@ -331,7 +360,15 @@ impl BridgeConfig {
             sentence_case: frontend.sentence_case,
             live_conversion: frontend.live_conversion.unwrap_or(true),
             mark_uncertain: frontend.mark_uncertain,
+            translate_ahead: (frontend.translate_ahead_ms > 0
+                && !frontend.translate_keys.is_empty())
+            .then(|| Duration::from_millis(frontend.translate_ahead_ms)),
             end_hold: Duration::from_millis(frontend.end_hold_ms.min(END_HOLD_MAX_MS)),
+            live_min_chars: frontend.live_min_dispatch_chars.max(1),
+            live_settle: Duration::from_millis(frontend.live_settle_ms.min(LIVE_SETTLE_MAX_MS)),
+            uncertain_idle: Duration::from_millis(frontend.uncertain_idle_ms),
+            translate_wait: Duration::from_millis(frontend.translate_wait_ms.max(100)),
+            replace_broken_top: frontend.replace_broken_top,
             external: frontend.external_dictionaries.clone(),
             rewrite_mode: false,
         }
@@ -342,6 +379,13 @@ impl BridgeConfig {
 pub(super) fn rewriting() -> Action {
     Action::Status {
         text: "書き直し中…".to_string(),
+    }
+}
+
+/// The status while a translation is on its way.
+pub(super) fn translating() -> Action {
+    Action::Status {
+        text: "英訳中…".to_string(),
     }
 }
 

@@ -236,6 +236,9 @@ impl EngineClient for PipeEngineClient {
             reading: reading.to_string(),
             continue_beam,
             analyze: Vec::new(),
+            translate: None,
+            ahead: false,
+            async_translate: false,
             dispatched_at: Instant::now(),
         });
         drop(child);
@@ -270,6 +273,39 @@ impl EngineClient for PipeEngineClient {
             return child.notify(notice);
         }
         self.shared.notice(notice.clone());
+    }
+
+    fn translate(&self, text: &str, timeout: Duration) -> Option<String> {
+        if let Some(child) = lock(&self.fallback.child).as_ref() {
+            return child.translate(text, timeout);
+        }
+        self.shared.translate(text, timeout)
+    }
+
+    fn pretranslate(&self, text: &str) {
+        if let Some(child) = lock(&self.fallback.child).as_ref() {
+            return child.pretranslate(text);
+        }
+        self.shared.pretranslate(text);
+    }
+
+    fn has_translator(&self) -> bool {
+        match lock(&self.fallback.child).as_ref() {
+            Some(child) => child.has_translator(),
+            None => self.shared.has_translator,
+        }
+    }
+
+    fn start_translate(&self, req_id: u64, text: &str) -> bool {
+        if let Some(child) = lock(&self.fallback.child).as_ref() {
+            return child.start_translate(req_id, text);
+        }
+        self.shared.start_translate(req_id, text)
+    }
+
+    fn take_translation(&self) -> Option<(u64, Option<String>)> {
+        let ours = self.shared.take_translation();
+        ours.or_else(|| lock(&self.fallback.child).as_ref()?.take_translation())
     }
 
     fn is_ready(&self) -> bool {
@@ -338,13 +374,23 @@ fn io_loop(
                 match connect(shared, server, target) {
                     Ok(c) => conn = Some(c),
                     Err(e) => {
-                        if pending.analyze.is_empty() {
+                        if pending.analyze.is_empty() && pending.translate.is_none() {
                             // what was queued since goes to the child too
                             lock(&shared.state).pending.get_or_insert(pending);
+                        } else if pending.async_translate {
+                            let _ = post.send((
+                                DaemonResponse {
+                                    id: pending.req_id,
+                                    error: Some("pipe lost".to_string()),
+                                    ..DaemonResponse::default()
+                                },
+                                lock(&shared.state).in_flight.take(),
+                            ));
                         } else {
                             // an analysis is waited for: it gets nothing,
                             // now rather than when its wait ends
-                            *lock(&shared.analyzed) = Some((pending.req_id, None));
+                            *lock(&shared.analyzed) =
+                                Some((pending.req_id, super::Answer::default()));
                             shared.analyzed_cv.notify_all();
                         }
                         return give_up(shared, fallback, target, &e);
@@ -367,17 +413,21 @@ fn io_loop(
                 }
             }
         }
-        match response.and_then(|line| take_response(shared, &line)) {
-            Some(r) => {
-                if post.send(r).is_err() {
-                    return;
+        match response {
+            Some(line) => {
+                if let Some(r) = take_response(shared, &line) {
+                    if post.send(r).is_err() {
+                        return;
+                    }
                 }
             }
             None => {
-                // nothing to post (an error, or the pipe lost twice): the
-                // next request may go
-                lock(&shared.state).in_flight = None;
-                shared.cv.notify_all();
+                // pipe lost twice: release in_flight and wake whoever waited
+                if let Some(r) = super::unanswered(shared) {
+                    if post.send(r).is_err() {
+                        return;
+                    }
+                }
             }
         }
     }

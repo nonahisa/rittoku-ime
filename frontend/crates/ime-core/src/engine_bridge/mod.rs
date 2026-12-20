@@ -55,9 +55,19 @@ use crate::engine_client::EngineClient;
 use crate::learning::Learning;
 use crate::rewrite_client::RewriteClient;
 
+pub use crate::char_forms::InputMode;
 pub use ranking::order_candidates;
 pub use state::LIVE_SETTLE;
 pub use uncertain::SegmentCheck;
+
+/// A keyboard or UI request to switch the active [`InputMode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeSwitch {
+    To(InputMode),
+    ToggleKana,
+    CycleKana,
+    ToggleAlnum,
+}
 
 use state::{
     BridgeConfig, CompositionState, ContextState, FormShown, Phase, UserDictSource, CONTEXT_WINDOW,
@@ -187,6 +197,8 @@ pub enum KeyKind {
     /// F6–F10 (Ctrl+U / I / O / P / T): the composition as hiragana,
     /// katakana, half-width katakana, full / half-width alphanumerics.
     ConvertTo(Form),
+    /// Switch the persistent input mode while preserving any uncommitted buffer.
+    SwitchMode(ModeSwitch),
     Comma,
     Period,
     Exclaim,
@@ -195,6 +207,7 @@ pub enum KeyKind {
 
 pub struct EngineBridge {
     composing: ComposingText,
+    input_mode: InputMode,
     phase: Phase,
     comp: CompositionState,
     ctx: ContextState,
@@ -263,6 +276,7 @@ impl EngineBridge {
     ) -> Self {
         let mut bridge = Self {
             composing: ComposingText::new(),
+            input_mode: InputMode::Hiragana,
             phase: Phase::Empty,
             comp: CompositionState::default(),
             ctx: ContextState::default(),
@@ -299,6 +313,7 @@ impl EngineBridge {
         if let Err(e) = crate::romaji_table::configure(&frontend.romaji_table) {
             crate::diagnostics::log(format!("romaji table: {e}"));
         }
+        crate::segments::set_symbol_segments(frontend.symbol_segments);
         // kana input: letters are kana keys, none of them English
         let kana_keys = crate::romaji_table::active().is_some_and(|t| t.kana_keys);
         let mixed = frontend
@@ -311,9 +326,81 @@ impl EngineBridge {
             // 本物の IME で打つ試しの台本が、打ち始める前にこの行を探す（無ければ打たない）
             crate::diagnostics::log("trial: on（学習・隠した候補・予測は %TEMP%/rittoku-trial、エンジンへの頼みに trial）");
         }
+        bridge.composing.set_auto_ascii(frontend.auto_ascii);
         // つずく read as つづく, by the mixed model's kana model
         bridge.composing.set_voicing(frontend.typo_correction);
         bridge
+    }
+
+    pub fn input_mode(&self) -> InputMode {
+        self.input_mode
+    }
+
+    pub fn set_auto_ascii(&mut self, enabled: bool) {
+        self.cfg.auto_ascii = enabled;
+        self.composing.set_auto_ascii(enabled);
+    }
+
+    /// Switch the persistent input mode while preserving any uncommitted
+    /// buffer, transforming its preedit into `mode` in-place so editing and
+    /// conversion continue without dropping or prematurely committing text.
+    pub fn set_input_mode(&mut self, mode: InputMode) -> Vec<Action> {
+        if mode == self.input_mode {
+            return Vec::new();
+        }
+        self.finish_list_now(true);
+        let mut actions = Vec::new();
+        if let Some(a) = self.cancel_translate() {
+            actions.push(a);
+        }
+        self.input_mode = mode;
+        match &self.phase {
+            Phase::Empty => {
+                self.composing.set_mode(mode);
+            }
+            Phase::Alphabet { buffer } => {
+                let buf = buffer.clone();
+                self.invalidate_engine_results();
+                self.stop_rewrite();
+                self.comp.clear();
+                self.composing.set_raw_text(&buf, mode);
+                self.phase = Phase::Composing {
+                    candidates: Vec::new(),
+                };
+                let candidates = self.dispatch_live();
+                let preedit = self.live_preedit();
+                self.phase = Phase::Composing { candidates };
+                actions.push(Action::UpdatePreedit { text: preedit });
+            }
+            Phase::Converting { .. } => {
+                self.invalidate_engine_results();
+                self.stop_rewrite();
+                self.comp.clear();
+                self.composing.set_mode(mode);
+                self.phase = Phase::Composing {
+                    candidates: Vec::new(),
+                };
+                let candidates = self.dispatch_live();
+                let preedit = self.live_preedit();
+                self.phase = Phase::Composing { candidates };
+                actions.push(Action::HideCandidates);
+                actions.push(Action::UpdatePreedit { text: preedit });
+            }
+            Phase::Composing { .. } => {
+                self.invalidate_engine_results();
+                self.stop_rewrite();
+                self.comp.clear();
+                self.composing.set_mode(mode);
+                self.phase = Phase::Composing {
+                    candidates: Vec::new(),
+                };
+                let candidates = self.dispatch_live();
+                let preedit = self.live_preedit();
+                self.phase = Phase::Composing { candidates };
+                actions.push(Action::UpdatePreedit { text: preedit });
+            }
+        }
+        actions
     }
 
     /// Mixed Japanese / English input with `model` (`None`: off);
@@ -388,6 +475,10 @@ impl EngineBridge {
 
     /// The frontend's candidate window: `page_size` candidates per page,
     /// labelled with digits that pick them when `digit_select`.
+    pub fn page_size(&self) -> usize {
+        self.cfg.page_size
+    }
+
     pub fn set_candidate_paging(&mut self, page_size: usize, digit_select: bool) {
         self.cfg.page_size = page_size.max(1);
         self.cfg.digit_select = digit_select;
@@ -404,6 +495,9 @@ impl EngineBridge {
     /// whole reading. Empty otherwise, and with live conversion on: no
     /// window comes up while typing, the predictions open with Tab only.
     pub fn suggestions(&self) -> Vec<String> {
+        if self.input_mode != InputMode::Hiragana || self.composing.is_ascii_mode() {
+            return Vec::new();
+        }
         match &self.phase {
             Phase::Composing { candidates }
                 if !self.cfg.live_conversion
@@ -566,11 +660,18 @@ impl EngineBridge {
         self.client.as_ref().is_some_and(|c| c.is_alive())
     }
 
+    pub fn has_translator(&self) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(|c| c.is_alive() && c.has_translator())
+    }
+
     pub fn reset_preserving_client(&mut self, frontend: &crate::config::FrontendCfg) {
         let counter = self.req_counter.load(Ordering::Relaxed);
         let client = self.client.take();
         let rewriter = self.rewriter.take();
         let rewrite_mode = self.cfg.rewrite_mode;
+        let input_mode = self.input_mode;
         let (page_size, digit_select, live) = (
             self.cfg.page_size,
             self.cfg.digit_select,
@@ -580,6 +681,8 @@ impl EngineBridge {
         let pairs = std::mem::take(&mut self.reconv.pairs);
         *self = Self::with_frontend(client, frontend);
         self.reconv.pairs = pairs;
+        self.input_mode = input_mode;
+        self.composing.set_mode(input_mode);
         self.req_counter.store(counter, Ordering::Relaxed);
         self.invalidate_engine_results();
         self.set_candidate_paging(page_size, digit_select);
@@ -797,11 +900,11 @@ impl EngineBridge {
             // a command's name goes to the app
             KeyKind::Char(_) if self.ctx.passing && !self.is_active() => false,
             KeyKind::Char(c) => {
-                c.is_ascii_alphabetic()
-                    || c.is_ascii_digit()
-                    || *c == '-'
+                c.is_ascii_graphic()
+                    || ('ぁ'..='ゖ').contains(c)
                     || crate::romaji_table::active().is_some_and(|t| t.uses(*c))
             }
+            KeyKind::SwitchMode(_) => true,
             KeyKind::Comma
             | KeyKind::Period
             | KeyKind::Exclaim
@@ -888,7 +991,7 @@ impl EngineBridge {
             .chain(show)
             .min()
             .map(|t| t.saturating_duration_since(now));
-        [mine, self.end_reveal_for(), self.uncertain_for()]
+        [mine, self.end_reveal_for(), self.uncertain_for(), self.translate_ahead_for()]
             .into_iter()
             .flatten()
             .min()

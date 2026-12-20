@@ -287,6 +287,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   <!-- rittoku: Rittoku IME の面（置き場は作者が決めるまでの仮） -->
   <button type="button" data-page="works" data-desktop>作品・先読み</button>
   <button type="button" data-page="about">更新・報告</button>
+  <button type="button" data-page="advanced">詳細設定</button>
 </div>
 <div class="meta">
   <div class="path" data-version id="version"></div>
@@ -1080,6 +1081,80 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
       <div class="desc">英日混在のモデルのデータ（ODC-By 1.0）・常用漢字表（告示）など</div>
     </div>
     <button id="about_notices">許諾一覧</button>
+  </div>
+</div>
+</div>
+</section>
+
+<section class="page" data-page="advanced">
+<!-- rittoku: 元の 3df15d4 の詳細設定のうち、Rittoku のエンジンで効かない行（英訳・前の文ごとの変換とその長さ・解析器と英訳モデルを手放す時間）と、［変換］の頁にもう有る2行（記号で文節を分ける・記号の隣の数字）と、打った字を記録に残す行は出さない（取り込み。英訳を使うかは作者が決める） -->
+<div class="group">
+<h2>機能のオン／オフ</h2>
+<div class="card">
+  <div class="row">
+    <div class="text">
+      <div class="title">英日混在入力</div>
+      <div class="desc">ローマ字の入力中に英単語をそのまま入力できるようにします。オフにすると、英字はすべてローマ字として扱います。</div>
+    </div>
+    <div class="control" data-switch="frontend.mixed_input"></div>
+  </div>
+  <!-- rittoku: 元の 4187cd5 の auto_ascii は元の詳細設定に行が無い。ここで入・切できるようにした（既定は元と同じ入） -->
+  <div class="row">
+    <div class="text">
+      <div class="title">打ち始めの英字を自動で判別</div>
+      <div class="desc">URL（http://〜）・ファイルの場所（./〜、C:\〜）・--で始まる語・HTTP のような大文字の並びを、打ち始めから英字のまま入力します。</div>
+    </div>
+    <div class="control" data-switch="frontend.auto_ascii"></div>
+  </div>
+  <div class="row">
+    <div class="text">
+      <div class="title">形態素解析器</div>
+      <div class="desc">変換結果を単語に分けます。文節の区切り、紛らわしい箇所の下線、前の文ごとの変換に使います。オフにするとメモリが約 27MB 減りますが、これらも精度が下がるか止まります。</div>
+    </div>
+    <div class="control" data-switch="engine.analyzer"></div>
+  </div>
+  <div class="row">
+    <div class="text">
+      <div class="title">読み補正モデル</div>
+      <div class="desc">打ち間違えた読みを補正して変換し、補正前の読みの候補も出します。</div>
+    </div>
+    <div class="control" data-switch="engine.corrector"></div>
+  </div>
+  <div class="row">
+    <div class="text">
+      <div class="title">崩れた候補の差し替え</div>
+      <div class="desc">変換の先頭が崩れた表記（例: カ事）で、すぐ下に読み辞書がずっと自然とみなす候補があるとき、先頭を入れ替えます。</div>
+    </div>
+    <div class="control" data-switch="frontend.replace_broken_top"></div>
+  </div>
+</div>
+</div>
+<div class="group">
+<h2>数値とタイミング</h2>
+<div class="card">
+  <div class="row" data-range="ui.candidate_window.page_size" data-min="1" data-max="10" data-step="1" data-unit="件">
+    <div class="text">
+      <div class="title">候補 1 ページの件数</div>
+      <div class="desc">候補ウィンドウの 1 ページに並べる候補の数です。既定は 10 件です。</div>
+    </div>
+  </div>
+  <div class="row" data-range="frontend.live_min_dispatch_chars" data-min="1" data-max="10" data-step="1" data-unit="文字">
+    <div class="text">
+      <div class="title">ライブ変換を始める文字数</div>
+      <div class="desc">読みがこの文字数に達してからライブ変換を始めます。短い読みはかなのまま表示します。既定は 3 文字です。</div>
+    </div>
+  </div>
+  <div class="row" data-range="frontend.live_settle_ms" data-min="0" data-max="50" data-step="1" data-unit="ms">
+    <div class="text">
+      <div class="title">キー入力のたびに変換を待つ時間</div>
+      <div class="desc">キーを押すたびに、変換結果をこの時間まで待ってから表示します。間に合えばかなと変換結果を二度描かずに済みます。既定は 4ms です。</div>
+    </div>
+  </div>
+  <div class="row" data-range="frontend.uncertain_idle_ms" data-min="100" data-max="3000" data-step="100" data-unit="ms">
+    <div class="text">
+      <div class="title">紛らわしい箇所に下線を引くまでの待ち時間</div>
+      <div class="desc">入力の手が止まってからこの時間がたつと、紛らわしい箇所を調べて下線を引きます。既定は 600ms です。</div>
+    </div>
   </div>
 </div>
 </div>
@@ -2200,9 +2275,10 @@ function renderApp(a) {
       ? "有効です（現在のキーボードとして使用中）。"
       : "有効ですが、現在は別のキーボードが選択されています。「切り替え」から Setsuna を選べます。";
   const get = (g) => g ? `\nダウンロード対象: ${g.label}（約 ${g.mb} MB）` : "";
+  const tr = a.translator ? `\n翻訳モデル: ${a.translator}` : "";
   $("app_model").textContent = (a.model
-    ? `${a.model}\n読み補正モデル: ${a.corrector ?? "なし"}`
-    : "未ダウンロードです。「ダウンロード」を押して取得してください。") + get(a.get_model);
+    ? `${a.model}\n読み補正モデル: ${a.corrector ?? "なし"}${tr}`
+    : "未ダウンロードです。「ダウンロード」を押して取得してください。" + tr) + get(a.get_model);
   $("app_dicts").textContent = `読み辞書: ${a.lexicon ?? "なし"}\n形態素解析器: ${a.analyzer ?? "なし"}` + get(a.get_dicts);
   // one download at a time; nothing to get when all of it is in place
   for (const [id, g] of [["app_get_model", a.get_model], ["app_get_dicts", a.get_dicts]]) {
@@ -2401,6 +2477,7 @@ window.setsuna = {
     // Keep unsaved edits unless the file is (re)loaded or they were saved.
     if (msg.action === "init" || (msg.action === "save" && msg.ok)) {
       cfg = msg.config;
+      cfg.diagnostics ??= { log_typed_text: false };
       saved = JSON.stringify(cfg);
       canSave = !msg.load_error && msg.path !== null;
       for (const e of document.querySelectorAll("[data-config-path]")) {

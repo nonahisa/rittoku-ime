@@ -146,6 +146,34 @@ pub trait EngineClient {
         None
     }
 
+    fn translate(&self, text: &str, timeout: std::time::Duration) -> Option<String> {
+        let _ = (text, timeout);
+        None
+    }
+
+    fn pretranslate(&self, text: &str) {
+        let _ = text;
+    }
+
+    /// Whether the backend was started with a translator (`--translator`).
+    fn has_translator(&self) -> bool {
+        false
+    }
+
+    /// Queue a non-blocking translation whose result arrives via
+    /// [`Self::take_translation`] after [`Notify`]. Returns `false` when the
+    /// backend does not support async translation or has no translator.
+    fn start_translate(&self, req_id: u64, text: &str) -> bool {
+        let _ = (req_id, text);
+        false
+    }
+
+    /// Take the latest completed async translation: `(req_id, Some(text))` on
+    /// success, `(req_id, None)` on error or empty answer.
+    fn take_translation(&self) -> Option<(u64, Option<String>)> {
+        None
+    }
+
     /// 六徳 IME：確定した字と読みを、エンジンへ知らせる（答えは待たない。アプリ連動の口の段2：エンジンが、作者の許した口のアプリへ
     /// だけ渡す。・5.3）。知らせを受けない backend では何もしない
     fn notify(&self, notice: &AppNotice) {

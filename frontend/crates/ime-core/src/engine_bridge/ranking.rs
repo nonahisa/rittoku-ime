@@ -17,7 +17,30 @@ use super::EngineBridge;
 /// does not has lost a char or put a kana out of place (ゼロプラモデル for
 /// ぜろせんぷらもでる): never the gold over wiki_fresh_v2 and AJIMEE.
 pub fn order_candidates(lexicon: Option<&crate::lexicon::Lexicon>, result: &mut EngineResult) {
-    order_candidates_with(lexicon, result, Order::Whole);
+    order_candidates_with(lexicon, result, Order::Whole, true);
+}
+
+const BROKEN_GAP: f32 = 8.0;
+const BROKEN_WITHIN: f32 = 1.5;
+
+/// rittoku: `as_typed`：打った読みのとおりに読める候補か。読みの直し役が直した読みの候補（さすがっす に 流石です）へは替えない。
+/// 「〜っす」のような台詞の言い方が、打ち間違いと見られて別の言い方に替わるため
+fn repaired(
+    top: usize,
+    order: &[usize],
+    costs: &[Option<f32>],
+    model: &[f32],
+    as_typed: &[bool],
+) -> Option<usize> {
+    let dear = costs.get(top).copied().flatten()?;
+    let at_top = *model.get(top)?;
+    order
+        .iter()
+        .copied()
+        .filter(|&i| i != top && i < model.len() && at_top - model[i] <= BROKEN_WITHIN)
+        .filter(|&i| costs[i].is_some_and(|c| dear - c >= BROKEN_GAP))
+        .filter(|&i| as_typed.get(i).copied().unwrap_or(false))
+        .max_by(|&a, &b| model[a].total_cmp(&model[b]))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +61,7 @@ pub(super) fn order_candidates_with(
     lexicon: Option<&crate::lexicon::Lexicon>,
     result: &mut EngineResult,
     mode: Order,
+    mend: bool,
 ) {
     use unicode_normalization::UnicodeNormalization;
     // the lexicon that judges the engine's candidates: not a partial one,
@@ -47,10 +71,14 @@ pub(super) fn order_candidates_with(
         drop_far_below_top(result);
     }
     let mut n = result.candidates.len();
-    if n < 2 {
+    let reading: Vec<char> = result.reading.nfkc().collect();
+    let words_wanted = ranking.is_some()
+        && mode != Order::Quick
+        && reading.len() <= crate::lexicon::WORD_READING
+        && result.scores.len() == n;
+    if n == 0 || n < 2 && !words_wanted {
         return;
     }
-    let reading: Vec<char> = result.reading.nfkc().collect();
     // the reading corrector's reading, when it changed the one typed: its
     // candidates spell that one out, and the lexicon costs them by it
     let corrected: Option<Vec<char>> = result
@@ -100,13 +128,16 @@ pub(super) fn order_candidates_with(
         let model_top = order.first().copied();
         let r: String = reading.iter().collect();
         let fixed: Option<String> = corrected.as_ref().map(|r| r.iter().collect());
+        let mut as_typed = vec![false; n];
         let judged: Vec<Option<(f32, usize, usize)>> = result
             .candidates
             .iter()
-            .map(|c| {
+            .enumerate()
+            .map(|(i, c)| {
                 let c: String = c.nfkc().collect();
-                lex.cost_and_shape(&c, &r)
-                    .or_else(|| fixed.as_deref().and_then(|f| lex.cost_and_shape(&c, f)))
+                let typed = lex.cost_and_shape(&c, &r);
+                as_typed[i] = typed.is_some();
+                typed.or_else(|| fixed.as_deref().and_then(|f| lex.cost_and_shape(&c, f)))
             })
             .collect();
         let mut costs: Vec<Option<f32>> = judged.iter().map(|j| j.map(|(c, _, _)| c)).collect();
@@ -129,7 +160,8 @@ pub(super) fn order_candidates_with(
         // scored `ADDED_BELOW` under its top: the lexicon's cost places
         // them
         let top = result.scores[0];
-        let conversions = if mode == Order::Whole {
+        let short = r.chars().count() <= crate::lexicon::WORD_READING;
+        let conversions = if mode == Order::Whole && !short {
             lex.convert(&r, crate::lexicon::CONVERSIONS)
         } else {
             Vec::new()
@@ -157,6 +189,35 @@ pub(super) fn order_candidates_with(
             }
             n += 1;
         }
+        let words_from = result.candidates.len();
+        let mut found: Vec<usize> = Vec::new();
+        if short {
+            for (surface, cost, placed) in lex.convert_words(&r, crate::lexicon::WORD_CONVERSIONS) {
+                if cost > cheapest + crate::lexicon::WORDS_OVER {
+                    continue;
+                }
+                if let Some(i) = result
+                    .candidates
+                    .iter()
+                    .position(|c| c.nfkc().eq(surface.chars()))
+                {
+                    found.push(i);
+                    continue;
+                }
+                let shape = lex.cost_and_shape(&surface, &r).map(|(_, p, b)| (p, b));
+                result.candidates.push(surface);
+                scores.push(
+                    top - crate::lexicon::ADDED_BELOW - crate::lexicon::WEIGHT * (placed - cost),
+                );
+                costs.push(Some(cost));
+                shapes.push(shape);
+                if result.reading_pos.len() == n {
+                    result.reading_pos.push(Vec::new());
+                }
+                order.push(n);
+                n += 1;
+            }
+        }
         let best = costs.iter().flatten().fold(f32::INFINITY, |a, &b| a.min(b));
         if best.is_finite() {
             let worst = best + crate::lexicon::MARGIN;
@@ -166,6 +227,8 @@ pub(super) fn order_candidates_with(
             let keep = |i: &usize| {
                 *i == 0
                     || Some(*i) == model_top
+                    || *i >= words_from
+                    || found.contains(i)
                     || costs[*i].is_some_and(|c| c <= worst) && plain(shapes[*i], costs[*i])
                     // オリジナルIME：エンジンの「もしかして」のひらがなの直し（読みとは読めないが落とさない）
                     || crate::kana_candidates::is_typo_fix_of(&r, &result.candidates[*i])
@@ -182,7 +245,12 @@ pub(super) fn order_candidates_with(
                 scores[i] -= crate::lexicon::WEIGHT * c.unwrap_or(worst);
             }
             order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
-            if let Some(pos) = model_top.and_then(|t| order.iter().position(|&i| i == t)) {
+            let first = model_top.map(|t| {
+                mend.then(|| repaired(t, &order, &costs, &result.scores, &as_typed))
+                    .flatten()
+                    .unwrap_or(t)
+            });
+            if let Some(pos) = first.and_then(|t| order.iter().position(|&i| i == t)) {
                 let t = order.remove(pos);
                 scores[t] = order.iter().map(|&i| scores[i]).fold(scores[t], f32::max);
                 order.insert(0, t);
@@ -293,7 +361,7 @@ impl EngineBridge {
             result.pinned = (0..result.candidates.len()).map(|k| at_of.contains(&k)).collect();
             return;
         }
-        order_candidates_with(self.lexicon.as_deref(), result, order);
+        order_candidates_with(self.lexicon.as_deref(), result, order, self.cfg.replace_broken_top);
     }
 
     /// Whether the lexicon's costs would change the order of a result: a

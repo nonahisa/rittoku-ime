@@ -193,9 +193,37 @@ fn profile(name: &str) -> Result<Option<Profile>> {
             processes: &["%ProgramFiles%\\CopilotKeyboard\\"],
             storage: &["%ProgramFiles%\\CopilotKeyboard"],
         },
+        "addy" => Profile {
+            clsid: GUID::from_u128(0x8f3a_4c21_7d5e_4b9a_9e12_4c8b_1d6a_0100),
+            profile: GUID::from_u128(0x8f3a_4c21_7d5e_4b9a_9e12_4c8b_1d6a_0101),
+            on_keys: &[0x16],
+            processes: &["%ProgramFiles%\\Addy IME\\"],
+            storage: &["%ProgramFiles%\\Addy IME"],
+        },
+        "meltype" => Profile {
+            clsid: GUID::from_u128(0x417d_801b_a9bd_4c26_bd16_356a_825a_6998),
+            profile: GUID::from_u128(0x21f6_43f4_72d5_4946_bf70_0a12_6ab5_2d05),
+            on_keys: &[0x16],
+            processes: &["%LOCALAPPDATA%\\Programs\\Meltype\\"],
+            storage: &["%ProgramFiles%\\Meltype", "%LOCALAPPDATA%\\Programs\\Meltype"],
+        },
+        "meltype-flash" => Profile {
+            clsid: GUID::from_u128(0xc540_baf6_88b1_5b30_b524_2c87_02b0_34fc),
+            profile: GUID::from_u128(0x6d01_de9c_8ab3_5cfc_a5c6_1089_3cdf_8762),
+            on_keys: &[0x16],
+            processes: &["%ProgramFiles%\\Meltype-flash\\"],
+            storage: &["%ProgramFiles%\\Meltype-flash"],
+        },
+        "sweet" => Profile {
+            clsid: GUID::from_u128(0x7e1d_3c2a_5b8f_4c1e_9a3d_2f6b_8c4e_1a01),
+            profile: GUID::from_u128(0x7e1d_3c2a_5b8f_4c1e_9a3d_2f6b_8c4e_1a02),
+            on_keys: &[0x16],
+            processes: &["%ProgramFiles%\\SweetIME\\"],
+            storage: &["%ProgramFiles%\\SweetIME", "%LOCALAPPDATA%\\SweetIME"],
+        },
         "none" => return Ok(None),
         _ => bail!(
-            "unknown input method {name} (setsuna, msime, shunti, zeroconvert, fumiori, copilot, azookey, mozkey, none)"
+            "unknown input method {name} (setsuna, msime, shunti, zeroconvert, fumiori, copilot, azookey, mozkey, addy, meltype, meltype-flash, sweet, none)"
         ),
     }))
 }
@@ -912,7 +940,7 @@ pub fn run(args: Args) -> Result<()> {
         let (mut burst, mut space_first, mut space_last) = (Vec::new(), Vec::new(), Vec::new());
         let t0 = Instant::now();
         for (n, row) in rows.iter().enumerate() {
-            let keys = crate::romaji::keys(&row.reading)
+            let keys = setsuna_core::char_forms::keys(&row.reading)
                 .map_err(|c| anyhow::anyhow!("{}: cannot type {c:?}", row.id))?;
             let mut tries = 0;
             let (f, s1, s2a, s2) = loop {
@@ -1012,7 +1040,7 @@ pub fn run(args: Args) -> Result<()> {
             let step = (rows.len() / args.latency_rows).max(1);
             let pause = Duration::from_millis(args.latency_quiet_ms);
             for row in rows.iter().step_by(step).take(args.latency_rows) {
-                let keys = crate::romaji::keys(&row.reading).unwrap_or_default();
+                let keys = setsuna_core::char_forms::keys(&row.reading).unwrap_or_default();
                 let mut tries = 0;
                 let got = loop {
                     let f = new_field(top, rich, &row.context)?;

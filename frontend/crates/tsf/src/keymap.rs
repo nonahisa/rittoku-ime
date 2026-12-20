@@ -1,8 +1,8 @@
 //! Virtual-key → engine key classification.
 
-use setsuna_core::char_forms::Form;
+use setsuna_core::char_forms::{Form, InputMode};
 use setsuna_core::config::typed_symbol;
-use setsuna_core::engine_bridge::KeyKind;
+use setsuna_core::engine_bridge::{KeyKind, ModeSwitch};
 use std::collections::BTreeMap;
 
 /// Windows virtual-key codes we care about. The rest fall through to the host.
@@ -21,6 +21,14 @@ pub fn classify_vk(
         0x09 => Some(KeyKind::Tab),    // VK_TAB
         0x0D => Some(KeyKind::Enter),  // VK_RETURN
         0x1B => Some(KeyKind::Escape), // VK_ESCAPE
+        0x15 if shift => Some(KeyKind::SwitchMode(ModeSwitch::To(InputMode::Katakana))), // VK_KANA
+        0x15 => Some(KeyKind::SwitchMode(ModeSwitch::ToggleKana)), // VK_KANA
+        // rittoku: ［無変換］（0x1D）は入力モードの切り替え（元の 4187cd5 の CycleKana）に使わない。何も打っていないときの
+        // ［無変換］は直前の確定の選び直し（実装の残り 96）で、選び直す物が無いときにモードがカタカナへ
+        // 替わって残ると、気づかずにカタカナで打ち続けてしまう。作者が決めるまで前の動きのまま（取り込み）
+        0xF0 => Some(KeyKind::SwitchMode(ModeSwitch::ToggleAlnum)), // VK_DBE_ALPHANUMERIC
+        0xF1 => Some(KeyKind::SwitchMode(ModeSwitch::To(InputMode::Katakana))), // VK_DBE_KATAKANA
+        0xF2 => Some(KeyKind::SwitchMode(ModeSwitch::To(InputMode::Hiragana))), // VK_DBE_HIRAGANA
         0x20 if shift => Some(KeyKind::ShiftSpace),
         0x20 => Some(KeyKind::Space),                     // VK_SPACE
         0x23 => Some(KeyKind::End),                       // VK_END
@@ -37,8 +45,10 @@ pub fn classify_vk(
         0x25 => Some(KeyKind::Left), // VK_LEFT
         0x26 => Some(KeyKind::Up),   // VK_UP
         0x27 if shift => Some(KeyKind::ShiftRight),
-        0x27 => Some(KeyKind::Right),               // VK_RIGHT
-        0x28 => Some(KeyKind::Down),                // VK_DOWN
+        0x27 => Some(KeyKind::Right), // VK_RIGHT
+        0x28 => Some(KeyKind::Down),  // VK_DOWN
+        0x60..=0x69 => Some(KeyKind::Char((b'0' + (vk - 0x60) as u8) as char)), // VK_NUMPAD0..9
+        0x6D => Some(KeyKind::Char('-')), // VK_SUBTRACT
         0xBD if !shift => Some(KeyKind::Char('-')), // VK_OEM_MINUS: chōon
         _ if typed.is_some_and(|c| c.is_ascii_punctuation() || c == '¥') => {
             let c = typed.unwrap_or_default();
@@ -240,6 +250,31 @@ impl OnOffKeys {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TranslateKeys {
+    keys: Vec<KeySpec>,
+}
+
+impl TranslateKeys {
+    pub fn from_config(f: &setsuna_core::config::FrontendCfg) -> (Self, Vec<String>) {
+        let mut keys = Vec::new();
+        let mut bad = Vec::new();
+        for spec in &f.translate_keys {
+            match parse_key(spec) {
+                Some(k) => keys.push(k),
+                None => bad.push(spec.clone()),
+            }
+        }
+        (Self { keys }, bad)
+    }
+
+    pub fn matches(&self, vk: u32, mods: Mods) -> bool {
+        self.keys
+            .iter()
+            .any(|k| k.mods == mods && k.vks.contains(&vk))
+    }
+}
+
 #[cfg(test)]
 fn default_symbols() -> BTreeMap<String, String> {
     setsuna_core::config::default_symbol_map()
@@ -431,6 +466,44 @@ mod tests {
     }
 
     #[test]
+    fn the_translate_key_is_f11_unless_configured() {
+        // rittoku: Rittoku の既定は英訳のキーが空で、F11 はアプリへ渡る
+        let (keys, bad) = TranslateKeys::from_config(&setsuna_core::config::FrontendCfg::default());
+        assert!(bad.is_empty());
+        assert!(!keys.matches(0x7A, Mods::default()));
+        // 元の既定（F11）を入れたとき
+        let f = setsuna_core::config::FrontendCfg {
+            translate_keys: vec!["F11".into()],
+            ..Default::default()
+        };
+        let (keys, bad) = TranslateKeys::from_config(&f);
+        assert!(bad.is_empty());
+        assert!(keys.matches(0x7A, Mods::default()));
+        assert!(!keys.matches(
+            0x7A,
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            }
+        ));
+        assert!(!keys.matches(0x79, Mods::default()));
+        let f = setsuna_core::config::FrontendCfg {
+            translate_keys: vec!["Ctrl+E".into(), "nope+x".into()],
+            ..Default::default()
+        };
+        let (keys, bad) = TranslateKeys::from_config(&f);
+        assert_eq!(bad, ["nope+x"]);
+        assert!(keys.matches(
+            0x45,
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            }
+        ));
+        assert!(!keys.matches(0x7A, Mods::default()));
+    }
+
+    #[test]
     fn configured_on_off_keys() {
         let f = setsuna_core::config::FrontendCfg {
             toggle_keys: vec!["Ctrl+Space".into(), "nonsense".into()],
@@ -459,6 +532,34 @@ mod tests {
 
     // rittoku: Rittoku IME で足した試しは tests/rittoku.rs
     mod rittoku;
+
+    #[test]
+    fn mode_switch_and_numpad_virtual_keys_classify() {
+        assert_eq!(
+            classify_default(0xF2, false),
+            Some(KeyKind::SwitchMode(ModeSwitch::To(InputMode::Hiragana)))
+        );
+        assert_eq!(
+            classify_default(0xF1, false),
+            Some(KeyKind::SwitchMode(ModeSwitch::To(InputMode::Katakana)))
+        );
+        assert_eq!(
+            classify_default(0x15, false),
+            Some(KeyKind::SwitchMode(ModeSwitch::ToggleKana))
+        );
+        assert_eq!(
+            classify_default(0x15, true),
+            Some(KeyKind::SwitchMode(ModeSwitch::To(InputMode::Katakana)))
+        );
+        assert_eq!(
+            classify_default(0xF0, false),
+            Some(KeyKind::SwitchMode(ModeSwitch::ToggleAlnum))
+        );
+        // rittoku: ［無変換］はモードの切り替えに使わない（上の classify の注）
+        assert_eq!(classify_default(0x1D, false), None);
+        assert_eq!(classify_default(0x65, false), Some(KeyKind::Char('5')));
+        assert_eq!(classify_default(0x6D, false), Some(KeyKind::Char('-')));
+    }
 }
 
 // rittoku: Rittoku IME で足した項目は rittoku.rs（構造の整理 2.1）

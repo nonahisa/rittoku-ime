@@ -303,9 +303,13 @@ fn each_commit_is_told_to_the_engine_but_not_from_a_private_field() {
     bridge.handle_shifted_alpha('A');
     bridge.handle_shifted_alpha('B');
     bridge.handle_enter();
+    // 英字のあとの記号で英字が確定するのは、打ち始めの英字の自動の判別（auto_ascii、既定は入）が切のとき。入のときは
+    // 「C「」が英字の打ちかけのまま残り、Escape で消える（元の 4187cd5 の動き）
+    bridge.set_auto_ascii(false);
     bridge.handle_shifted_alpha('C');
     bridge.handle_punctuation("「");
     bridge.handle_escape();
+    bridge.set_auto_ascii(true);
     // 何も打っていない Space（既定の full_width_space は入）で全角の空白
     bridge.handle_space();
     let got: Vec<(String, String)> = mock.state.commits.borrow().clone();
@@ -1394,3 +1398,32 @@ fn held_notices_go_once_the_text_has_landed() {
     assert_eq!(told(&mock).len(), 1, "入らなかった字は知らせない");
     assert_eq!(bridge.committed_before_caret(), None);
 }
+
+/// 元の 4187cd5（取り込み）：候補を選んでいる途中・F6〜F10 の形を見せている途中に字のキーを押すと、いまのを確定して次を打ち始める。
+/// その確定も、Enter の確定と同じく確定の知らせ（アプリ連動の口）に乗る
+#[test]
+fn a_commit_by_the_next_key_is_told_as_any_commit() {
+    let (mut bridge, mock) = bridge_with_mock();
+    type_str(&mut bridge, "kisha");
+    mock.set_result("きしゃ", &["記者", "汽車"]);
+    bridge.apply_async_result();
+    bridge.handle_space();
+    bridge.handle_down();
+    bridge.handle_char('n');
+    let t = told(&mock);
+    assert_eq!(t.len(), 1, "{t:?}");
+    assert_eq!(t[0].0, "汽車");
+    assert_eq!(t[0].1, vec![("汽車".to_string(), "きしゃ".to_string(), "candidate")]);
+    // F7 のカタカナを見せている途中の数字のキー
+    bridge.handle_enter();
+    let (mut bridge, mock) = bridge_with_mock();
+    type_str(&mut bridge, "kasano");
+    mock.set_result("かさの", &["傘の"]);
+    bridge.apply_async_result();
+    bridge.handle_convert_to(Form::Katakana);
+    bridge.handle_char('5');
+    let t = told(&mock);
+    assert_eq!(t.len(), 1, "{t:?}");
+    assert_eq!(t[0].0, "カサノ");
+}
+

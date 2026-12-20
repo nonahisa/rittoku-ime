@@ -29,7 +29,7 @@
 //! The model files are counts: `kana.tsv` (`<n-gram>\t<count>`, n = 1..3,
 //! `^` a reading's start, `0` any digit, `#` any other character) and
 //! `latin.tsv` (`<word>\t<count in Japanese text>\t<count in English text>`),
-//! with `params.txt` (`name=value` lines) overriding [`MixedParams`]. The
+//! with `params.txt` (`name=value` lines) overriding `MixedParams`. The
 //! names dictionary (`<name as written>\t<weight>` lines, the weight in
 //! (0, 1], 1 for the best known) is a file of its own.
 
@@ -59,7 +59,7 @@ pub struct Span {
 }
 
 #[derive(Debug, Clone)]
-pub struct MixedParams {
+pub(crate) struct MixedParams {
     pub switch_in: f64,
     pub switch_out: f64,
     /// An English span right after another (no space between).
@@ -166,6 +166,7 @@ impl Default for MixedParams {
 }
 
 impl MixedParams {
+    #[cfg(feature = "tuning")]
     pub const NAMES: [&'static str; 25] = [
         "switch_in",
         "switch_out",
@@ -241,6 +242,7 @@ impl MixedParams {
     }
 
     /// `name=value` lines.
+    #[cfg(feature = "tuning")]
     pub fn to_text(&self) -> String {
         let mut p = self.clone();
         Self::NAMES
@@ -262,7 +264,8 @@ pub struct MixedModel {
     /// word too: OK, Word).
     names: FastMap<String, (String, f64, bool)>,
     romaji_names: FastMap<String, (String, f64, bool)>,
-    pub params: MixedParams,
+    cased_names: Vec<String>,
+    pub(crate) params: MixedParams,
     /// The reading lexicon's cost of kana `kana_words` asked for, by the
     /// lexicon's monotonic id and the kana: typing asks again for the same
     /// at each key.
@@ -405,6 +408,7 @@ impl MixedModel {
             tables,
             names: FastMap::default(),
             romaji_names: FastMap::default(),
+            cased_names: Vec::new(),
             params,
             lexicon_costs: Mutex::default(),
         })
@@ -416,7 +420,7 @@ impl MixedModel {
     /// lowercase form the heavier wins. A
     /// name that reads as romaji all through (`sushi`, `toyota`) is left
     /// out: typed in lowercase it is Japanese.
-    pub fn add_names(&mut self, tsv: &str) {
+    pub(crate) fn add_names(&mut self, tsv: &str) {
         self.put_names(tsv, false);
     }
 
@@ -459,6 +463,28 @@ impl MixedModel {
                 *entry = (name.to_string(), weight, common);
             }
         }
+        let mut cased: Vec<String> = self
+            .names
+            .values()
+            .chain(self.romaji_names.values())
+            .map(|(name, _, _)| name)
+            .filter(|n| {
+                n.as_bytes()
+                    .windows(2)
+                    .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+            })
+            .cloned()
+            .collect();
+        cased.sort_unstable();
+        cased.dedup();
+        self.cased_names = cased;
+    }
+
+    fn starts_a_cased_name(&self, typed: &str) -> bool {
+        let at = self.cased_names.partition_point(|n| n.as_str() < typed);
+        self.cased_names
+            .get(at)
+            .is_some_and(|n| n.starts_with(typed))
     }
 
     /// The spans of `typed` (a space separates spans and belongs to none).
@@ -787,8 +813,7 @@ impl MixedModel {
     /// or `None` for each char), and the cost of the best segmentation so,
     /// before its spans are read again (particles split, words protected):
     /// what the bench's `gap` compares a case's expected reading with.
-    #[doc(hidden)]
-    pub fn segment_masked(
+    pub(crate) fn segment_masked(
         &self,
         typed: &str,
         before: Option<&str>,
@@ -1452,20 +1477,20 @@ impl MixedModel {
         // known word typed so, `toSS` for toss, is romaji and an acronym), or
         // camel-cased (`PayPay`, `iPhone`).
         let typed = piece.typed.as_bytes();
-        let ie =
-            typed.len() >= 3 && matches!(typed[0], b'i' | b'e') && typed[1].is_ascii_uppercase();
+        let ie = typed.len() >= if prefix { 2 } else { 3 }
+            && matches!(typed[0], b'i' | b'e')
+            && typed[1].is_ascii_uppercase();
+        let written = written || prefix && self.starts_a_cased_name(&piece.typed);
         let breaks = if written || known > 0.0 && ie {
             0.0
         } else {
             p.case_break * piece.breaks as f64
         };
-        let camel = if written || known > 0.0 {
+        let camel = if written || known > 0.0 && ie {
             0.0
         } else {
-            // a capital ending the word after lowercase (`kunoT` + さま)
-            let end =
-                !prefix && piece.last[0].is_ascii_lowercase() && piece.last[1].is_ascii_uppercase();
-            p.camel * (piece.camel + usize::from(end)) as f64
+            let end = piece.last[0].is_ascii_lowercase() && piece.last[1].is_ascii_uppercase();
+            p.camel * piece.camel as f64 + if end { p.upper.max(p.camel) } else { 0.0 }
         };
         breaks + camel + oov - prob.max(f64::MIN_POSITIVE).ln()
     }
@@ -1486,8 +1511,8 @@ impl MixedModel {
     }
 
     /// `known` of `word` in any case (for the bench).
-    #[doc(hidden)]
-    pub fn frequency(&self, word: &str) -> Option<f64> {
+    #[cfg(feature = "tuning")]
+    pub(crate) fn frequency(&self, word: &str) -> Option<f64> {
         self.known(&word.to_ascii_lowercase())
     }
 
@@ -2519,6 +2544,62 @@ pub fn render(typed: &str, spans: &[Span], fin: bool) -> String {
     text + &pending
 }
 
+#[cfg(feature = "tuning")]
+pub mod tuning {
+    use anyhow::Result;
+
+    use super::{Lang, MixedModel, MixedParams, Span};
+
+    pub const PARAMS: [&str; MixedParams::NAMES.len()] = MixedParams::NAMES;
+
+    pub trait Tuning {
+        fn param(&mut self, name: &str) -> Option<&mut f64>;
+        fn set_param(&mut self, assignment: &str) -> Result<()>;
+        fn params_text(&self) -> String;
+        fn add_names(&mut self, tsv: &str);
+        fn segment_masked(
+            &self,
+            typed: &str,
+            before: Option<&str>,
+            fin: bool,
+            mask: Option<&[Option<Lang>]>,
+        ) -> (Vec<Span>, f64);
+        fn frequency(&self, word: &str) -> Option<f64>;
+    }
+
+    impl Tuning for MixedModel {
+        fn param(&mut self, name: &str) -> Option<&mut f64> {
+            self.params.field(name)
+        }
+
+        fn set_param(&mut self, assignment: &str) -> Result<()> {
+            self.params.set(assignment)
+        }
+
+        fn params_text(&self) -> String {
+            self.params.to_text()
+        }
+
+        fn add_names(&mut self, tsv: &str) {
+            MixedModel::add_names(self, tsv)
+        }
+
+        fn segment_masked(
+            &self,
+            typed: &str,
+            before: Option<&str>,
+            fin: bool,
+            mask: Option<&[Option<Lang>]>,
+        ) -> (Vec<Span>, f64) {
+            MixedModel::segment_masked(self, typed, before, fin, mask)
+        }
+
+        fn frequency(&self, word: &str) -> Option<f64> {
+            MixedModel::frequency(self, word)
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -3111,6 +3192,34 @@ IME", "「IME"] {
             Some((Lang::En, 6, 9)),
             "{spans:?}"
         );
+    }
+
+    #[test]
+    fn a_capital_typed_after_romaji_is_a_letter_of_its_own() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/mixed");
+        let mut m = MixedModel::load(&dir).unwrap();
+        m.add_bundled_names();
+        for (typed, want) in [
+            ("annA", "あんA"),
+            ("kannA", "かんA"),
+            ("sennA", "せんA"),
+            ("annB", "あんB"),
+            ("annAdeikou.", "あんAでいこう。"),
+            ("iPhonewokatta", "iPhoneをかった"),
+            ("macOSnoupdate", "macOSのupdate"),
+            ("appude-tohaiOSbann", "あっぷでーとはiOSばん"),
+        ] {
+            assert_eq!(cased(&m, typed, None), want, "{typed}");
+        }
+        for (typed, want) in [
+            ("annA", "あんA"),
+            ("kannA", "かんA"),
+            ("iPh", "iPh"),
+            ("macO", "macO"),
+        ] {
+            let spans = m.segment(typed, None, false);
+            assert_eq!(render(typed, &spans, false), want, "{typed} {spans:?}");
+        }
     }
 
     /// A word romaji reads wholly as kana is English where the lexicon

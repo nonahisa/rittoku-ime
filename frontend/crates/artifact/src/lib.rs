@@ -500,7 +500,7 @@ pub struct AnalyzerDictionaryArtifact {
     pub format: String,
 }
 
-/// One in vibrato-packed's layout (`vendor/vibrato-packed`), zstd-compressed;
+/// One in vibrato-packed's layout (`crates/vibrato-packed`), zstd-compressed;
 /// its features are codes the manifest's `packed` table reads.
 pub const DICTIONARY_PACKED: &str = "vibrato-packed-zstd";
 
@@ -579,6 +579,54 @@ impl AnalyzerManifest {
             dictionary_format: file.dictionary.format,
             packed: file.packed,
             analyze_defaults: file.analyze_defaults,
+        })
+    }
+}
+
+pub const TRANSLATOR_SCHEMA: &str = "setsuna-ja2en-v1";
+pub const TRANSLATOR_FAMILY: &str = "encdec_ar";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TranslatorManifestFile {
+    #[allow(dead_code)]
+    schema: String,
+    #[allow(dead_code)]
+    model_family: String,
+    name: String,
+    weights: PathBuf,
+    pieces: PathBuf,
+    #[serde(default)]
+    source: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TranslatorManifest {
+    pub manifest_path: PathBuf,
+    pub name: String,
+    pub weights_path: PathBuf,
+    pub pieces_path: PathBuf,
+    pub source: Option<serde_json::Value>,
+}
+
+impl TranslatorManifest {
+    pub fn load(path: &Path) -> Result<Self> {
+        let (envelope, value) = read_manifest(path)?;
+        anyhow::ensure!(
+            envelope.schema == TRANSLATOR_SCHEMA && envelope.model_family == TRANSLATOR_FAMILY,
+            "manifest {} is {}/{}, expected {TRANSLATOR_SCHEMA}/{TRANSLATOR_FAMILY}",
+            path.display(),
+            envelope.schema,
+            envelope.model_family
+        );
+        let file: TranslatorManifestFile = serde_json::from_value(value)
+            .with_context(|| format!("parse translator manifest {}", path.display()))?;
+        Ok(Self {
+            manifest_path: path.to_path_buf(),
+            name: file.name,
+            weights_path: file_within(path, &file.weights, "weights")?,
+            pieces_path: file_within(path, &file.pieces, "pieces")?,
+            source: file.source,
         })
     }
 }
@@ -993,5 +1041,29 @@ mod tests {
             let m = write(&dir, name, &text);
             assert!(AnalyzerManifest::load(&m).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn a_translator_manifest_may_say_where_its_weights_came_from() {
+        let dir = temp_dir("translator");
+        std::fs::write(dir.join("t.safetensors"), b"").unwrap();
+        std::fs::write(dir.join("t.pieces.tsv"), b"").unwrap();
+        let body = |extra: &str| {
+            format!(
+                r#"{{"schema":"{TRANSLATOR_SCHEMA}","model_family":"{TRANSLATOR_FAMILY}","name":"t","weights":"t.safetensors","pieces":"t.pieces.tsv"{extra}}}"#
+            )
+        };
+        let plain = TranslatorManifest::load(&write(&dir, "plain.json", &body(""))).unwrap();
+        assert_eq!(plain.source, None);
+        let m = write(
+            &dir,
+            "source.json",
+            &body(r#","source":{"dev_name":"d","step":6000}"#),
+        );
+        let t = TranslatorManifest::load(&m).unwrap();
+        assert_eq!(t.weights_path, dir.join("t.safetensors"));
+        assert_eq!(t.source.unwrap()["step"], 6000);
+        let unknown = write(&dir, "unknown.json", &body(r#","extra":1"#));
+        assert!(TranslatorManifest::load(&unknown).is_err());
     }
 }

@@ -12,7 +12,7 @@ use crate::keymap::{classify_vk, Mods, OnOff};
 use crate::placement::Rect;
 use crate::tsf::edit_session::ActionEditSession;
 use crate::tsf::text_input_processor::SetsunaTextService_Impl;
-use setsuna_core::engine_bridge::{Action, KeyKind, LIVE_SETTLE};
+use setsuna_core::engine_bridge::{Action, KeyKind};
 
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // OnPreservedKey takes *const GUID per the TSF interface
 impl ITfKeyEventSink_Impl for SetsunaTextService_Impl {
@@ -192,6 +192,14 @@ impl SetsunaTextService_Impl {
             return self.switch_by_key(role, pic);
         }
 
+        if self.translate_key(vk) {
+            let outcome = self.inner.borrow_mut().engine.handle_translate();
+            if let Some(context) = pic {
+                apply_actions(self, context, outcome.actions)?;
+            }
+            return Ok(BOOL::from(outcome.consumed));
+        }
+
         if let Some(form) = self.ctrl_conversion(vk) {
             let outcome = self.inner.borrow_mut().engine.handle_convert_to(form);
             if let Some(context) = pic {
@@ -318,6 +326,7 @@ impl SetsunaTextService_Impl {
             }
         }
 
+        let mut mode_changed = None;
         let outcome = {
             let mut inner = self.inner.borrow_mut();
             // rittoku: 変換キーのメニューのあいだのキー（ほかの handle_* より先）
@@ -361,6 +370,11 @@ impl SetsunaTextService_Impl {
                 KeyKind::ShiftTab => inner.engine.handle_tab(true),
                 KeyKind::ShiftSpace => inner.engine.handle_shift_space(),
                 KeyKind::ConvertTo(form) => inner.engine.handle_convert_to(form),
+                KeyKind::SwitchMode(switch) => {
+                    let out = inner.engine.handle_switch_mode(switch);
+                    mode_changed = Some(inner.engine.input_mode());
+                    out
+                }
                 KeyKind::Comma => inner.engine.handle_punctuation("、"),
                 KeyKind::Period => inner.engine.handle_punctuation("。"),
                 KeyKind::Exclaim => inner.engine.handle_punctuation("！"),
@@ -375,6 +389,9 @@ impl SetsunaTextService_Impl {
             }
             outcome
         };
+        if let Some(new_mode) = mode_changed {
+            self.sync_conversion_compartment(new_mode);
+        }
 
         if !outcome.consumed {
             setsuna_core::diagnostics::log("OnKeyDown not consumed");
@@ -383,7 +400,11 @@ impl SetsunaTextService_Impl {
         }
 
         if let Some(context) = pic {
-            let settled = self.inner.borrow_mut().engine.settle_live(LIVE_SETTLE);
+            let settled = {
+                let mut inner = self.inner.borrow_mut();
+                let wait = inner.engine.live_settle();
+                inner.engine.settle_live(wait)
+            };
             if !settled.is_empty() {
                 setsuna_core::diagnostics::log("OnKeyDown: the conversion came in");
             }
@@ -399,7 +420,7 @@ impl SetsunaTextService_Impl {
     /// Whether the IME eats `vk` (the `OnTestKeyDown` answer): what
     /// `key_down` will do with it.
     fn test_key_down(&self, pic: Option<&ITfContext>, vk: u32) -> bool {
-        if self.on_off_role(vk).is_some() {
+        if self.on_off_role(vk).is_some() || self.translate_key(vk) {
             return true;
         }
         if self.ctrl_conversion(vk).is_some() || self.ctrl_forget(vk) || self.commit_then_pass(vk) {
@@ -465,6 +486,18 @@ impl SetsunaTextService_Impl {
             win: win_down(),
         };
         self.inner.try_borrow().ok()?.on_off_keys.role(vk, mods)
+    }
+
+    fn translate_key(&self, vk: u32) -> bool {
+        let mods = Mods {
+            ctrl: ctrl_down(),
+            shift: shift_down(),
+            alt: alt_down(),
+            win: win_down(),
+        };
+        self.inner.try_borrow().ok().is_some_and(|i| {
+            i.enabled && i.engine.is_active() && i.translate_keys.matches(vk, mods)
+        })
     }
 
     /// An on / off key was pressed: the user's choice, kept from then on
@@ -674,6 +707,56 @@ impl SetsunaTextService_Impl {
             }
         }
     }
+
+    /// Update the thread's `GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION`
+    /// compartment and language-bar indicator when a key switches `InputMode`.
+    pub(crate) fn sync_conversion_compartment(&self, mode: setsuna_core::char_forms::InputMode) {
+        let (compartment, client_id, state) = {
+            let inner = self.inner.borrow();
+            (
+                inner.conversion_mode.as_ref().map(|(c, _)| c.clone()),
+                inner.client_id,
+                inner.mode.as_ref().map(|(s, _)| s.clone()),
+            )
+        };
+        if let Some(state) = state {
+            state.set_input_mode(mode);
+        }
+        if let Some(c) = compartment {
+            if crate::tsf::mode::read_conversion(&c) != Some(mode) {
+                let _ = crate::tsf::mode::write_conversion(&c, client_id, mode);
+            }
+        }
+    }
+
+    /// Apply a conversion-mode change (from `GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION`
+    /// or host API) while preserving and re-rendering any uncommitted buffer in-place.
+    pub(crate) fn set_conversion_mode(
+        &self,
+        mode: setsuna_core::char_forms::InputMode,
+        pic: Option<&ITfContext>,
+    ) {
+        let (actions, state) = {
+            let mut inner = self.inner.borrow_mut();
+            let state = inner.mode.as_ref().map(|(s, _)| s.clone());
+            if inner.engine.input_mode() == mode {
+                (Vec::new(), state)
+            } else {
+                (inner.engine.set_input_mode(mode), state)
+            }
+        };
+        if let Some(state) = state {
+            state.set_input_mode(mode);
+        }
+        if !actions.is_empty() {
+            let context = pic
+                .cloned()
+                .or_else(|| crate::tsf::text_input_processor::focused_context(self));
+            if let Some(context) = &context {
+                let _ = apply_actions(self, context, actions);
+            }
+        }
+    }
 }
 
 fn shift_down() -> bool {
@@ -829,6 +912,10 @@ fn apply_actions_inner(
                         running_last = key;
                         edit_actions.push(a);
                     }
+                }
+                Action::Commit { .. } | Action::EndComposition => {
+                    running_last.clear();
+                    edit_actions.push(a);
                 }
                 _ => edit_actions.push(a),
             }

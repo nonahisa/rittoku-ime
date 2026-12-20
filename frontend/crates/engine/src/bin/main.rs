@@ -3,8 +3,10 @@
 //! Drives a `setsuna_engine::EngineSession` from JSONL stdio (daemon mode)
 //! or a named pipe shared by every app of a Windows login (serve mode, the same
 //! lines). With `--analyzer`, the daemon also answers `analyze`
-//! requests (text -> words with their readings, `setsuna_analyzer`), so the
-//! one process a login shares holds the analyzer's dictionary once.
+//! requests (text -> words with their readings, `setsuna_analyzer`), and with
+//! `--translator`, `translate` / `pretranslate` requests (Japanese -> English,
+//! `setsuna_engine::translate`), so the one process a login shares holds their
+//! weights once.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -17,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use setsuna_analyzer::{Analyzer, Token};
 use setsuna_artifact::CtcNatManifest;
 use setsuna_engine::candidate::identity_pos;
+use setsuna_engine::translate::background::Background;
+use setsuna_engine::translate::Translator;
 use setsuna_engine::{Candidate, CandidateSource, ConversionRequest, EngineSession};
 
 #[derive(Parser, Debug)]
@@ -76,6 +80,9 @@ struct EngineArgs {
     #[arg(long)]
     analyzer: Option<PathBuf>,
 
+    #[arg(long)]
+    translator: Option<PathBuf>,
+
     /// A reading corrector's manifest, run before each conversion: a reading with a slip is converted as it
     /// reads it, the reading as typed offered too. Default: the model's own
     /// corrector, if its manifest carries one.
@@ -88,6 +95,21 @@ struct EngineArgs {
     /// corrector's own (its manifest's).
     #[arg(long, allow_negative_numbers = true)]
     corrector_threshold: Option<f32>,
+
+    #[arg(long, default_value_t = 32)]
+    context_chars: usize,
+
+    #[arg(long, default_value_t = 24)]
+    context_reading_max: usize,
+
+    #[arg(long, default_value_t = 120)]
+    analyzer_idle_secs: u64,
+
+    #[arg(long, default_value_t = 300)]
+    translator_idle_secs: u64,
+
+    #[arg(long)]
+    translate_whole: bool,
 }
 
 fn build_session(args: &EngineArgs) -> Result<EngineSession> {
@@ -131,6 +153,7 @@ fn decode_one(
     context: &str,
     reading: &str,
     continue_beam: usize,
+    said: Option<(&str, &str)>,
 ) -> Result<Decoded> {
     if reading.is_empty() {
         let empty = Candidate {
@@ -144,11 +167,15 @@ fn decode_one(
             corrected_reading: None,
         });
     }
-    let set = session.convert(ConversionRequest {
+    let request = ConversionRequest {
         context,
         reading,
         continue_beam,
-    })?;
+    };
+    let set = match said {
+        Some((text, read)) => session.convert_after(request, text, read)?,
+        None => session.convert(request)?,
+    };
     let mut cands = set.candidates;
     if cands.is_empty() {
         cands.push(Candidate {
@@ -189,6 +216,19 @@ struct Request {
     /// Texts to analyze instead of a conversion.
     #[serde(default)]
     analyze: Option<Vec<Analyze>>,
+    #[serde(default)]
+    translate: Option<String>,
+    #[serde(default)]
+    pretranslate: Option<String>,
+}
+
+#[derive(Serialize, Debug)]
+struct TranslateResponse<'a> {
+    id: u64,
+    translation: String,
+    engine_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -303,12 +343,13 @@ struct Ready {
     top_k: usize,
     /// `analyze` requests are answered (once the analyzer has loaded).
     analyzer: bool,
+    translator: bool,
 }
 
-/// How long the analyzer stays loaded with nothing asked of the engine
-/// (`AnalyzerSlot`), and how often that is looked at.
-const ANALYZER_IDLE: Duration = Duration::from_secs(120);
 const ANALYZER_CHECK: Duration = Duration::from_secs(15);
+const TRANSLATOR_WAIT: Duration = Duration::from_secs(10);
+const TRANSLATE_TIME: Duration = Duration::from_secs(5);
+const MAX_TRANSLATE_CHARS: usize = 1024;
 
 /// The analyzer: loaded on a thread of its own once anything is asked (a
 /// conversion: the user types, and segment editing, which asks for
@@ -316,45 +357,81 @@ const ANALYZER_CHECK: Duration = Duration::from_secs(15);
 /// second, which no conversion waits for), and let go by a thread of its own
 /// once nothing has been asked for `ANALYZER_IDLE`. Its dictionary is 27 MB
 /// of the engine's 59, and stays loaded only while the IME is in use.
-#[derive(Clone)]
-struct AnalyzerSlot {
+struct LazySlot<T> {
+    what: &'static str,
     manifest: PathBuf,
-    slot: Arc<Mutex<Slot>>,
+    load: fn(&std::path::Path) -> Result<T>,
+    slot: Arc<Mutex<Slot<T>>>,
 }
 
-struct Slot {
-    state: SlotState,
+impl<T> Clone for LazySlot<T> {
+    fn clone(&self) -> Self {
+        Self {
+            what: self.what,
+            manifest: self.manifest.clone(),
+            load: self.load,
+            slot: self.slot.clone(),
+        }
+    }
+}
+
+type AnalyzerSlot = LazySlot<Analyzer>;
+type TranslatorSlot = LazySlot<Translator>;
+
+struct Slot<T> {
+    state: SlotState<T>,
     last_asked: Instant,
 }
 
-enum SlotState {
+enum SlotState<T> {
     Unloaded,
     Loading,
-    Ready(Arc<Analyzer>),
+    Ready(Arc<T>),
     Failed(String),
 }
 
 impl AnalyzerSlot {
-    fn new(manifest: PathBuf) -> Self {
+    fn new(manifest: PathBuf, idle: Duration) -> Self {
+        LazySlot::with("analyzer", manifest, Analyzer::from_manifest_path, idle)
+    }
+}
+
+impl TranslatorSlot {
+    fn translator(manifest: PathBuf, idle: Duration) -> Self {
+        LazySlot::with("translator", manifest, Translator::from_manifest_path, idle)
+    }
+}
+
+impl<T: Send + Sync + 'static> LazySlot<T> {
+    fn with(
+        what: &'static str,
+        manifest: PathBuf,
+        load: fn(&std::path::Path) -> Result<T>,
+        idle: Duration,
+    ) -> Self {
         let slot = Arc::new(Mutex::new(Slot {
             state: SlotState::Unloaded,
             last_asked: Instant::now(),
         }));
-        // until the slot goes
         let watched = Arc::downgrade(&slot);
         std::thread::spawn(move || loop {
             std::thread::sleep(ANALYZER_CHECK);
             let Some(slot) = watched.upgrade() else {
                 return;
             };
-            if release_if_idle(&slot) {
-                eprintln!("[engine] analyzer let go: nothing asked for {ANALYZER_IDLE:?}");
+            if release_if_idle(&slot, idle) {
+                eprintln!("[engine] {what} let go: nothing asked for {idle:?}");
             }
         });
-        Self { manifest, slot }
+        Self {
+            what,
+            manifest,
+            load,
+            slot,
+        }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Slot> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Slot<T>> {
         lock_slot(&self.slot)
     }
 
@@ -367,20 +444,25 @@ impl AnalyzerSlot {
             return;
         }
         slot.state = SlotState::Loading;
-        let (shared, manifest) = (self.slot.clone(), self.manifest.clone());
+        let (shared, manifest, load, what) = (
+            self.slot.clone(),
+            self.manifest.clone(),
+            self.load,
+            self.what,
+        );
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let next = match Analyzer::from_manifest_path(&manifest) {
+            let next = match load(&manifest) {
                 Ok(a) => {
                     eprintln!(
-                        "[engine] analyzer {} loaded in {:.2} s",
+                        "[engine] {what} {} loaded in {:.2} s",
                         manifest.display(),
                         t0.elapsed().as_secs_f64()
                     );
                     SlotState::Ready(Arc::new(a))
                 }
                 Err(e) => {
-                    eprintln!("[engine] analyzer {}: {e:#}", manifest.display());
+                    eprintln!("[engine] {what} {}: {e:#}", manifest.display());
                     SlotState::Failed(format!("{e:#}"))
                 }
             };
@@ -390,25 +472,53 @@ impl AnalyzerSlot {
 
     /// The analyzer, an analysis asked: loaded now, or not yet (its load
     /// started).
-    fn get(&self) -> Result<Arc<Analyzer>, String> {
+    fn get(&self) -> Result<Arc<T>, String> {
         self.warm();
         match &self.lock().state {
             SlotState::Ready(a) => Ok(a.clone()),
             SlotState::Failed(e) => Err(e.clone()),
-            SlotState::Unloaded | SlotState::Loading => Err("analyzer loading".to_string()),
+            SlotState::Unloaded | SlotState::Loading => Err(format!("{} loading", self.what)),
+        }
+    }
+
+    fn wait(&self, timeout: Duration) -> Result<Arc<T>, String> {
+        let t0 = Instant::now();
+        loop {
+            match self.get() {
+                Err(e) if e.ends_with(" loading") && t0.elapsed() < timeout => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                r => return r,
+            }
         }
     }
 }
 
-fn lock_slot(slot: &Mutex<Slot>) -> std::sync::MutexGuard<'_, Slot> {
+fn translations_of(slot: TranslatorSlot, whole: bool) -> Background {
+    Background::new(Box::new(move |text, stop| {
+        let translated = |t: &Translator| {
+            if whole {
+                t.translate_whole_until(text, stop)
+            } else {
+                t.translate_until(text, stop)
+            }
+        };
+        match slot.wait(TRANSLATOR_WAIT) {
+            Ok(t) => translated(&t).map_err(|e| format!("{e:#}")).transpose(),
+            Err(e) => Some(Err(e)),
+        }
+    }))
+}
+
+fn lock_slot<T>(slot: &Mutex<Slot<T>>) -> std::sync::MutexGuard<'_, Slot<T>> {
     slot.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Let the analyzer go when nothing has been asked for `ANALYZER_IDLE`
 /// (one being used goes once its analysis is done); true when it went.
-fn release_if_idle(slot: &Mutex<Slot>) -> bool {
+fn release_if_idle<T>(slot: &Mutex<Slot<T>>, idle: Duration) -> bool {
     let mut slot = lock_slot(slot);
-    if slot.last_asked.elapsed() < ANALYZER_IDLE || !matches!(slot.state, SlotState::Ready(_)) {
+    if slot.last_asked.elapsed() < idle || !matches!(slot.state, SlotState::Ready(_)) {
         return false;
     }
     slot.state = SlotState::Unloaded;
@@ -441,10 +551,48 @@ fn tail(s: &str, max: usize) -> &str {
     }
 }
 
+fn said_text(context: &str, chars: usize) -> &str {
+    let line = context.rsplit('\n').next().unwrap_or("");
+    let window = tail(line, chars);
+    if window.len() == line.len() {
+        return window;
+    }
+    let stop = |c: char| matches!(c, '。' | '、' | '！' | '？' | '!' | '?' | '.' | ',');
+    let inside = |i: usize, c: char| i + c.len_utf8() < window.len();
+    match window
+        .char_indices()
+        .find(|&(i, c)| stop(c) && inside(i, c))
+    {
+        Some((i, c)) => &window[i + c.len_utf8()..],
+        None => window,
+    }
+}
+
+fn hiragana(c: char) -> char {
+    if ('ァ'..='ヶ').contains(&c) {
+        char::from_u32(c as u32 - 0x60).unwrap_or(c)
+    } else {
+        c
+    }
+}
+
+fn reading_of(tokens: &[Token]) -> String {
+    tokens
+        .iter()
+        .flat_map(|t| t.reading.as_deref().unwrap_or(&t.surface).chars())
+        .map(hiragana)
+        .collect()
+}
+
 /// A loaded session answering request lines, the daemon's and the server's.
 struct Daemon {
     session: EngineSession,
     analyzer: Option<AnalyzerSlot>,
+    translator: Option<TranslatorSlot>,
+    translations: Option<Background>,
+    said: Option<(String, String)>,
+    context_chars: usize,
+    context_reading_max: usize,
 }
 
 impl Daemon {
@@ -457,10 +605,46 @@ impl Daemon {
             beam_width: session.config.beam_width,
             top_k: session.config.max_candidates,
             analyzer: args.analyzer.is_some(),
+            translator: args.translator.is_some(),
         })?;
-        let analyzer = args.analyzer.clone().map(AnalyzerSlot::new);
-        let daemon = Self { session, analyzer };
+        let secs = Duration::from_secs;
+        let analyzer = args
+            .analyzer
+            .clone()
+            .map(|m| AnalyzerSlot::new(m, secs(args.analyzer_idle_secs)));
+        let translator = args
+            .translator
+            .clone()
+            .map(|m| TranslatorSlot::translator(m, secs(args.translator_idle_secs)));
+        let translations = translator
+            .clone()
+            .map(|s| translations_of(s, args.translate_whole));
+        let daemon = Self {
+            session,
+            analyzer,
+            translator,
+            translations,
+            said: None,
+            context_chars: args.context_chars,
+            context_reading_max: args.context_reading_max,
+        };
         Ok((daemon, ready))
+    }
+
+    fn said_of(&mut self, context: &str) -> Option<(String, String)> {
+        let said = said_text(context, self.context_chars);
+        if said.is_empty() {
+            return None;
+        }
+        if let Some((text, reading)) = &self.said {
+            if text == said {
+                return Some((text.clone(), reading.clone()));
+            }
+        }
+        let analyzer = self.analyzer.as_ref()?.get().ok()?;
+        let reading = reading_of(&analyzer.worker().analyze(said));
+        self.said = Some((said.to_string(), reading.clone()));
+        Some((said.to_string(), reading))
     }
 
     /// The response line to one request line.
@@ -473,8 +657,21 @@ impl Daemon {
             }
         };
         let t0 = Instant::now();
+        if let Some(text) = &req.translate {
+            return self.translate(req.id, text, t0, false);
+        }
+        if let Some(text) = &req.pretranslate {
+            return self.translate(req.id, text, t0, true);
+        }
         // the user types: the analyzer segment editing will want comes in
         if let Some(slot) = &self.analyzer {
+            slot.warm();
+        }
+        // On Android, keep the translator unloaded until a translation is
+        // requested so everyday typing neither allocates its ~174 MB nor runs
+        // its loader threads.
+        #[cfg(not(target_os = "android"))]
+        if let Some(slot) = &self.translator {
             slot.warm();
         }
         if let Some(texts) = &req.analyze {
@@ -493,8 +690,23 @@ impl Daemon {
                 "reading or continue_beam too large",
             ));
         }
+        if let Some(b) = &self.translations {
+            b.cancel();
+        }
         let context = tail(&req.context, MAX_CONTEXT_CHARS);
-        let result = decode_one(&mut self.session, context, reading, req.continue_beam);
+        let typed = reading.chars().count();
+        let said = if typed == 0 || typed > self.context_reading_max || self.context_chars == 0 {
+            None
+        } else {
+            self.said_of(context)
+        };
+        let result = decode_one(
+            &mut self.session,
+            context,
+            reading,
+            req.continue_beam,
+            said.as_ref().map(|(t, r)| (t.as_str(), r.as_str())),
+        );
         let engine_ms = t0.elapsed().as_secs_f64() * 1000.0;
         match result {
             Ok(d) => to_line(&Response::ok(
@@ -509,6 +721,35 @@ impl Daemon {
 }
 
 impl Daemon {
+    fn translate(&self, id: u64, text: &str, t0: Instant, ahead: bool) -> String {
+        let respond = |translation: String, error: Option<&str>| {
+            let r = TranslateResponse {
+                id,
+                translation,
+                engine_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                error,
+            };
+            serde_json::to_string(&r).unwrap_or_else(|e| {
+                serde_json::json!({ "id": id, "error": e.to_string() }).to_string()
+            })
+        };
+        if text.chars().count() > MAX_TRANSLATE_CHARS {
+            return respond(String::new(), Some("text too long"));
+        }
+        let (Some(slot), Some(b)) = (&self.translator, &self.translations) else {
+            return respond(String::new(), Some("no translator (--translator)"));
+        };
+        slot.warm();
+        if ahead {
+            b.ahead(text);
+            return respond(String::new(), None);
+        }
+        match b.now(text, TRANSLATOR_WAIT + TRANSLATE_TIME) {
+            Ok(s) => respond(s, None),
+            Err(e) => respond(String::new(), Some(&e)),
+        }
+    }
+
     /// The response line to an `analyze` request.
     fn analyze(&self, id: u64, texts: &[Analyze], t0: Instant) -> String {
         let analyzer = match &self.analyzer {
@@ -656,6 +897,46 @@ mod tests {
         assert_eq!(super::tail("あい", 0), "");
     }
 
+    #[test]
+    fn what_was_said_is_the_line_before_the_caret_cut_at_a_stop_when_long() {
+        assert_eq!(
+            super::said_text("淹れたてのお茶を一口飲んでみた。", 32),
+            "淹れたてのお茶を一口飲んでみた。"
+        );
+        assert_eq!(super::said_text("前の行\n市民ホールの", 32), "市民ホールの");
+        assert_eq!(super::said_text("前の行\n", 32), "");
+        assert_eq!(
+            super::said_text("前の文。今日はとても暑い", 8),
+            "今日はとても暑い"
+        );
+        let long = "あ".repeat(40) + "、" + &"い".repeat(10) + "。";
+        assert_eq!(super::said_text(&long, 32), "い".repeat(10) + "。");
+        let one = "あ".repeat(40) + "。";
+        assert_eq!(super::said_text(&one, 32), "あ".repeat(31) + "。");
+        let none = "あ".repeat(40);
+        assert_eq!(super::said_text(&none, 32), "あ".repeat(32));
+    }
+
+    #[test]
+    fn what_was_said_reads_as_its_words_in_hiragana() {
+        let word = |surface: &str, reading: Option<&str>| Token {
+            surface: surface.to_string(),
+            start: 0,
+            end: 0,
+            reading: reading.map(str::to_string),
+            pos: String::new(),
+            pos2: String::new(),
+            cost: 0,
+        };
+        let tokens = [
+            word("お茶", Some("おちゃ")),
+            word("を", Some("を")),
+            word("セブン", None),
+            word("。", None),
+        ];
+        assert_eq!(super::reading_of(&tokens), "おちゃをせぶん。");
+    }
+
     use super::*;
 
     /// A score JSON cannot hold goes out as a number all the same (serde
@@ -711,6 +992,19 @@ mod tests {
     }
 
     #[test]
+    fn a_translation_ahead_is_answered_at_once_and_needs_a_translator() {
+        let r: Request = serde_json::from_str(r#"{"id":2,"pretranslate":"今日は"}"#).unwrap();
+        assert_eq!(r.pretranslate.as_deref(), Some("今日は"));
+        assert_eq!((r.reading, r.translate), (None, None));
+        let b = translations_of(
+            TranslatorSlot::translator(PathBuf::from("no such.json"), Duration::from_secs(300)),
+            false,
+        );
+        b.ahead("今日は");
+        assert!(b.now("今日は", Duration::from_secs(10)).is_err());
+    }
+
+    #[test]
     fn analyze_requests_need_no_reading() {
         let r: Request = serde_json::from_str(r#"{"id":3,"analyze":["今日は"]}"#).unwrap();
         assert_eq!(
@@ -742,7 +1036,10 @@ mod tests {
         let r: Request = serde_json::from_str(r#"{"id":4,"reading":"きょう"}"#).unwrap();
         assert_eq!((r.reading.as_deref(), r.analyze), (Some("きょう"), None));
         // a manifest that is not there: loading, then its error
-        let slot = AnalyzerSlot::new(PathBuf::from("no such analyzer.json"));
+        let slot = AnalyzerSlot::new(
+            PathBuf::from("no such analyzer.json"),
+            Duration::from_secs(120),
+        );
         // loading, or failed already (the loader may be that quick)
         assert!(slot.get().is_err());
         let t0 = Instant::now();
@@ -752,8 +1049,8 @@ mod tests {
         }
         assert!(slot.get().is_err());
         // what failed is not let go (nor loaded again at each ask)
-        slot.lock().last_asked = Instant::now() - ANALYZER_IDLE;
-        assert!(!release_if_idle(&slot.slot));
+        slot.lock().last_asked = Instant::now() - Duration::from_secs(120);
+        assert!(!release_if_idle(&slot.slot, Duration::from_secs(120)));
         let json = serde_json::to_value(AnalyzeResponse {
             id: 3,
             analyses: vec![vec![Token {

@@ -12,8 +12,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::char_forms::Form;
-use crate::engine_bridge::KeyKind;
+use crate::char_forms::{Form, InputMode};
+use crate::engine_bridge::{KeyKind, ModeSwitch};
 
 /// Modifier bits of [`Key::mods`] (`SETSUNA_MOD_*` in
 /// `crates/linux/include/setsuna.h`).
@@ -81,6 +81,7 @@ const F7: u32 = 0xffc4;
 const F8: u32 = 0xffc5;
 const F9: u32 = 0xffc6;
 const F10: u32 = 0xffc7;
+pub const F11: u32 = 0xffc8;
 const CAPS_LOCK: u32 = 0xffe5;
 const DELETE: u32 = 0xffff;
 const SPACE: u32 = 0x20;
@@ -216,6 +217,34 @@ impl OnOffKeys {
     }
 }
 
+/// The keys that translate the current composition to English
+/// (`[frontend] translate_keys`, F11 by default).
+#[derive(Debug, Clone, Default)]
+pub struct TranslateKeys {
+    keys: Vec<KeySpec>,
+}
+
+impl TranslateKeys {
+    pub fn from_config(f: &crate::config::FrontendCfg) -> (Self, Vec<String>) {
+        let mut keys = Vec::new();
+        let mut bad = Vec::new();
+        for spec in &f.translate_keys {
+            match parse_key(spec) {
+                Some(k) if !k.syms.is_empty() => keys.push(k),
+                Some(_) => {}
+                None => bad.push(spec.clone()),
+            }
+        }
+        (Self { keys }, bad)
+    }
+
+    pub fn matches(&self, key: &Key) -> bool {
+        self.keys
+            .iter()
+            .any(|k| k.mods == key.mods && k.syms.contains(&key.sym))
+    }
+}
+
 /// The form F6–F10, or their MS-IME aliases Ctrl+U / I / O / P / T,
 /// convert to.
 fn form_key(key: &Key) -> Option<Form> {
@@ -302,6 +331,14 @@ pub fn classify(key: &Key, symbols: &BTreeMap<String, String>) -> Option<KeyKind
         RIGHT => Some(KeyKind::Right),
         UP => Some(KeyKind::Up),
         DOWN => Some(KeyKind::Down),
+        HIRAGANA => Some(KeyKind::SwitchMode(ModeSwitch::To(InputMode::Hiragana))),
+        KATAKANA => Some(KeyKind::SwitchMode(ModeSwitch::To(InputMode::Katakana))),
+        HIRAGANA_KATAKANA | KANA_SHIFT if shift => {
+            Some(KeyKind::SwitchMode(ModeSwitch::To(InputMode::Katakana)))
+        }
+        HIRAGANA_KATAKANA | KANA_SHIFT => Some(KeyKind::SwitchMode(ModeSwitch::ToggleKana)),
+        EISU_TOGGLE | EISU_SHIFT => Some(KeyKind::SwitchMode(ModeSwitch::ToggleAlnum)),
+        MUHENKAN => Some(KeyKind::SwitchMode(ModeSwitch::CycleKana)),
         // chōon in romaji
         0x2d => Some(KeyKind::Char('-')),
         0x30..=0x39 => Some(KeyKind::Char(sym as u8 as char)),
@@ -587,5 +624,33 @@ mod tests {
         }
         assert!(!breaks_context(&key('c' as u32, MOD_CTRL)));
         assert!(!breaks_context(&key(0xffe3, MOD_CTRL)));
+    }
+
+    #[test]
+    fn mode_switch_keys_classify_to_switch_mode() {
+        assert_eq!(
+            classify_default(HIRAGANA, 0),
+            Some(KeyKind::SwitchMode(ModeSwitch::To(InputMode::Hiragana)))
+        );
+        assert_eq!(
+            classify_default(KATAKANA, 0),
+            Some(KeyKind::SwitchMode(ModeSwitch::To(InputMode::Katakana)))
+        );
+        assert_eq!(
+            classify_default(HIRAGANA_KATAKANA, 0),
+            Some(KeyKind::SwitchMode(ModeSwitch::ToggleKana))
+        );
+        assert_eq!(
+            classify_default(HIRAGANA_KATAKANA, MOD_SHIFT),
+            Some(KeyKind::SwitchMode(ModeSwitch::To(InputMode::Katakana)))
+        );
+        assert_eq!(
+            classify_default(EISU_TOGGLE, 0),
+            Some(KeyKind::SwitchMode(ModeSwitch::ToggleAlnum))
+        );
+        assert_eq!(
+            classify_default(MUHENKAN, 0),
+            Some(KeyKind::SwitchMode(ModeSwitch::CycleKana))
+        );
     }
 }

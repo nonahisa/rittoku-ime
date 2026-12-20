@@ -2,24 +2,24 @@
 //! when a line is typed and Enter pressed, Japanese left as hiragana.
 //!
 //! ```text
-//! mixed_input prepare --out <cases.jsonl> [--corpus <reading jsonl> --corpus-n 2000]
-//!                     [--mixed <reading jsonl> --mixed-n 1500] [--vocab <latin.tsv>]
-//! mixed_input run --cases <cases.jsonl> --out <predictions.jsonl>
-//!                 [--model <dir> [--names <latin-names.tsv>] [--param name=value]... [--bridge]]
-//!                 [--name-case acronyms|proper|off] [--no-sentence-case]
-//! mixed_input tune --cases <dev cases.jsonl> --model <dir> [--names <tsv>] [--fix name]...
-//!                  [--typos <typo cases.jsonl> --typo-weight 1] [--write]
-//! mixed_input live --cases <cases.jsonl> --model <dir> [--names <tsv>] [--show 20]
-//! mixed_input trace <typed> [--before <text>] [--no-mixed | --model <dir>]
-//! mixed_input timing --model <dir> [--lexicon <file>] [--text <typed>]
-//! mixed_input gap --cases <cases.jsonl> --model <dir> [--names <tsv>] [--show 30]
-//! mixed_input flips --cases <cases.jsonl> --model <dir> [--names <tsv>] --out <flips.jsonl>
-//!                   [--lexicon <file>]
-//! mixed_input score --cases <cases.jsonl> --predictions <predictions.jsonl> [--show 20]
-//! mixed_input typos --cases <cases.jsonl> --out <typo cases.jsonl> [--seed 1]
+//! setsuna-bench mixed prepare --out <cases.jsonl> [--corpus <reading jsonl> --corpus-n 2000]
+//!                             [--mixed <reading jsonl> --mixed-n 1500] [--vocab <latin.tsv>]
+//! setsuna-bench mixed run --cases <cases.jsonl> --out <predictions.jsonl>
+//!                         [--model <dir> [--names <latin-names.tsv>] [--param name=value]... [--bridge]]
+//!                         [--name-case acronyms|proper|off] [--no-sentence-case]
+//! setsuna-bench mixed tune --cases <dev cases.jsonl> --model <dir> [--names <tsv>] [--fix name]...
+//!                          [--typos <typo cases.jsonl> --typo-weight 1] [--write]
+//! setsuna-bench mixed live --cases <cases.jsonl> --model <dir> [--names <tsv>] [--show 20]
+//! setsuna-bench mixed trace <typed> [--before <text>] [--no-mixed | --model <dir>]
+//! setsuna-bench mixed timing --model <dir> [--lexicon <file>] [--text <typed>]
+//! setsuna-bench mixed gap --cases <cases.jsonl> --model <dir> [--names <tsv>] [--show 30]
+//! setsuna-bench mixed flips --cases <cases.jsonl> --model <dir> [--names <tsv>] --out <flips.jsonl>
+//!                           [--lexicon <file>]
+//! setsuna-bench mixed score --cases <cases.jsonl> --predictions <predictions.jsonl> [--show 20]
+//! setsuna-bench mixed typos --cases <cases.jsonl> --out <typo cases.jsonl> [--seed 1]
 //! ```
 //!
-//! `prepare` writes the hand-made cases of `bench/mixed_input.tsv` and, with
+//! `prepare` writes the hand-made cases of `crates/ and, with
 //! `--corpus`, Japanese-only cases typed from the `reading` of a corpus
 //! (hiragana with 、。 only): how often plain Japanese comes out with ASCII
 //! in it. With `--mixed`, cases typed from readings that keep Latin words
@@ -80,9 +80,10 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use setsuna_core::engine_bridge::{Action, EngineBridge};
-use setsuna_core::mixed::{self, MixedModel, MixedParams};
+use setsuna_core::mixed::tuning::{Tuning, PARAMS};
+use setsuna_core::mixed::{self, MixedModel};
 
-const HAND_MADE: &str = include_str!("../bench/mixed_input.tsv");
+const HAND_MADE: &str = include_str!("../sets/mixed/hand.tsv");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Case {
@@ -102,6 +103,24 @@ impl Case {
     /// What the case should show, case and all.
     fn truth(&self) -> &str {
         self.cased.as_deref().unwrap_or(&self.expected)
+    }
+}
+
+impl crate::score::Scored for Case {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn category(&self) -> &str {
+        &self.cat
+    }
+
+    fn answers(&self) -> Vec<&str> {
+        vec![self.truth()]
+    }
+
+    fn norm(text: &str) -> String {
+        text.to_ascii_lowercase()
     }
 }
 
@@ -145,8 +164,7 @@ struct Prediction {
     actual: String,
 }
 
-fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+pub fn main(args: Vec<String>) -> Result<()> {
     let flag = |name: &str| -> Option<String> {
         args.iter()
             .position(|a| a == name)
@@ -236,11 +254,11 @@ fn main() -> Result<()> {
                 .filter_map(|(i, _)| args.get(i + 1).map(String::as_str))
                 .collect();
             tune(&mut model, &cases, &fixed, typo_weight);
-            print!("{}", model.params.to_text());
+            print!("{}", model.params_text());
             if args.iter().any(|a| a == "--write") {
                 std::fs::write(
                     std::path::Path::new(&dir).join("params.txt"),
-                    model.params.to_text(),
+                    model.params_text(),
                 )?;
             }
         }
@@ -323,7 +341,9 @@ fn main() -> Result<()> {
             write_jsonl(&need("--out")?, &typos)?;
             eprintln!("{} cases", typos.len());
         }
-        _ => bail!("usage: mixed_input prepare|run|score (see the source)"),
+        _ => bail!(
+            "usage: setsuna-bench mixed prepare|run|tune|live|trace|timing|gap|flips|score|typos"
+        ),
     }
     Ok(())
 }
@@ -438,7 +458,7 @@ fn hand_made() -> Result<Vec<Case>> {
         }
         let cols: Vec<&str> = line.split('\t').collect();
         if !(3..=4).contains(&cols.len()) {
-            bail!("bench/mixed_input.tsv:{}: expected 3 or 4 columns", i + 1);
+            bail!("sets/mixed/hand.tsv:{}: expected 3 or 4 columns", i + 1);
         }
         cases.push(Case {
             id: format!("hand-{:04}", i + 1),
@@ -475,7 +495,7 @@ fn corpus_cases(path: &str, n: usize) -> Result<Vec<Case>> {
         if !(4..=40).contains(&len) {
             continue;
         }
-        let Some(typed) = romaji(&reading) else {
+        let Some(typed) = setsuna_core::char_forms::keys(&reading).ok() else {
             continue;
         };
         if type_line(&typed, None, &Default::default()) != reading {
@@ -571,7 +591,7 @@ fn mixed_cases(path: &str, n: usize) -> Result<Vec<Case>> {
             continue;
         };
         let reading = line.reading;
-        let Some(typed) = romaji(&reading) else {
+        let Some(typed) = setsuna_core::char_forms::keys(&reading).ok() else {
             skipped += 1;
             continue;
         };
@@ -579,7 +599,9 @@ fn mixed_cases(path: &str, n: usize) -> Result<Vec<Case>> {
             .split(is_kept)
             .filter(|run| !run.is_empty())
             .all(|run| {
-                romaji(run).is_some_and(|r| type_line(&r, None, &Default::default()) == run)
+                setsuna_core::char_forms::keys(run)
+                    .ok()
+                    .is_some_and(|r| type_line(&r, None, &Default::default()) == run)
             });
         if !japanese_types_back {
             skipped += 1;
@@ -629,7 +651,10 @@ fn fused_boundary(reading: &str) -> bool {
             continue;
         }
         let rest: String = chars[i..].iter().take_while(|&&c| !is_kept(c)).collect();
-        let Some(first) = romaji(&rest).and_then(|r| r.chars().next()) else {
+        let Some(first) = setsuna_core::char_forms::keys(&rest)
+            .ok()
+            .and_then(|r| r.chars().next())
+        else {
             continue;
         };
         let last = chars[i - 1].to_ascii_lowercase();
@@ -646,173 +671,6 @@ fn fused_boundary(reading: &str) -> bool {
 /// A character a mixed reading keeps as typed (Latin words, digits).
 fn is_kept(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-' | '\'')
-}
-
-/// Romaji a user types for `reading` (hiragana, ー, 、。, and Latin words or
-/// digits typed as they are), or `None` when it has another character.
-fn romaji(reading: &str) -> Option<String> {
-    let chars: Vec<char> = reading.chars().collect();
-    // Each kana (or kana + small kana) as its romaji, in order; `true` for
-    // a char typed as it is.
-    let mut units: Vec<(String, bool)> = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        if is_kept(chars[i]) {
-            units.push((chars[i].to_string(), true));
-            i += 1;
-            continue;
-        }
-        if let Some(&next) = chars.get(i + 1) {
-            if let Some(r) = digraph(chars[i], next) {
-                units.push((r.to_string(), false));
-                i += 2;
-                continue;
-            }
-        }
-        let unit = match chars[i] {
-            'っ' => "っ".to_string(),
-            'ん' => "ん".to_string(),
-            c => single(c)?.to_string(),
-        };
-        units.push((unit, false));
-        i += 1;
-    }
-    let mut out = String::new();
-    for (k, (unit, _)) in units.iter().enumerate() {
-        // The next kana's first letter; none before a char typed as it is.
-        let next = units
-            .get(k + 1)
-            .filter(|(_, kept)| !kept)
-            .and_then(|(u, _)| u.chars().next());
-        match unit.as_str() {
-            "っ" => match next {
-                Some(c) if c.is_ascii_alphabetic() && !"aiueon".contains(c) => out.push(c),
-                _ => out.push_str("xtu"),
-            },
-            "ん" => match next {
-                Some(c) if c.is_ascii_alphabetic() && !"aiueoyn".contains(c) => out.push('n'),
-                _ => out.push_str("nn"),
-            },
-            u => out.push_str(u),
-        }
-    }
-    Some(out)
-}
-
-fn digraph(a: char, b: char) -> Option<&'static str> {
-    let base = match a {
-        'き' => "ky",
-        'ぎ' => "gy",
-        'に' => "ny",
-        'ひ' => "hy",
-        'び' => "by",
-        'ぴ' => "py",
-        'み' => "my",
-        'り' => "ry",
-        'し' => "sh",
-        'ち' => "ch",
-        'じ' => "j",
-        _ => "",
-    };
-    if !base.is_empty() {
-        let v = match b {
-            'ゃ' => "a",
-            'ゅ' => "u",
-            'ょ' => "o",
-            'ぇ' if matches!(a, 'し' | 'ち' | 'じ') => "e",
-            _ => return None,
-        };
-        return Some(match (base, v) {
-            ("ky", "a") => "kya",
-            ("ky", "u") => "kyu",
-            ("ky", "o") => "kyo",
-            ("gy", "a") => "gya",
-            ("gy", "u") => "gyu",
-            ("gy", "o") => "gyo",
-            ("ny", "a") => "nya",
-            ("ny", "u") => "nyu",
-            ("ny", "o") => "nyo",
-            ("hy", "a") => "hya",
-            ("hy", "u") => "hyu",
-            ("hy", "o") => "hyo",
-            ("by", "a") => "bya",
-            ("by", "u") => "byu",
-            ("by", "o") => "byo",
-            ("py", "a") => "pya",
-            ("py", "u") => "pyu",
-            ("py", "o") => "pyo",
-            ("my", "a") => "mya",
-            ("my", "u") => "myu",
-            ("my", "o") => "myo",
-            ("ry", "a") => "rya",
-            ("ry", "u") => "ryu",
-            ("ry", "o") => "ryo",
-            ("sh", "a") => "sha",
-            ("sh", "u") => "shu",
-            ("sh", "o") => "sho",
-            ("sh", "e") => "she",
-            ("ch", "a") => "cha",
-            ("ch", "u") => "chu",
-            ("ch", "o") => "cho",
-            ("ch", "e") => "che",
-            ("j", "a") => "ja",
-            ("j", "u") => "ju",
-            ("j", "o") => "jo",
-            ("j", "e") => "je",
-            _ => return None,
-        });
-    }
-    Some(match (a, b) {
-        ('ふ', 'ぁ') => "fa",
-        ('ふ', 'ぃ') => "fi",
-        ('ふ', 'ぇ') => "fe",
-        ('ふ', 'ぉ') => "fo",
-        ('て', 'ぃ') => "thi",
-        ('で', 'ぃ') => "dhi",
-        ('う', 'ぃ') => "wi",
-        ('う', 'ぇ') => "we",
-        ('ゔ', 'ぁ') => "va",
-        ('ゔ', 'ぃ') => "vi",
-        ('ゔ', 'ぇ') => "ve",
-        ('ゔ', 'ぉ') => "vo",
-        _ => return None,
-    })
-}
-
-fn single(c: char) -> Option<&'static str> {
-    const ROWS: [(&str, [&str; 5]); 15] = [
-        ("あいうえお", ["a", "i", "u", "e", "o"]),
-        ("かきくけこ", ["ka", "ki", "ku", "ke", "ko"]),
-        ("さしすせそ", ["sa", "shi", "su", "se", "so"]),
-        ("たちつてと", ["ta", "chi", "tsu", "te", "to"]),
-        ("なにぬねの", ["na", "ni", "nu", "ne", "no"]),
-        ("はひふへほ", ["ha", "hi", "fu", "he", "ho"]),
-        ("まみむめも", ["ma", "mi", "mu", "me", "mo"]),
-        ("らりるれろ", ["ra", "ri", "ru", "re", "ro"]),
-        ("がぎぐげご", ["ga", "gi", "gu", "ge", "go"]),
-        ("ざじずぜぞ", ["za", "ji", "zu", "ze", "zo"]),
-        ("だぢづでど", ["da", "di", "du", "de", "do"]),
-        ("ばびぶべぼ", ["ba", "bi", "bu", "be", "bo"]),
-        ("ぱぴぷぺぽ", ["pa", "pi", "pu", "pe", "po"]),
-        ("ぁぃぅぇぉ", ["xa", "xi", "xu", "xe", "xo"]),
-        ("ゃゅょゎゔ", ["xya", "xyu", "xyo", "xwa", "vu"]),
-    ];
-    for (kana, romaji) in ROWS {
-        if let Some(k) = kana.chars().position(|k| k == c) {
-            return Some(romaji[k]);
-        }
-    }
-    Some(match c {
-        'や' => "ya",
-        'ゆ' => "yu",
-        'よ' => "yo",
-        'わ' => "wa",
-        'を' => "wo",
-        'ー' => "-",
-        '、' => ",",
-        '。' => ".",
-        _ => return None,
-    })
 }
 
 /// What the IME commits for `typed` then Enter, given the text before the
@@ -933,7 +791,7 @@ fn live(cases: &[Case], frontend: &setsuna_core::config::FrontendCfg, show: usiz
         let mut bridge = new_bridge(frontend);
         bridge.set_app_context(case.before.as_deref());
         let mut bad = None;
-        for (k, c) in case.typed.chars().enumerate() {
+        for (k, c) in case.typed.char_indices() {
             let outcome = match c {
                 'a'..='z' | '0'..='9' | '-' => bridge.handle_char(c),
                 _ => {
@@ -953,7 +811,7 @@ fn live(cases: &[Case], frontend: &setsuna_core::config::FrontendCfg, show: usiz
             if let Some(p) = preedit {
                 let body = p.trim_end_matches(|c: char| c.is_ascii_alphabetic());
                 if body.chars().any(|c| c.is_ascii_alphabetic()) && bad.is_none() {
-                    bad = Some(format!("{} → {p}", &case.typed[..=k]));
+                    bad = Some(format!("{} → {p}", &case.typed[..k + c.len_utf8()]));
                 }
             }
         }
@@ -1244,9 +1102,7 @@ fn load_model(dir: &str, args: &[String]) -> Result<MixedModel> {
             model.add_names(&std::fs::read_to_string(path).with_context(|| path.to_string())?);
         }
         if a == "--param" {
-            model
-                .params
-                .set(args.get(i + 1).map_or("", String::as_str))?;
+            model.set_param(args.get(i + 1).map_or("", String::as_str))?;
         }
     }
     Ok(model)
@@ -1264,7 +1120,8 @@ fn objective(model: &MixedModel, cases: &[Case], typo_weight: f64) -> f64 {
                 scope.spawn(move || {
                     let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
                     for c in part {
-                        let ok = shown(model, &c.typed, c.before.as_deref()) == c.truth();
+                        let ok =
+                            crate::score::exact(c, &shown(model, &c.typed, c.before.as_deref()));
                         let e = counts.entry(c.cat.clone()).or_default();
                         e.0 += ok as usize;
                         e.1 += 1;
@@ -1309,12 +1166,9 @@ fn tune(model: &mut MixedModel, cases: &[Case], fixed: &[&str], typo_weight: f64
     let mut step = 0.4;
     for round in 0..8 {
         let mut improved = false;
-        for name in MixedParams::NAMES
-            .into_iter()
-            .filter(|n| !fixed.contains(n))
-        {
+        for name in PARAMS.into_iter().filter(|n| !fixed.contains(n)) {
             for dir in [1.0, -1.0] {
-                let old = *model.params.field(name).expect("known name");
+                let old = *model.param(name).expect("known name");
                 let new = if matches!(name, "known" | "ja_text") {
                     // a weight in (0, 1): a step in log-odds
                     let logit = (old / (1.0 - old)).ln() + dir * step * 4.0;
@@ -1322,7 +1176,7 @@ fn tune(model: &mut MixedModel, cases: &[Case], fixed: &[&str], typo_weight: f64
                 } else {
                     old * (1.0 + step).powf(dir)
                 };
-                *model.params.field(name).expect("known name") = new;
+                *model.param(name).expect("known name") = new;
                 let score = objective(model, cases, typo_weight);
                 if score > best + 1e-9 {
                     eprintln!("round {round}: {name} {old:.4} -> {new:.4}: {score:.4}");
@@ -1330,7 +1184,7 @@ fn tune(model: &mut MixedModel, cases: &[Case], fixed: &[&str], typo_weight: f64
                     improved = true;
                     break;
                 }
-                *model.params.field(name).expect("known name") = old;
+                *model.param(name).expect("known name") = old;
             }
         }
         if !improved {
@@ -1344,26 +1198,17 @@ fn tune(model: &mut MixedModel, cases: &[Case], fixed: &[&str], typo_weight: f64
 }
 
 fn score(cases: &[Case], predictions: &[Prediction], show: usize) {
-    let actual: HashMap<&str, &str> = predictions
+    let actual: BTreeMap<String, String> = predictions
         .iter()
-        .map(|p| (p.id.as_str(), p.actual.as_str()))
+        .map(|p| (p.id.clone(), p.actual.clone()))
         .collect();
-    // per category: (pass, total, pass ignoring case)
-    let mut by_cat: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::new();
+    let tally = crate::score::tally(cases, &actual);
     let mut failures: Vec<String> = Vec::new();
-    let mut missing = 0;
     for case in cases {
-        let Some(&got) = actual.get(case.id.as_str()) else {
-            missing += 1;
+        let Some(got) = actual.get(&case.id) else {
             continue;
         };
-        let entry = by_cat.entry(case.cat.as_str()).or_default();
-        entry.1 += 1;
-        entry.2 += (got.to_ascii_lowercase() == case.truth().to_ascii_lowercase()
-            || got == case.expected) as usize;
-        if got == case.truth() {
-            entry.0 += 1;
-        } else {
+        if !crate::score::exact(case, got) {
             let before = case
                 .before
                 .as_deref()
@@ -1376,24 +1221,21 @@ fn score(cases: &[Case], predictions: &[Prediction], show: usize) {
             ));
         }
     }
-    let (pass, total, pass_ci) = by_cat.values().fold((0, 0, 0), |(p, t, c), (cp, ct, cc)| {
-        (p + cp, t + ct, c + cc)
-    });
     println!("{:<22} {:>11} {:>7}  ignoring case", "", "", "");
     let pct = |p: usize, t: usize| 100.0 * p as f64 / t.max(1) as f64;
-    for (cat, &(p, t, c)) in &by_cat {
+    let all = crate::score::Tally::default();
+    let all = tally.get("all").unwrap_or(&all);
+    let cats = tally.iter().filter(|(cat, _)| *cat != "all");
+    for (cat, t) in cats.chain([(&"all".to_string(), all)]) {
         println!(
-            "{cat:<22} {p:>5}/{t:<5} {:>6.1}%  {:>6.1}%",
-            pct(p, t),
-            pct(c, t)
+            "{cat:<22} {:>5}/{:<5} {:>6.1}%  {:>6.1}%",
+            t.exact,
+            t.n,
+            pct(t.exact, t.n),
+            pct(t.right, t.n)
         );
     }
-    println!(
-        "{:<22} {pass:>5}/{total:<5} {:>6.1}%  {:>6.1}%",
-        "all",
-        pct(pass, total),
-        pct(pass_ci, total)
-    );
+    let missing = cases.len() - all.n;
     if missing > 0 {
         println!("{missing} cases have no prediction");
     }
@@ -1427,4 +1269,42 @@ fn write_jsonl<T: Serialize>(path: &str, items: &[T]) -> Result<()> {
         w.write_all(b"\n")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FAILING: &[&str] = &[
+        "amazondekatta",
+        "win11nikoushin",
+        "setsuna-enginetomeltype",
+        "meltypewotsukau",
+        "meltypenohikaku",
+        "zylqanosettei",
+        "gplv3noraisensu",
+        "sudachipydebunkatsu",
+    ];
+
+    #[test]
+    fn hand_made_cases_commit_as_expected_with_the_shipped_model() {
+        let frontend = setsuna_core::config::FrontendCfg {
+            mixed_model: Some(
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../ime-core/data/mixed").to_string(),
+            ),
+            ..Default::default()
+        };
+        let cases = hand_made().unwrap();
+        assert_eq!(cases.len(), 267);
+        let failed: Vec<String> = cases
+            .iter()
+            .filter(|c| !FAILING.contains(&c.typed.as_str()))
+            .filter_map(|c| {
+                let got = type_line(&c.typed, c.before.as_deref(), &frontend);
+                (!crate::score::exact(c, &got))
+                    .then(|| format!("[{}] {} -> {got} ({})", c.cat, c.typed, c.truth()))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
 }

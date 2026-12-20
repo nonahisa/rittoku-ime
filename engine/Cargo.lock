@@ -1058,7 +1058,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "serde",
- "serde_json",
  "setsuna-artifact",
  "unicode-normalization",
  "vibrato-packed",
@@ -1318,7 +1317,6 @@ dependencies = [
  "csv-core",
  "fst",
  "hashbrown 0.12.3",
- "regex",
 ]
 
 [[package]]

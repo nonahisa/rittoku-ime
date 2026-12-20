@@ -199,6 +199,7 @@ impl Config {
         e.engine_exe = i.engine_exe.clone();
         on(&mut e.analyzer_manifest, &i.analyzer_manifest, no_path);
         on(&mut e.corrector_manifest, &i.corrector_manifest, no_path);
+        on(&mut e.translator_manifest, &i.translator_manifest, no_path);
         let (f, i) = (&mut self.frontend, &installed.frontend);
         // a built-in romaji table by its name; a file is the installer's
         // (one the user names could be a share's path, a device, a file
@@ -231,6 +232,7 @@ impl Config {
         fill(&mut e.engine_exe, &i.engine_exe);
         fill(&mut e.analyzer_manifest, &i.analyzer_manifest);
         fill(&mut e.corrector_manifest, &i.corrector_manifest);
+        fill(&mut e.translator_manifest, &i.translator_manifest);
         let (f, i) = (&mut self.frontend, &installed.frontend);
         fill(&mut f.mixed_model, &i.mixed_model);
         fill(&mut f.name_dictionary_file, &i.name_dictionary_file);
@@ -248,10 +250,28 @@ impl Config {
         Config::load_default().with_install(&installed)
     }
 
+    pub fn switch_off(&mut self) {
+        let (e, f) = (&mut self.engine, &mut self.frontend);
+        if !f.mixed_input {
+            f.mixed_model = Some(String::new());
+        }
+        if !e.translator {
+            e.translator_manifest = Some(PathBuf::new());
+            f.translate_keys.clear();
+        }
+        if !e.analyzer {
+            e.analyzer_manifest = Some(PathBuf::new());
+        }
+        if !e.corrector {
+            e.corrector_manifest = Some(PathBuf::new());
+        }
+    }
+
     /// This config as the application `process` uses it: its `[[apps]]`
     /// entry's settings over the rest, and the entry itself.
     pub fn for_app(&self, process: &str) -> (Config, Option<AppCfg>) {
         let mut cfg = self.clone();
+        cfg.switch_off();
         let settings = AppCfg {
             process: "setsuna-settings".to_string(),
             ..AppCfg::default()
@@ -282,7 +302,7 @@ impl Config {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EngineCfg {
     pub model_manifest: Option<PathBuf>,
@@ -318,6 +338,8 @@ pub struct EngineCfg {
     /// corrector reads it, the reading as typed offered too. Empty = none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub corrector_manifest: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translator_manifest: Option<PathBuf>,
     /// How much surer of its reading than of the one typed the reading
     /// corrector must be for its reading to be converted first
     /// (`--corrector-threshold`: log P(corrected) - log P(as typed), in
@@ -327,7 +349,54 @@ pub struct EngineCfg {
     /// `decode_defaults.corrector_threshold`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub corrector_threshold: Option<f32>,
+    pub analyzer: bool,
+    pub corrector: bool,
+    pub translator: bool,
+    pub context_reading: bool,
+    pub context_chars: usize,
+    pub context_reading_max: usize,
+    pub translate_by_sentence: bool,
+    pub analyzer_idle_secs: u64,
+    pub translator_idle_secs: u64,
 }
+
+impl Default for EngineCfg {
+    fn default() -> Self {
+        Self {
+            model_manifest: None,
+            engine_exe: None,
+            model_dir: Default::default(),
+            ort_dylib: Default::default(),
+            beam_width: Default::default(),
+            top_k: Default::default(),
+            top_k_per_step: Default::default(),
+            max_context: Default::default(),
+            symbol_split: Default::default(),
+            symbol_token: Default::default(),
+            digit_split: Default::default(),
+            vocab_blacklist: Default::default(),
+            emit_frames: Default::default(),
+            analyzer_manifest: None,
+            corrector_manifest: None,
+            translator_manifest: None,
+            corrector_threshold: None,
+            analyzer: true,
+            corrector: true,
+            translator: true,
+            context_reading: true,
+            context_chars: DEFAULT_CONTEXT_CHARS,
+            context_reading_max: DEFAULT_CONTEXT_READING_MAX,
+            translate_by_sentence: true,
+            analyzer_idle_secs: DEFAULT_ANALYZER_IDLE_SECS,
+            translator_idle_secs: DEFAULT_TRANSLATOR_IDLE_SECS,
+        }
+    }
+}
+
+pub const DEFAULT_CONTEXT_CHARS: usize = 32;
+pub const DEFAULT_CONTEXT_READING_MAX: usize = 24;
+pub const DEFAULT_ANALYZER_IDLE_SECS: u64 = 120;
+pub const DEFAULT_TRANSLATOR_IDLE_SECS: u64 = 300;
 
 /// The reading corrector's threshold where config.toml sets none: 4 nats, by
 /// a sweep of Cymbidium-v1.2-class models with their corrector (top 1 of
@@ -382,8 +451,7 @@ pub struct CandidateWindowCfg {
     pub font_pt: u32,
     #[serde(default, skip_serializing)]
     pub font_face: serde::de::IgnoredAny,
-    #[serde(default, skip_serializing)]
-    pub page_size: serde::de::IgnoredAny,
+    pub page_size: usize,
     #[serde(default, skip_serializing)]
     pub highlight_color: serde::de::IgnoredAny,
     #[serde(default, skip_serializing)]
@@ -396,6 +464,12 @@ pub struct CandidateWindowCfg {
     pub footer_color: serde::de::IgnoredAny,
 }
 
+impl CandidateWindowCfg {
+    pub fn page(&self) -> usize {
+        self.page_size.clamp(1, PAGE_SIZE)
+    }
+}
+
 impl Default for CandidateWindowCfg {
     fn default() -> Self {
         Self {
@@ -406,7 +480,7 @@ impl Default for CandidateWindowCfg {
             font_weight: 400,
             font_pt: 16,
             font_face: Default::default(),
-            page_size: Default::default(),
+            page_size: PAGE_SIZE,
             highlight_color: Default::default(),
             highlight_text_color: Default::default(),
             bg_color: Default::default(),
@@ -419,8 +493,7 @@ impl Default for CandidateWindowCfg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FrontendCfg {
-    #[serde(default, skip_serializing)]
-    pub live_min_dispatch_chars: serde::de::IgnoredAny,
+    pub live_min_dispatch_chars: usize,
     #[serde(default, skip_serializing)]
     pub force_convert_on_space: serde::de::IgnoredAny,
     /// Virtual-key symbol outputs keyed by stable names such as
@@ -552,6 +625,17 @@ pub struct FrontendCfg {
     pub on_keys: Vec<String>,
     /// Keys that only turn it off (`ImeOff`: VK_IME_OFF).
     pub off_keys: Vec<String>,
+    pub translate_keys: Vec<String>,
+    pub translate_ahead_ms: u64,
+    pub translate_wait_ms: u64,
+    pub mixed_input: bool,
+    /// Detect URLs (`http://`, `https://`), file paths (`/…`, `./…`, `../…`,
+    /// `C:\…`), CLI flags (`--foo`), and leading / consecutive uppercase ASCII
+    /// patterns on initial input and keep them in raw ASCII mode.
+    pub auto_ascii: bool,
+    pub replace_broken_top: bool,
+    pub live_settle_ms: u64,
+    pub uncertain_idle_ms: u64,
 }
 
 /// How far mixed input cases English typed in lowercase
@@ -684,10 +768,21 @@ pub fn default_toggle_keys() -> Vec<String> {
     keys.iter().map(|k| k.to_string()).collect()
 }
 
+/// `[frontend] translate_ahead_ms` where config.toml names none. Off on
+/// Android so background translation does not spend battery while typing; on
+/// desktop, pretranslate after a 300 ms pause.
+pub fn default_translate_ahead_ms() -> u64 {
+    if cfg!(target_os = "android") {
+        0
+    } else {
+        300
+    }
+}
+
 impl Default for FrontendCfg {
     fn default() -> Self {
         Self {
-            live_min_dispatch_chars: Default::default(),
+            live_min_dispatch_chars: 3,
             force_convert_on_space: Default::default(),
             symbols: default_symbol_map(),
             symbol_width: SymbolWidth::AsTyped,
@@ -728,7 +823,28 @@ impl Default for FrontendCfg {
             toggle_keys: default_toggle_keys(),
             on_keys: vec!["ImeOn".to_string()],
             off_keys: vec!["ImeOff".to_string()],
+            // rittoku: 空（元の既定は F11）。Rittoku は英訳のモデルを配っていないので、F11 は今までどおりアプリへ渡し、
+            // 打っている間に先に英訳しておく時計も回さない（取り込み。英訳をどうするかは作者が決める）
+            translate_keys: Vec::new(),
+            translate_ahead_ms: default_translate_ahead_ms(),
+            translate_wait_ms: default_translate_wait_ms(),
+            mixed_input: true,
+            // rittoku: 元と同じ入（母艦経由）
+            auto_ascii: true,
+            // rittoku: 元と同じ入（母艦経由。作品の区切り300で
+            // 悪くなった記録があるので、入にした形で測り直した）
+            replace_broken_top: true,
+            live_settle_ms: 4,
+            uncertain_idle_ms: 600,
         }
+    }
+}
+
+pub fn default_translate_wait_ms() -> u64 {
+    if cfg!(target_os = "android") {
+        15_000
+    } else {
+        5_000
     }
 }
 
@@ -1474,6 +1590,47 @@ mixed_model = \"C:/p/mixed\"
     }
 
     #[test]
+    fn a_feature_switched_off_is_off_in_every_application() {
+        let cfg = Config::load_from_str(
+            "[engine]\nanalyzer = false\ncorrector = false\ntranslator = false\n\
+             analyzer_manifest = \"a.json\"\ntranslator_manifest = \"t.json\"\n\
+             [frontend]\nmixed_input = false\nmixed_model = \"m\"\n",
+        )
+        .unwrap();
+        let (c, _) = cfg.for_app("notepad.exe");
+        assert_eq!(c.frontend.mixed_model.as_deref(), Some(""));
+        assert!(c.frontend.translate_keys.is_empty());
+        for p in [
+            &c.engine.analyzer_manifest,
+            &c.engine.corrector_manifest,
+            &c.engine.translator_manifest,
+        ] {
+            assert_eq!(p.as_deref(), Some(Path::new("")));
+        }
+        let c = c.with_install(
+            &Config::load_from_str(
+                "[engine]\nanalyzer_manifest = \"i/a.json\"\ntranslator_manifest = \"i/t.json\"\n",
+            )
+            .unwrap(),
+        );
+        assert_eq!(c.engine.analyzer_manifest.as_deref(), Some(Path::new("")));
+        let (on, _) = Config::default().for_app("notepad.exe");
+        // rittoku: Rittoku の既定は英訳のキーが空（元は F11）
+        assert!(on.frontend.translate_keys.is_empty());
+        assert_eq!(on.frontend.mixed_model, None);
+        let d = Config::default();
+        assert_eq!(
+            (
+                d.ui.candidate_window.page(),
+                d.frontend.live_min_dispatch_chars
+            ),
+            (10, 3)
+        );
+        let small = Config::load_from_str("[ui.candidate_window]\npage_size = 0\n").unwrap();
+        assert_eq!(small.ui.candidate_window.page(), 1);
+    }
+
+    #[test]
     fn an_application_takes_its_settings_over_the_rest() {
         let cfg = Config::load_from_str(
             "[frontend]\nprediction = true\n\n[[apps]]\nprocess = \"Code.exe\"\nstart = \"off\"\nprediction = false\nmixed_input = false\n",
@@ -1535,7 +1692,7 @@ mixed_model = \"C:/p/mixed\"
             "{text}"
         );
         assert!(text.contains("beam_width = 30"), "{text}");
-        assert!(!text.contains("live_min_dispatch_chars"), "{text}");
+        assert!(text.contains("live_min_dispatch_chars = 3"), "{text}");
         let back = Config::load_from_path(&path).unwrap();
         assert_eq!(back.engine.model_manifest, Some(PathBuf::from("m.json")));
         assert_eq!(back.frontend.punctuation, PunctuationStyle::CommaPeriod);
@@ -1745,9 +1902,7 @@ timeout_ms = 20000
             "symbol_token",
             "vocab_blacklist",
             "font_face",
-            "page_size",
             "color",
-            "live_min_dispatch_chars",
             // rittoku: full_width_space は Rittoku では効かせるので残る
             "escape_to_kana",
             "preedit_cursor_at_start",
@@ -1833,5 +1988,28 @@ slash = "・"
                 SYMBOL_CHARS.iter().map(|(k, _)| &m[*k]).collect();
             assert_eq!(outs.len(), SYMBOL_CHARS.len());
         }
+    }
+
+    #[test]
+    fn auto_ascii_defaults_to_true_and_preserves_deny_unknown_fields() {
+        let cfg = Config::load_from_str("").expect("empty config uses defaults");
+        assert!(cfg.frontend.auto_ascii);
+
+        let disabled = Config::load_from_str(
+            r#"
+[frontend]
+auto_ascii = false
+"#,
+        )
+        .expect("explicit auto_ascii = false");
+        assert!(!disabled.frontend.auto_ascii);
+
+        let err = Config::load_from_str(
+            r#"
+[frontend]
+unknown_future_knob = true
+"#,
+        );
+        assert!(err.is_err(), "deny_unknown_fields must reject unknown keys");
     }
 }

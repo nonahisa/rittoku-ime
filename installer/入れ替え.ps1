@@ -17,7 +17,7 @@
 # インストーラーは管理者として動かす（開いたときの［はい］1回）。前の版が %LOCALAPPDATA% に入っていたら、それを前の版として残す（戻せるように。前の置き場の部品とモデルは消さない）。
 # 管理者として動くアプリの IME が読む installed.toml も -Root に書く。
 # 試し：-Trial を付けると、-Root・-UserRoot・-Roaming に本物の置き場（%ProgramFiles%\rittoku-ime・%LOCALAPPDATA%\rittoku-ime・%APPDATA%）を受けつけず、登録とエンジンを止める段を飛ばす。
-# 終わりの値：0 済み／1 中身が足りない・止めた／2 登録が要る（作者に頼む）／3 アプリの写しの中で動いている
+# 終わりの値：0 済み／1 中身が足りない・止めた／2 登録が要る（作者に頼む）／3 アプリの写しの中で動いている／4 部品は替えたが、新しい本体が起きず、打つ側は前の本体のまま
 param(
   [Parameter(Mandatory = $true)] [string]$From,
   [Parameter(Mandatory = $true)] [string]$Version,
@@ -57,8 +57,13 @@ Say "1/5 作者のデータの控えを取ります"
 $bak = Save-UserData -Root $UserRoot -Roaming $Roaming -Name "$stamp-$before"
 Say "    $bak"
 
-$keepPrev = $before -eq $Version -and (Test-Path -LiteralPath (Join-Path $Root "前の版\版.txt"))
-if ($keepPrev) {
+$hasPrev = Test-Path -LiteralPath (Join-Path $Root "前の版\版.txt")
+# 半分だけ入った上に入れるときも、前の版を上書きしない（上書きすると、戻す先まで半分の物になる。作者の PC で 0.11.0 の上に 0.11.1 を入れて起きた）
+$half = $hasPrev -and -not $moving -and (Test-HalfInstalled -Root $Root)
+$keepPrev = $hasPrev -and ($before -eq $Version -or $half)
+if ($half) {
+  Say "2/5 いまの $before は打つ側の本体が前のままなので、前の版（$((Get-Content -LiteralPath (Join-Path $Root '前の版\版.txt') -Raw).Trim())）はそのまま残します"
+} elseif ($keepPrev) {
   # 同じ版の入れ直しでは、前の版を上書きしない（上書きすると、前の版が同じ版になり、戻す先が無くなる。ノートPCで 0.7.6 を2回入れて起きた）
   Say "2/5 同じ版（$Version）の入れ直しなので、前の版（$((Get-Content -LiteralPath (Join-Path $Root '前の版\版.txt') -Raw).Trim())）はそのまま残します"
 } else {
@@ -138,7 +143,7 @@ if (Test-Path -LiteralPath $shim) {
   # 本体を中身の名前で置き、core.txt を向ける（シムが登録されていれば、先に確かめる。試しでは登録が無いので確かめない）
   $core = Update-Core -Root $Root -NoCheck:$Trial
   if ($core) { Say "    本体：$core（開いているアプリも、次にフォーカスが移ったときにこの本体になります）" }
-  else { Say "    新しい本体が起きなかったので、core.txt は前の本体のまま（$(Get-CoreName -Root $Root)）" }
+  else { Say "    新しい本体が起きなかったので、core.txt は前の本体のまま（$(Get-CoreName -Root $Root)）"; $coreStayed = $true }
   # 中身の名前の本体は、いまのものと前の版のものを残し、ほかは消す（アプリが持っていて消せないものは次に回す）
   $keep = @($core, (Get-CoreName -Root $Root), (Get-Content -LiteralPath (Join-Path $Root "前の版\core.txt") -Raw -ErrorAction SilentlyContinue)) | Where-Object { $_ } | ForEach-Object { $_.Trim() }
   Get-ChildItem -LiteralPath $Root -File | Where-Object { $_.Name -match $script:CorePattern -and $_.Name -notin $keep } |
@@ -149,6 +154,6 @@ Say "5/5 IME の登録を確かめます"
 # シムがあれば、登録はシムを指す（0.6.0 から）。無ければ本体の DLL
 $dll = if (Test-Path -LiteralPath $shim) { $shim } else { Join-Path $Root "rittoku_ime_tsf.dll" }
 if ($Trial -or $NoRegister) { Say "    試しなので、登録は確かめません"; exit 0 }
-if (Test-Registered -Dll $dll) { Say "    登録は $(Split-Path -Leaf $dll) を指しています"; exit 0 }
+if (Test-Registered -Dll $dll) { Say "    登録は $(Split-Path -Leaf $dll) を指しています"; if ($coreStayed) { exit 4 }; exit 0 }
 Say "    IME の登録を $(Split-Path -Leaf $dll) へ替えます。管理者の確認が出たら［はい］を押してください（regsvr32）"
 exit 2

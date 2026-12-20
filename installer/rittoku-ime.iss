@@ -236,7 +236,10 @@ begin
     MsgBox('Store 版のアプリの中から開かれたため、入れられませんでした。インストーラーをエクスプローラーから開き直してください。', mbError, MB_OK);
     Exit;
   end;
-  if (Code <> 0) and (Code <> 2) then begin
+  // 4：部品は替わったが、打つ側の本体が前のまま（0.11.0 が黙って半分だけ入った）。成功と言わずに伝える
+  if Code = 4 then
+    MsgBox('新しい本体を確かめられなかったので、文字を打つ部分は前のバージョンのままです。スタートメニューの「前の版へ戻す」で、全部を前のバージョンにそろえてください。', mbError, MB_OK);
+  if (Code <> 0) and (Code <> 2) and (Code <> 4) then begin
     MsgBox('部品を入れ替えられませんでした（' + IntToStr(Code) + '）。前の版のまま動きます。', mbError, MB_OK);
     Exit;
   end;

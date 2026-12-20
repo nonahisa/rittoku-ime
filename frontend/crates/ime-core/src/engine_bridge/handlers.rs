@@ -5,7 +5,7 @@ use chrono::Local;
 use crate::char_forms::{self, Form};
 use crate::engine_client::NoticeSegment;
 
-use super::state::{consumed, not_consumed, FormShown, Phase, LIVE_MIN_DISPATCH_CHARS};
+use super::state::{consumed, not_consumed, translating, FormShown, Phase, TranslateJob};
 use super::{Action, EngineBridge, KeyOutcome};
 
 impl EngineBridge {
@@ -259,9 +259,74 @@ impl EngineBridge {
         ]
     }
 
-    /// Shift+letter: enter (or extend) the temporary `Alphabet` phase.
-    /// Commits any pending hiragana/kanji composition first so the raw
-    /// ASCII buffer is cleanly separated from what came before.
+    /// Switch the persistent input mode (`Hiragana`, `Katakana`,
+    /// `HalfKatakana`, `FullAlnum`, `HalfAlnum`), preserving and re-rendering
+    /// any active composition buffer in-place.
+    pub fn handle_switch_mode(&mut self, switch: super::ModeSwitch) -> KeyOutcome {
+        let target = match switch {
+            super::ModeSwitch::To(m) => m,
+            super::ModeSwitch::ToggleKana => self.input_mode.toggle_kana(),
+            super::ModeSwitch::CycleKana => self.input_mode.cycle_kana(),
+            super::ModeSwitch::ToggleAlnum => self.input_mode.toggle_alnum(),
+        };
+        consumed(self.set_input_mode(target))
+    }
+
+    /// Commit the active `Phase::Converting` result (candidate selection,
+    /// segment editing, or F6–F10 / F11 form) so the next printable key can
+    /// immediately start a fresh composition buffer.
+    fn commit_converting_for_next_input(&mut self) -> Vec<Action> {
+        self.finish_list_now(true);
+        let clear_status = self.cancel_translate();
+        let mut actions = self.commit_converting();
+        if !actions.iter().any(|a| matches!(a, Action::HideCandidates)) {
+            if let Some(pos) = actions
+                .iter()
+                .position(|a| matches!(a, Action::Status { .. }))
+            {
+                actions.insert(pos, Action::HideCandidates);
+            } else {
+                actions.push(Action::HideCandidates);
+            }
+        }
+        if let Some(a) = clear_status {
+            if !actions
+                .iter()
+                .any(|x| matches!(x, Action::HideCandidates | Action::Status { .. }))
+            {
+                actions.push(a);
+            }
+        }
+        self.phase = Phase::Empty;
+        actions
+    }
+
+    fn ascii_of_punctuation(&self, kana: &str) -> Option<char> {
+        self.cfg
+            .symbol_to_ascii
+            .get(kana)
+            .copied()
+            .or_else(|| {
+                self.cfg
+                    .symbols
+                    .get("oem102_backslash")
+                    .filter(|s| s.as_str() == kana)
+                    .map(|_| '\\')
+            })
+            .or_else(|| {
+                let mut it = kana.chars();
+                match (it.next(), it.next()) {
+                    (Some('〜' | '～'), None) => Some('~'),
+                    (Some('¥' | '￥' | '＼'), None) => Some('\\'),
+                    (Some(c), None) => crate::char_forms::to_half_ascii(c),
+                    _ => None,
+                }
+            })
+    }
+
+    /// Shift+letter: enter (or extend) ASCII composition (or temporary
+    /// `Alphabet` phase when `auto_ascii` is off). Commits any pending
+    /// non-ASCII composition or conversion first.
     pub fn handle_shifted_alpha(&mut self, c: char) -> KeyOutcome {
         if !c.is_ascii_alphabetic() {
             return not_consumed();
@@ -270,10 +335,38 @@ impl EngineBridge {
         if crate::romaji_table::active().is_some_and(|t| t.kana_keys) {
             return self.handle_char(c);
         }
+        if self.input_mode.is_alnum() {
+            return self.type_char(c);
+        }
         // Mixed input: the letter joins the composition, its case marking
         // it English.
         if self.composing.is_mixed() {
             return self.handle_char(c);
+        }
+        if self.cfg.auto_ascii {
+            let mut actions = Vec::new();
+            match &self.phase {
+                Phase::Empty => {}
+                Phase::Composing { .. } if self.composing.is_ascii_mode() => {}
+                Phase::Composing { .. } => {
+                    actions.extend(self.handle_enter().actions);
+                }
+                Phase::Converting { .. } => {
+                    actions.extend(self.commit_converting_for_next_input());
+                }
+                Phase::Alphabet { buffer } => {
+                    let mut buf = buffer.clone();
+                    buf.push(c);
+                    let mode = self.input_mode;
+                    self.composing.set_raw_text(&buf, mode);
+                    let preedit = self.live_preedit();
+                    self.phase = Phase::Composing {
+                        candidates: Vec::new(),
+                    };
+                    return consumed(vec![Action::UpdatePreedit { text: preedit }]);
+                }
+            }
+            return self.type_char_with_prefix(c, actions);
         }
         let mut actions = match &self.phase {
             Phase::Empty => Vec::new(),
@@ -281,11 +374,7 @@ impl EngineBridge {
                 let outcome = self.handle_enter();
                 outcome.actions
             }
-            Phase::Converting { .. } => {
-                let mut a = self.commit_converting();
-                a.push(Action::HideCandidates);
-                a
-            }
+            Phase::Converting { .. } => self.commit_converting_for_next_input(),
             Phase::Alphabet { buffer } => {
                 // Already in alphabet mode — just append.
                 let mut buf = buffer.clone();
@@ -326,6 +415,10 @@ impl EngineBridge {
         // a key the table reads, or a kana typed by a key of its own
         let table_key =
             crate::romaji_table::active().is_some_and(|t| t.uses(c) || ('ぁ'..='ゖ').contains(&c));
+        if c.is_ascii_punctuation() && c != '-' && !table_key {
+            let sym = crate::config::typed_symbol(c, false, &self.cfg.symbols);
+            return self.handle_punctuation(&sym);
+        }
         if !c.is_ascii_alphabetic() && !c.is_ascii_digit() && c != '-' && !table_key {
             return not_consumed();
         }
@@ -344,42 +437,40 @@ impl EngineBridge {
         if self.cfg.digit_select && c.is_ascii_digit() && self.window_open() {
             return self.pick_by_digit(c);
         }
+        let case_sensitive =
+            crate::romaji_table::active().is_some_and(|t| t.case_sensitive() || t.kana_keys);
+        if c.is_ascii_uppercase()
+            && !self.composing.is_mixed()
+            && !self.input_mode.is_alnum()
+            && !case_sensitive
+            && self.cfg.auto_ascii
+        {
+            return self.handle_shifted_alpha(c);
+        }
         self.type_char(c)
     }
 
     /// `c` typed into the composition, committing a conversion first.
     fn type_char(&mut self, c: char) -> KeyOutcome {
-        if matches!(self.phase, Phase::Empty | Phase::Converting { .. }) {
-            self.invalidate_engine_results();
+        self.type_char_with_prefix(c, Vec::new())
+    }
+
+    fn type_char_with_prefix(&mut self, c: char, mut actions: Vec<Action>) -> KeyOutcome {
+        if matches!(self.phase, Phase::Converting { .. }) {
+            actions.extend(self.commit_converting_for_next_input());
         }
-        match &self.phase {
-            Phase::Converting { .. } => {
-                let mut actions = self.commit_converting();
-                actions.push(Action::HideCandidates);
-                self.composing.reset();
-                self.composing.input_char(c);
-                self.phase = Phase::Composing {
-                    candidates: Vec::new(),
-                };
-                let candidates = self.dispatch_live();
-                let preedit = self.live_preedit();
-                self.phase = Phase::Composing { candidates };
-                actions.push(Action::UpdatePreedit { text: preedit });
-                KeyOutcome {
-                    consumed: true,
-                    actions,
-                }
-            }
-            _ => {
-                self.composing.input_char(c);
-                let candidates = self.dispatch_live();
-                let preedit = self.live_preedit();
-                self.phase = Phase::Composing { candidates };
-                KeyOutcome {
-                    consumed: true,
-                    actions: vec![Action::UpdatePreedit { text: preedit }],
-                }
-            }
+        if matches!(self.phase, Phase::Empty) {
+            self.invalidate_engine_results();
+            self.composing.reset();
+        }
+        self.composing.input_char(c);
+        let candidates = self.dispatch_live();
+        let preedit = self.live_preedit();
+        self.phase = Phase::Composing { candidates };
+        actions.push(Action::UpdatePreedit { text: preedit });
+        KeyOutcome {
+            consumed: true,
+            actions,
         }
     }
 
@@ -492,6 +583,8 @@ impl EngineBridge {
     /// kana Escape brought back, nor one of a reading still being typed).
     pub(super) fn shows_whole_conversion(&self) -> bool {
         self.cfg.live_conversion
+            && self.input_mode == super::InputMode::Hiragana
+            && !self.composing.is_ascii_mode()
             && matches!(self.phase, Phase::Composing { .. })
             && self.composing.cursor_at_end()
             && self.composing.pending_romaji().is_empty()
@@ -513,9 +606,17 @@ impl EngineBridge {
         // a command's name ends
         // rittoku: 素通ししていたかは、何も打っていない Space の幅に使う（下の Phase::Empty）
         let was_passing = std::mem::replace(&mut self.ctx.passing, false);
-        if self.form_shown().is_some() {
+        let was_form = self.form_shown().is_some();
+        if was_form {
             // Space after F6–F10 converts the reading as usual.
             self.back_to_composing();
+        }
+        if !was_form
+            && space
+            && matches!(self.phase, Phase::Composing { .. })
+            && self.composing.is_ascii_mode()
+        {
+            return self.type_char(' ');
         }
         // letters or symbols the user dictionary has as a reading (`w`)
         if let Some(out) = self.open_typed_words() {
@@ -526,6 +627,7 @@ impl EngineBridge {
         // Japanese, converts.
         // rittoku: 再変換のあいだは、英字の読み（OK）でも空白を打たずに変換する
         if space
+            && self.input_mode == super::InputMode::Hiragana
             && self.composing.is_mixed()
             && matches!(self.phase, Phase::Composing { .. })
             && self.composing.cursor_at_end()
@@ -745,11 +847,13 @@ impl EngineBridge {
             }
         }
         self.ctx.passing = false;
+        let non_hiragana =
+            self.input_mode != super::InputMode::Hiragana || self.composing.is_ascii_mode();
         // mixed input reading the whole otherwise once typing is done
         // (げんだいぶんめいok: お and a pending k while typed, ok when done):
         // that reading is converted, as Space does (its kana went
         // unconverted); one with no kana is committed as it reads (`ok`: OK)
-        let done_otherwise = self.composing.reads_otherwise_when_done();
+        let done_otherwise = !non_hiragana && self.composing.reads_otherwise_when_done();
         let convert_done = wait
             && done_otherwise
             && self.cfg.live_conversion
@@ -765,7 +869,7 @@ impl EngineBridge {
             self.composing.commit_reading();
             self.dispatch_live();
         }
-        if wait {
+        if wait && !non_hiragana {
             self.await_live_conversion(convert_done);
         }
         self.invalidate_engine_results();
@@ -797,6 +901,33 @@ impl EngineBridge {
                 }
             }
             Phase::Composing { candidates } => {
+                if non_hiragana {
+                    // rittoku: 打ち始めから英字のままの打ちかけ（元の 4187cd5 の auto_ascii）も、ここで確定する。変換を通らないので、
+                    // 前の一時の英字の段と同じく読みなしで知らせ、予測・前の確定の記録には入れない（確定の知らせの決まり「変換を通らない確定は読みが空」）
+                    let ascii = self.composing.is_ascii_mode();
+                    let reading = self.composing.full_reading();
+                    let text = self.composing.commit();
+                    self.phase = Phase::Empty;
+                    self.clear_composition();
+                    if text.is_empty() {
+                        return KeyOutcome {
+                            consumed: true,
+                            actions: vec![Action::EndComposition],
+                        };
+                    }
+                    if ascii {
+                        self.tell_commit("", &text);
+                    } else if self.input_mode.is_kana() && !reading.is_empty() {
+                        // rittoku: カタカナ・半角カタカナのモードの確定は変換を通らないので、文節は1つ（kana）で知らせる
+                        let parts = vec![NoticeSegment { surface: text.clone(), reading: reading.clone(), picked: "kana" }];
+                        self.record_commit(&reading, &text, parts);
+                    }
+                    self.append_context(&text);
+                    return KeyOutcome {
+                        consumed: true,
+                        actions: vec![Action::Commit { text }],
+                    };
+                }
                 // with the caret moved the preedit is the kana, and so is
                 // the commit; so it is when mixed input reads the whole
                 // otherwise than what was typed so far and has no kana to
@@ -808,7 +939,7 @@ impl EngineBridge {
                 // a reading too short to convert while typing shows its kana
                 // unless a conversion of it is shown: so it is committed (its
                 // list, back from the candidate window, committed the first)
-                let short = self.composing.live_reading().chars().count() < LIVE_MIN_DISPATCH_CHARS
+                let short = self.composing.live_reading().chars().count() < self.cfg.live_min_chars
                     && self.comp.cached_prefix_kanji.is_empty();
                 let cand_top = candidates
                     .first()
@@ -1195,6 +1326,191 @@ impl EngineBridge {
         consumed(actions)
     }
 
+    pub(super) fn translate_source(&self) -> Option<String> {
+        let live = self.comp.list_reading == self.composing.live_reading();
+        let source = match &self.phase {
+            Phase::Empty => return None,
+            Phase::Alphabet { buffer } => buffer.clone(),
+            Phase::Converting { seg: Some(s), .. } => s.text(),
+            Phase::Converting { .. } if self.shown_form() == Some(Form::English) => return None,
+            Phase::Converting {
+                candidates,
+                selected,
+                ..
+            } => candidates.get(*selected).cloned().unwrap_or_default(),
+            Phase::Composing { candidates } => match candidates.first() {
+                Some(top) if live => top.clone(),
+                _ => self.composing.kana_reading(),
+            },
+        };
+        (!source.trim().is_empty()).then_some(source)
+    }
+
+    pub(super) fn translate_ahead(&mut self) {
+        if matches!(self.phase, Phase::Converting { .. }) {
+            self.translate_conversion_ahead();
+            return;
+        }
+        let due = self
+            .comp
+            .translate_due
+            .is_some_and(|d| std::time::Instant::now() >= d);
+        if !due {
+            return;
+        }
+        self.comp.translate_due = None;
+        let live = self.comp.list_reading == self.composing.live_reading();
+        if !live || !matches!(self.phase, Phase::Composing { .. }) {
+            return;
+        }
+        if let (Some(source), Some(client)) = (self.translate_source(), &self.client) {
+            client.pretranslate(&source);
+        }
+    }
+
+    fn translate_conversion_ahead(&mut self) {
+        self.comp.translate_due = None;
+        let (Some(delay), Some(source)) = (self.cfg.translate_ahead, self.translate_source())
+        else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        match &mut self.comp.conversion_ahead {
+            Some((asked, due)) if *asked == source => {
+                if due.is_some_and(|d| now >= d) {
+                    *due = None;
+                    if let Some(client) = &self.client {
+                        client.pretranslate(&source);
+                    }
+                }
+            }
+            slot => *slot = Some((source, Some(now + delay))),
+        }
+    }
+
+    pub(super) fn translate_ahead_for(&self) -> Option<std::time::Duration> {
+        let now = std::time::Instant::now();
+        match &self.phase {
+            Phase::Composing { .. } => self
+                .comp
+                .translate_due
+                .map(|d| d.saturating_duration_since(now)),
+            Phase::Converting { .. } if self.cfg.translate_ahead.is_some() => {
+                let source = self.translate_source()?;
+                match &self.comp.conversion_ahead {
+                    Some((asked, due)) if *asked == source => {
+                        due.map(|d| d.saturating_duration_since(now))
+                    }
+                    _ => Some(std::time::Duration::ZERO),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn apply_translation(&mut self, text: String, live: bool) -> Vec<Action> {
+        if let Phase::Alphabet { buffer } = &self.phase {
+            let buffer = buffer.clone();
+            self.composing.reset();
+            for c in buffer.chars() {
+                self.composing.input_char(c);
+            }
+        }
+        let list = if live {
+            self.current_list()
+        } else {
+            Vec::new()
+        };
+        if !live {
+            self.comp.list_reading.clear();
+        }
+        self.comp.seg_requests.clear();
+        self.comp.translate = None;
+        self.comp.translate_status = false;
+        self.comp.form = Some(FormShown {
+            form: Form::English,
+            case: 0,
+            text: text.clone(),
+            list,
+        });
+        self.phase = Phase::Converting {
+            candidates: vec![text.clone()],
+            selected: 0,
+            seg: None,
+        };
+        vec![Action::HideCandidates, Action::UpdatePreedit { text }]
+    }
+
+    pub fn handle_translate(&mut self) -> KeyOutcome {
+        self.finish_list_now(true);
+        if matches!(self.phase, Phase::Empty) {
+            return not_consumed();
+        }
+        let live = self.comp.list_reading == self.composing.live_reading();
+        let Some(source) = self.translate_source() else {
+            return consumed(Vec::new());
+        };
+        let translation = self
+            .client
+            .as_ref()
+            .and_then(|c| c.translate(&source, self.cfg.translate_wait));
+        let Some(text) = translation else {
+            self.comp.translate_status = true;
+            return consumed(vec![Action::Status {
+                text: "英訳できませんでした".to_string(),
+            }]);
+        };
+        consumed(self.apply_translation(text, live))
+    }
+
+    /// Start a translation without blocking the UI thread when the client
+    /// supports async translation (`start_translate`), showing `英訳中…` until
+    /// [`Self::apply_async_result`] takes the answer; falls back to
+    /// [`Self::handle_translate`] otherwise.
+    pub fn handle_translate_async(&mut self) -> KeyOutcome {
+        self.finish_list_now(true);
+        if matches!(self.phase, Phase::Empty) {
+            return not_consumed();
+        }
+        let live = self.comp.list_reading == self.composing.live_reading();
+        let Some(source) = self.translate_source() else {
+            return consumed(Vec::new());
+        };
+        if self
+            .comp
+            .translate
+            .as_ref()
+            .is_some_and(|j| j.source == source)
+        {
+            return consumed(vec![translating()]);
+        }
+        let req_id = self.next_req_id();
+        if self
+            .client
+            .as_ref()
+            .is_some_and(|c| c.start_translate(req_id, &source))
+        {
+            self.comp.translate = Some(TranslateJob {
+                req_id,
+                source,
+                live,
+            });
+            self.comp.translate_status = true;
+            return consumed(vec![translating()]);
+        }
+        self.handle_translate()
+    }
+
+    /// Drop any in-flight async translation and clear its status line when the
+    /// user moves on with another key.
+    pub fn cancel_translate(&mut self) -> Option<Action> {
+        let had =
+            self.comp.translate.take().is_some() | std::mem::take(&mut self.comp.translate_status);
+        had.then(|| Action::Status {
+            text: String::new(),
+        })
+    }
+
     /// The candidates of the whole reading the screen holds: the typing
     /// phase's, or the open list's when it is not provisional.
     pub(super) fn current_list(&self) -> Vec<String> {
@@ -1440,26 +1756,29 @@ impl EngineBridge {
         }
         // a key the romaji table reads (AZIK's `;`, kana input's `,`) goes
         // into the composition
-        if let Some(table) = crate::romaji_table::active() {
-            let ascii: Vec<char> = kana
-                .chars()
-                .map(|c| match c {
-                    '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-                    '、' => ',',
-                    '。' => '.',
-                    '・' => '/',
-                    '「' => '[',
-                    '」' => ']',
-                    '￥' => '¥',
-                    c => c,
-                })
-                .collect();
-            if let [c] = ascii[..] {
-                if table.uses(c) && !matches!(self.phase, Phase::Alphabet { .. }) {
-                    return self.handle_char(c);
+        if !self.input_mode.is_alnum() && !self.composing.is_ascii_mode() {
+            if let Some(table) = crate::romaji_table::active() {
+                let ascii: Vec<char> = kana
+                    .chars()
+                    .map(|c| match c {
+                        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+                        '、' => ',',
+                        '。' => '.',
+                        '・' => '/',
+                        '「' => '[',
+                        '」' => ']',
+                        '￥' => '¥',
+                        c => c,
+                    })
+                    .collect();
+                if let [c] = ascii[..] {
+                    if table.uses(c) && !matches!(self.phase, Phase::Alphabet { .. }) {
+                        return self.handle_char(c);
+                    }
                 }
             }
         }
+        let ascii_char = self.ascii_of_punctuation(kana);
         // Sentence punctuation right after English, in a sentence with no
         // Japanese (`mixed::english_after`): as typed, not 、。！. After the
         // English typed with Shift it goes on with it; after an English text
@@ -1472,7 +1791,7 @@ impl EngineBridge {
         };
         if let Some(c) = sentence_punct {
             match &self.phase {
-                _ if !self.cfg.sentence_case => {}
+                _ if !self.cfg.sentence_case || self.input_mode.is_alnum() => {}
                 Phase::Alphabet { buffer }
                     if crate::mixed::english_after(&format!("{}{buffer}", self.ctx.context)) =>
                 {
@@ -1491,6 +1810,24 @@ impl EngineBridge {
                 _ => {}
             }
         }
+        let prefix = if matches!(self.phase, Phase::Converting { .. }) {
+            self.commit_converting_for_next_input()
+        } else {
+            Vec::new()
+        };
+        if self.composing.is_ascii_mode() {
+            let mut actions = prefix;
+            if matches!(self.phase, Phase::Empty) {
+                self.invalidate_engine_results();
+                self.composing.reset();
+            }
+            self.composing.input_punctuation(kana, ascii_char);
+            let candidates = self.dispatch_live();
+            let preedit = self.live_preedit();
+            self.phase = Phase::Composing { candidates };
+            actions.push(Action::UpdatePreedit { text: preedit });
+            return consumed(actions);
+        }
         // The period key right after a digit types `.` (3.5, and 3. before
         // the 5): a 。 there is next to never meant. Mixed input shows it so
         // itself (`mixed::render_parts`).
@@ -1503,10 +1840,7 @@ impl EngineBridge {
         } else {
             kana
         };
-        if matches!(
-            self.phase,
-            Phase::Empty | Phase::Alphabet { .. } | Phase::Converting { .. }
-        ) {
+        if matches!(self.phase, Phase::Empty | Phase::Alphabet { .. }) {
             self.invalidate_engine_results();
         }
         // Mixed input: the symbol goes in as typed and shows per span
@@ -1519,11 +1853,13 @@ impl EngineBridge {
                     (Some(c @ '\u{FF01}'..='\u{FF5E}'), None) => {
                         char::from_u32(c as u32 - 0xFF01 + 0x21)
                     }
+                    (Some('￥' | '¥'), None) => Some('\\'),
+                    (Some(c), None) if c.is_ascii_punctuation() => Some(c),
                     _ => None,
                 }
             });
             if let Some(c) = typed {
-                return self.type_char(c);
+                return self.type_char_with_prefix(c, prefix);
             }
         }
         // In Alphabet mode punctuation commits the buffer (same as Enter)
@@ -1532,14 +1868,14 @@ impl EngineBridge {
         if let Phase::Alphabet { buffer } = &self.phase {
             let text = buffer.clone();
             self.phase = Phase::Empty;
-            let mut actions = Vec::new();
+            let mut actions = prefix;
             if !text.is_empty() {
                 self.append_context(&text);
                 self.tell_commit("", &text);
                 actions.push(Action::Commit { text });
             }
             self.composing.reset();
-            self.composing.flush_romaji_and_insert(kana);
+            self.composing.input_punctuation(kana, ascii_char);
             let candidates = self.dispatch_live();
             let preedit = self.live_preedit();
             self.phase = Phase::Composing { candidates };
@@ -1549,32 +1885,18 @@ impl EngineBridge {
                 actions,
             };
         }
-        match &self.phase {
-            Phase::Alphabet { .. } => unreachable!(), // handled above
-            Phase::Empty | Phase::Composing { .. } => {
-                self.composing.flush_romaji_and_insert(kana);
-                let candidates = self.dispatch_live();
-                let preedit = self.live_preedit();
-                self.phase = Phase::Composing { candidates };
-                KeyOutcome {
-                    consumed: true,
-                    actions: vec![Action::UpdatePreedit { text: preedit }],
-                }
-            }
-            Phase::Converting { .. } => {
-                let mut actions = self.commit_converting();
-                self.composing.reset();
-                self.composing.flush_romaji_and_insert(kana);
-                let candidates = self.dispatch_live();
-                let preedit = self.live_preedit();
-                self.phase = Phase::Composing { candidates };
-                actions.push(Action::HideCandidates);
-                actions.push(Action::UpdatePreedit { text: preedit });
-                KeyOutcome {
-                    consumed: true,
-                    actions,
-                }
-            }
+        let mut actions = prefix;
+        if matches!(self.phase, Phase::Empty) {
+            self.composing.reset();
+        }
+        self.composing.input_punctuation(kana, ascii_char);
+        let candidates = self.dispatch_live();
+        let preedit = self.live_preedit();
+        self.phase = Phase::Composing { candidates };
+        actions.push(Action::UpdatePreedit { text: preedit });
+        KeyOutcome {
+            consumed: true,
+            actions,
         }
     }
 
@@ -1746,7 +2068,7 @@ impl EngineBridge {
             self.composing.reset();
             String::new()
         };
-        if external {
+        if external || self.shown_form() == Some(Form::English) {
             self.ctx.last_commit.clear();
         } else {
             let parts = parts.unwrap_or_else(|| vec![NoticeSegment { surface: text.clone(), reading: reading.clone(), picked: whole_picked }]);

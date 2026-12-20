@@ -24,6 +24,9 @@ fn commit_notices_go_after_the_conversion_and_their_answers_go_nowhere() {
         continue_beam: 0,
         analyze: Vec::new(),
         dispatched_at: Instant::now(),
+        translate: None,
+        ahead: false,
+        async_translate: false,
     });
     let first = next_request(&shared).unwrap();
     assert_eq!(first.req_id, 7, "変換の頼みが先");
@@ -68,6 +71,7 @@ fn a_request_the_engine_never_answers_does_not_hold_up_typing() {
         context: String::new(),
         dispatched_at: Instant::now(),
         analyze: false,
+        async_translate: false,
     });
     let writer = {
         let shared = shared.clone();
@@ -83,6 +87,9 @@ fn a_request_the_engine_never_answers_does_not_hold_up_typing() {
             continue_beam: 0,
             analyze: Vec::new(),
             dispatched_at: Instant::now(),
+            translate: None,
+            ahead: false,
+            async_translate: false,
         });
         shared.cv.notify_all();
     }

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::engine_client::EngineResult;
 
-use super::state::{rewriting, Phase, RewriteJob, ALT_WAIT, ENTER_WAIT, LIVE_MIN_DISPATCH_CHARS};
+use super::state::{rewriting, Phase, RewriteJob, ALT_WAIT, ENTER_WAIT};
 use super::{Action, EngineBridge};
 // rittoku: 手が止まったら頼む並べ直し（rittoku.rs）
 use super::{Reorder, REORDER_IDLE_MS};
@@ -23,7 +23,31 @@ impl EngineBridge {
         let mut actions = self.apply_engine_result();
         actions.extend(self.apply_rewrite_result());
         actions.extend(self.apply_saki_result());
+        actions.extend(self.apply_translate_result());
         actions
+    }
+
+    fn apply_translate_result(&mut self) -> Vec<Action> {
+        let Some((req_id, result)) = self.client.as_ref().and_then(|c| c.take_translation()) else {
+            return Vec::new();
+        };
+        let Some(job) = self.comp.translate.as_ref().filter(|j| j.req_id == req_id) else {
+            return Vec::new();
+        };
+        let (source, live) = (job.source.clone(), job.live);
+        self.comp.translate = None;
+        if self.translate_source().as_deref() != Some(source.as_str()) {
+            return Vec::new();
+        }
+        match result {
+            Some(text) => self.apply_translation(text, live),
+            None => {
+                self.comp.translate_status = true;
+                vec![Action::Status {
+                    text: "英訳できませんでした".to_string(),
+                }]
+            }
+        }
     }
 
     /// The engine's latest result. The live conversion asked for is on its
@@ -135,6 +159,9 @@ impl EngineBridge {
         // of the current reading; the freshly-typed tail then shows as raw
         // kana after the cached prefix.
         if matches!(self.phase, Phase::Composing { .. }) {
+            if self.input_mode != super::InputMode::Hiragana || self.composing.is_ascii_mode() {
+                return Vec::new();
+            }
             if !current_hira.starts_with(&result.reading) {
                 return Vec::new();
             }
@@ -154,7 +181,12 @@ impl EngineBridge {
             let whole = result.reading == current_hira;
             self.comp.uncertain = None;
             self.comp.uncertain_due = (whole && !self.composing.n_pending())
-                .then(|| Instant::now() + super::uncertain::UNCERTAIN_IDLE);
+                .then(|| Instant::now() + self.cfg.uncertain_idle);
+            self.comp.translate_due = self
+                .cfg
+                .translate_ahead
+                .filter(|_| whole && !self.composing.n_pending())
+                .map(|d| Instant::now() + d);
             // one that reads a pending n as ん is what Enter commits; the
             // preview keeps the conversion before it and shows the n, as
             // the next key may make it な (共犯 for きょうはn, then the whole
@@ -513,7 +545,7 @@ impl EngineBridge {
             return;
         }
         let reading = self.composing.live_reading();
-        if reading.chars().count() < LIVE_MIN_DISPATCH_CHARS {
+        if reading.chars().count() < self.cfg.live_min_chars {
             return;
         }
         let deadline = Instant::now() + ENTER_WAIT;
@@ -555,6 +587,10 @@ impl EngineBridge {
             self.reorder_sent = req_id;
             client.dispatch(req_id, &self.ctx.context, &r.reading);
         }
+    }
+
+    pub fn live_settle(&self) -> Duration {
+        self.cfg.live_settle
     }
 
     /// Typing: wait up to `budget` for the conversion of what is typed that
@@ -613,6 +649,7 @@ impl EngineBridge {
             finished.extend(out);
             return finished;
         }
+        self.translate_ahead();
         // rittoku: 先読みの答え（out）のあとに、元の端を見せる動き、それが無ければ迷う区切りの下線
         let revealed = self.reveal_end();
         if !revealed.is_empty() {

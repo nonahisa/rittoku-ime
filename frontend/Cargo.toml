@@ -1,9 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
-exclude = ["vendor/vibrato-packed", "crates/android", "crates/linux"]
-# vibrato with a smaller dictionary layout (vendor/vibrato-packed/VENDORED.md),
-# a dependency of crates/analyzer kept as published
+exclude = ["crates/android", "crates/linux"]
 
 [workspace.package]
 edition = "2021"

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use super::state::{consumed, Phase, LIVE_MIN_DISPATCH_CHARS};
+use super::state::{consumed, Phase};
 use super::{Action, EngineBridge, KeyOutcome};
 
 impl EngineBridge {
@@ -26,6 +26,14 @@ impl EngineBridge {
     fn dispatch_live_inner(&mut self, force: bool) -> Vec<String> {
         // the input changed or is converted: the kana Escape showed go
         self.comp.kana_shown = false;
+        if self.composing.is_ascii_mode()
+            || (!force && self.input_mode != super::InputMode::Hiragana)
+        {
+            self.comp.last_applied_reading.clear();
+            self.comp.clear_preview_cache();
+            self.comp.kept = None;
+            return Vec::new();
+        }
         let hira = if force {
             self.composing.commit_reading()
         } else {
@@ -47,7 +55,7 @@ impl EngineBridge {
         // Skip OOD partial-input conversions during live typing.
         // Clear the cache so `live_preedit` falls through to raw hira;
         // we'll resume dispatching once the reading grows past the gate.
-        if !force && hira.chars().count() < LIVE_MIN_DISPATCH_CHARS {
+        if !force && hira.chars().count() < self.cfg.live_min_chars {
             self.comp.last_applied_reading.clear();
             // a conversion of this very reading stays (what Backspace left
             // of one, 東 of 東京, again after its list)
@@ -129,7 +137,11 @@ impl EngineBridge {
     pub(super) fn live_preedit(&self) -> String {
         // editing mid-composition: the kana as typed, so the caret has
         // something to sit between
-        if !self.composing.cursor_at_end() || !self.cfg.live_conversion {
+        if !self.composing.cursor_at_end()
+            || !self.cfg.live_conversion
+            || self.input_mode != super::InputMode::Hiragana
+            || self.composing.is_ascii_mode()
+        {
             return self.composing.preedit();
         }
         let hira = self.composing.hiragana();
@@ -324,6 +336,9 @@ impl EngineBridge {
     /// is left (会し of かいしゃ less a kana, which focus leaving committed
     /// as かいし), the kana after them as typed.
     pub(super) fn provisional_conversion(&self) -> String {
+        if self.input_mode != super::InputMode::Hiragana || self.composing.is_ascii_mode() {
+            return self.composing.preedit();
+        }
         let reading = self.composing.live_reading();
         let cached_r = &self.comp.cached_prefix_reading;
         let cached_k = &self.comp.cached_prefix_kanji;
@@ -368,6 +383,8 @@ impl EngineBridge {
     /// 今日, きょう).
     pub(super) fn backspace_shown(&mut self) -> Option<KeyOutcome> {
         if !self.cfg.live_conversion
+            || self.input_mode != super::InputMode::Hiragana
+            || self.composing.is_ascii_mode()
             || !self.composing.cursor_at_end()
             || !self.composing.pending_romaji().is_empty()
         {

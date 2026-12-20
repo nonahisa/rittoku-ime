@@ -3240,7 +3240,6 @@ dependencies = [
  "csv-core",
  "fst",
  "hashbrown 0.12.3",
- "regex",
 ]
 
 [[package]]

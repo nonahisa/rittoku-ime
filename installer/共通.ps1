@@ -314,6 +314,15 @@ function Publish-Core([string]$Root) {
   $name
 }
 
+# 半分だけ入っているか：core.txt が、置いてある本体（rittoku_ime_tsf.dll）と違う本体を指している。新しい本体が起きず、打つ側だけ前のまま
+# 残ったときの形。シムの無い前の版（core.txt が無い）は半分とは見ない
+function Test-HalfInstalled([string]$Root) {
+  $src = Join-Path $Root "rittoku_ime_tsf.dll"
+  $core = Get-CoreName -Root $Root
+  if (-not $core -or -not (Test-Path -LiteralPath $src)) { return $false }
+  return $core -ne "rittoku_ime_tsf_$((Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash.ToLower().Substring(0, 12)).dll"
+}
+
 function Get-CoreName([string]$Root) {
   $f = Join-Path $Root "core.txt"
   if (Test-Path -LiteralPath $f) { (Get-Content -LiteralPath $f -Raw -Encoding UTF8).Trim() } else { $null }
