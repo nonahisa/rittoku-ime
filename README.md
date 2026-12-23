@@ -8,7 +8,7 @@
 
 > **テスト中です（1.0.0 まで）。** 入れたり外したりする前に、大事な文章は保存しておいてください。
 >
-> 使い方の質問・不具合・要望は、Discord のサーバー「小説執筆部屋」（https://discord.gg/6pcuUaCMax）で受け付けています。GitHub をお使いなら、不具合は [Issues](../../issues) へも送れます。
+> 使い方の質問・不具合・要望は、Discord のサーバー「小説と創作ツールの部屋」（https://discord.gg/6pcuUaCMax）で受け付けています。GitHub をお使いなら、不具合は [Issues](../../issues) へも送れます。
 
 [setsuna-ime](https://github.com/esehehelp/setsuna-ime)（MIT）を元にしています。元の setsuna-ime と共通と思われる不具合は [docs/既知の不具合.md](docs/既知の不具合.md) にまとめています。
 

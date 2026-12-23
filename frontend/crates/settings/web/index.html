@@ -1054,7 +1054,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   <div class="row">
     <div class="text">
       <div class="title">元の IME</div>
-      <div class="desc">setsuna-ime の main 5117a11（2026-12-05。0.3.2 とそのあとの 13 件を含む。英訳（F11）は含まない。画面の側・設定のアプリ・シム・エンジンの土台）。MIT、github.com/esehehelp/setsuna-ime</div>
+      <div class="desc">setsuna-ime の main ed20e2d（2026-12-10。0.3.2 とそのあとの 47 件を含む。英訳（F11）は使えない。画面の側・設定のアプリ・シム・エンジンの土台）。MIT、github.com/esehehelp/setsuna-ime</div>
     </div>
   </div>
   <div class="row">
@@ -1194,7 +1194,7 @@ let rittokuVersion = "", baseVersion = "", buildCommit = "";
 function showVersion() {
   // 元の左メニューの版の欄（メニューの下と、ページの下の2か所。[data-version]）に同じ字を書く
   const known = rittokuVersion && rittokuVersion !== "前の入れ方";
-  const detail = [buildCommit && `コミット ${buildCommit}`, baseVersion && `もとは setsuna-ime ${baseVersion} のあとの main 5117a11`].filter(Boolean).join("・");
+  const detail = [buildCommit && `コミット ${buildCommit}`, baseVersion && `もとは setsuna-ime ${baseVersion} のあとの main ed20e2d`].filter(Boolean).join("・");
   const text = (known ? `Rittoku IME ${rittokuVersion}` : "Rittoku IME") + (detail ? `（${detail}）` : "");
   for (const el of document.querySelectorAll("[data-version]")) el.textContent = text;
 }

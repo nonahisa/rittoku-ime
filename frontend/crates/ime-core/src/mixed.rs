@@ -539,6 +539,12 @@ impl MixedModel {
         fin: bool,
         lexicon: Option<&Lexicon>,
     ) -> Vec<Span> {
+        // rittoku: 段落の頭でも、日本語の言葉でない英単語は英字のまま（`english_at_head`）
+        let before = if self.english_at_head(typed, before, fin, lexicon) {
+            Some(SPACED_HEAD)
+        } else {
+            before
+        };
         let (spans, cost) = self.segment_masked(typed, before, fin, None);
         let spans = self.letter_words(typed, before, fin, spans, cost);
         match lexicon {
@@ -833,10 +839,13 @@ impl MixedModel {
         let allowed = |lang: Lang, a: usize, b: usize| {
             mask.is_none_or(|m| m[a..b].iter().all(|l| l.is_none_or(|l| l == lang)))
         };
-        let context = before.and_then(context_lang).map(|l| match l {
-            Lang::Ja => JA,
-            Lang::En => EN,
-        });
+        // rittoku: 前の字が全角の空白だけなら、日本語の段落の頭（`only_ideographic_space`）
+        let context = before
+            .and_then(|b| context_lang(b).or(only_ideographic_space(b).then_some(Lang::Ja)))
+            .map(|l| match l {
+                Lang::Ja => JA,
+                Lang::En => EN,
+            });
         let context_spaced = before.is_some_and(|b| b.ends_with(char::is_whitespace));
         // The context's last two chars as the kana model reads them: the
         // odds of `@` after them, and the kana that go on from them.
@@ -995,6 +1004,8 @@ impl MixedModel {
                     Some(JA) if first && !spaced => {
                         p.switch_in + self.tables.kana_cost(context_kana[0], context_kana[1], '@')
                     }
+                    // rittoku: 全角の空白のあとは日本語の文の頭（`head_latin`）
+                    Some(JA) if first => p.switch_in + self.head_latin(before),
                     Some(JA) if spaced => p.switch_in,
                     Some(JA_EN) if !spaced => p.switch_in,
                     _ => continue,

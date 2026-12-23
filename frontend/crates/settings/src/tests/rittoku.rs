@@ -11,8 +11,8 @@ fn the_about_card_names_where_the_parts_come_from() {
         "setsuna-ime（MIT）を元に、小説を書く人向けに作った IME",
         "MIT、github.com/esehehelp/setsuna-ime",
         // 公開の準備：いまの中身（0.3.1 の作り・Diphylleia・Nandina）に合わせ、作者の文章で学習した zenz の行は外した
-        // 元の main 11365a6、12-06 に 5117a11 を取り込んだ
-        "setsuna-ime の main 5117a11",
+        // 元の main 11365a6、12-06 に 5117a11、12-18 に ed20e2d を取り込んだ
+        "setsuna-ime の main ed20e2d",
         "Diphylleia-v1.0-flash・Nandina-v1.0-tiny（Apache-2.0",
         "setsuna-ime-dict（CC BY-SA 4.0",
         "JMdict（EDRDG）から作った表。CC BY-SA 4.0",

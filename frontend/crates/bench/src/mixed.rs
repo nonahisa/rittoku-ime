@@ -180,6 +180,8 @@ pub fn main(args: Vec<String>) -> Result<()> {
     let _ = CASING.set(mixed::Casing {
         names,
         sentences: !args.iter().any(|a| a == "--no-sentence-case"),
+        // rittoku: Rittoku で足した欄（punctuation）は既定のまま
+        ..setsuna_core::mixed::Casing::default()
     });
     let _ = LEXICON.set(flag("--lexicon"));
     match args.first().map(String::as_str) {
@@ -1292,6 +1294,10 @@ mod tests {
             mixed_model: Some(
                 concat!(env!("CARGO_MANIFEST_DIR"), "/../ime-core/data/mixed").to_string(),
             ),
+            // rittoku: 見本は元の既定（英文の句読点は英字のまま）で書かれている。Rittoku の既定は切
+            english_punctuation: true,
+            // 見本の半角の空白も同じ（Rittoku の既定は全角の空白）
+            full_width_space: false,
             ..Default::default()
         };
         let cases = hand_made().unwrap();
