@@ -26,6 +26,7 @@
 
 #[cfg(target_os = "linux")]
 mod raise;
+mod elevated;
 mod report;
 mod rewriter;
 mod textlearn;
@@ -299,6 +300,7 @@ fn main() -> wry::Result<()> {
         use tao::platform::windows::WindowExtWindows;
         report_session.hwnd = window.hwnd();
     }
+    let elevated = setsuna_core::config::process_is_elevated();
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         let reply = match event {
@@ -313,8 +315,17 @@ fn main() -> wry::Result<()> {
                     }
                     return;
                 }
+                // rittoku: 管理者として開いた設定からは、足した面の保存とエンジンの起動をしない（elevated.rs。0.4.0 の 638009b と同じ考え）
+                let (action, refused) = match elevated::refuse(elevated, action) {
+                    None => (action, None),
+                    Some(elevated::Refusal::Show(load, why)) => (load, Some(why)),
+                    Some(elevated::Refusal::Reply(reply)) => {
+                        let _ = webview.evaluate_script(&format!("setsuna.receive({reply})"));
+                        return;
+                    }
+                };
                 // Rittoku IME：足した面（作品の辞書・先読み・アプリ連動・辞書チューニング・文章から覚える）を先に、残りは 0.3.0 の Page へ
-                if action.starts_with("works_") {
+                let mut reply = if action.starts_with("works_") {
                     Some(works(action, &message))
                 } else if action.starts_with("saki_") {
                     Some(saki(action, &message))
@@ -358,7 +369,11 @@ fn main() -> wry::Result<()> {
                         }
                         None => rewriter.handle(action, &message),
                     }
+                };
+                if let (Some(reply), Some(why)) = (reply.as_mut(), refused) {
+                    reply["status"] = json!(why);
                 }
+                reply
             }
             Event::UserEvent(UserEvent::Reply(reply)) if reply["type"] == "rewriter_refresh" => {
                 Some(rewriter.refreshed(&reply))

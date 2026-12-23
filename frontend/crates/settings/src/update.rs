@@ -376,6 +376,8 @@ pub fn handle(root: Option<PathBuf>, action: &str, message: &Value, proxy: &tao:
         None
     };
     match action {
+        // 確かめも保存もせず、いまの形だけ（管理者として開いた設定。elevated.rs）
+        "update_state" => Some(state(&root, &load(&root), None)),
         "update_load" => later(Box::new(move || check(&root, false))),
         "update_check" => later(Box::new(move || check(&root, true))),
         "update_save" => {
