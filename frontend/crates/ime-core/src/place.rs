@@ -23,7 +23,8 @@ pub fn app_dir(base: &Path) -> PathBuf {
     let old = base.join(OLD_DIR);
     // 試しのなかでは、%TEMP% の下でない置き場（作者の本物の %APPDATA%）を写さない・足さない
     // （試しを流しただけで本物の置き場が写された。すぐに元へ戻した）
-    if !may_move(base) {
+    // 管理者のアプリの中でも、写さない・足さない（利用者の置き場がリンクに替えられていると、管理者の権限でその先へ書くため）
+    if !may_move(base) || crate::config::process_is_elevated() {
         return if new.is_dir() || !old.is_dir() { new } else { old };
     }
     if new.is_dir() {

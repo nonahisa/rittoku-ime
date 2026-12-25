@@ -21,7 +21,7 @@ param(
 $ErrorActionPreference = "Stop"
 function Say($s) { Write-Host $s }
 $versionFile = Join-Path (Split-Path -Parent $PSScriptRoot) "version.json"
-if (-not $Mixed) { Write-Host "-Mixed に元の setsuna-ime 0.2.1 の配布の mixed のフォルダーを渡してください"; exit 1 }
+if (-not $Mixed) { Write-Host "-Mixed に元の setsuna-ime の crates/ime-core/data/mixed のフォルダーを渡してください"; exit 1 }
 $fileVersion = (Get-Content -LiteralPath $versionFile -Raw -Encoding UTF8 | ConvertFrom-Json).version
 if (-not $Version) { $Version = $fileVersion }
 elseif ($Version -ne $fileVersion) { Say "版が version.json（$fileVersion）と違います：$Version。先に version.json を直してください"; exit 1 }
@@ -51,7 +51,7 @@ foreach ($k in $from.Keys) {
 foreach ($f in "共通.ps1", "入れ替え.ps1", "前の版へ戻す.ps1", "外す.ps1", "部品を取る.ps1", "入力の一覧.ps1", "部品の一覧.json") {
   Copy-Item -LiteralPath (Join-Path $PSScriptRoot $f) (Join-Path $payload $f)
 }
-Get-ChildItem -LiteralPath $Mixed -File | Where-Object { $_.Extension -in ".tsv", ".txt" -and $_.Name -ne "README.md" } | ForEach-Object { Copy-Item -LiteralPath $_.FullName (Join-Path $payload "models\mixed\$($_.Name)") }
+Get-ChildItem -LiteralPath $Mixed -File | Where-Object { $_.Extension -in ".tsv", ".txt" -and $_.Name -notin "README.md", "出どころ.txt" } | ForEach-Object { Copy-Item -LiteralPath $_.FullName (Join-Path $payload "models\mixed\$($_.Name)") }
 $data = Join-Path $payload "data"
 New-Item -ItemType Directory -Force $data | Out-Null
 $repoBench = Join-Path (Split-Path -Parent $PSScriptRoot) "data"

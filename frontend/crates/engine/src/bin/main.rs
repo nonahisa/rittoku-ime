@@ -58,6 +58,10 @@ enum Command {
         /// File to append the server's messages to. Default: stderr.
         #[arg(long)]
         log: Option<PathBuf>,
+        /// A file the IME in the apps reads with every key (the lexicon, the
+        /// mixed-input tables), kept in RAM for all of them. Repeatable.
+        #[arg(long)]
+        resident: Vec<PathBuf>,
     },
 }
 
@@ -82,6 +86,11 @@ struct EngineArgs {
 
     #[arg(long)]
     translator: Option<PathBuf>,
+
+    /// Optional standalone Stage-2 neural reranker manifest (`neo-ime-charlm-export-v1`).
+    /// Overrides any reranker bundled in `--manifest`.
+    #[arg(long)]
+    reranker: Option<PathBuf>,
 
     /// A reading corrector's manifest, run before each conversion: a reading with a slip is converted as it
     /// reads it, the reading as typed offered too. Default: the model's own
@@ -115,17 +124,20 @@ struct EngineArgs {
 fn build_session(args: &EngineArgs) -> Result<EngineSession> {
     let manifest = CtcNatManifest::load(&args.manifest)
         .with_context(|| format!("load manifest {}", args.manifest.display()))?;
-    let session = EngineSession::from_manifest_with_corrector(
+    let session = EngineSession::from_manifest_with_options(
         &manifest,
         args.corrector.as_deref(),
         args.corrector_threshold,
+        args.reranker.as_deref(),
     )
     .with_context(|| format!("load engine from {}", args.manifest.display()))?;
     let cfg = &session.config;
     let effective = serde_json::json!({
         "manifest": manifest.manifest_path,
         "encoder": manifest.proposal_native_path,
+        "crf": manifest.crf.as_ref().map(|(p, _)| p),
         "ar_step": manifest.ar_decoder.as_ref().map(|a| &a.native_path),
+        "reranker": session.reranker(),
         "corrector": session.corrector().map(|c| c.0),
         "corrector_threshold": session.corrector().map(|c| c.1).filter(|t| t.is_finite()),
         "vocab": manifest.vocab_path,
@@ -135,6 +147,7 @@ fn build_session(args: &EngineArgs) -> Result<EngineSession> {
         "max_context": cfg.max_context,
         "vocab_blacklist": cfg.vocab_blacklist,
         "symbol_token": cfg.symbol_token,
+        "symbol_rule": cfg.symbol_rule.name(),
     });
     eprintln!("[engine] effective {effective}");
     Ok(session)
@@ -857,6 +870,7 @@ fn run_serve(
     pipe: String,
     exit_after_secs: u64,
     log: Option<PathBuf>,
+    resident: Vec<PathBuf>,
 ) -> Result<()> {
     let user = setsuna_pipe::win::user_sid().context("this process's user")?;
     let exit_after = std::time::Duration::from_secs(exit_after_secs);
@@ -871,7 +885,17 @@ fn run_serve(
             log,
             label: "setsuna-engine serve",
         },
-        move || Daemon::load(args),
+        move || {
+            use setsuna_pipe::server::say;
+            if let Err(e) = setsuna_pipe::resident::prefer_this_process() {
+                say(format!("priority not raised: {e}"));
+            }
+            let loaded = Daemon::load(args)?;
+            if let Err(e) = setsuna_pipe::resident::keep(resident, say) {
+                say(format!("nothing kept in RAM: {e}"));
+            }
+            Ok(loaded)
+        },
     )
 }
 
@@ -884,7 +908,8 @@ fn main() -> Result<()> {
             pipe,
             exit_after_secs,
             log,
-        } => run_serve(engine, pipe, exit_after_secs, log),
+            resident,
+        } => run_serve(engine, pipe, exit_after_secs, log, resident),
     }
 }
 

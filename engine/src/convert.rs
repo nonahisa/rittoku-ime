@@ -36,6 +36,9 @@ pub struct ConvertReq {
     /// 前に出ている原稿エディターが縦書きか（統合の知らせの vertical。VS Code で打つときだけ。分からなければ None）
     #[serde(default)]
     pub vertical: Option<bool>,
+    /// 日付・時刻の候補を足さない（設定「日付・時刻の変換候補」が切のとき）
+    #[serde(default)]
+    pub no_dates: bool,
 }
 fn yes() -> bool {
     true
@@ -65,6 +68,8 @@ pub struct Core {
     terms: HashMap<String, Terms>,
     speech: HashMap<String, Terms>,
     learns: HashMap<String, Learn>,
+    /// まだ学習のファイルへ書けていない確定（読み, 字, 作品）。次の確定のときに書く
+    unsaved: Vec<(String, String, String)>,
     homo: Vec<Vec<(String, String)>>,
     kata_en: HashMap<String, Vec<String>>,
     /// zenz で並べ替える候補の数（試しの画面との比べは10、IME の殻からは5）
@@ -75,7 +80,7 @@ pub struct Core {
     shell_seen: u64,
     /// ほかの機械の記録（受け渡しで足したもの）の大きさ。変わったら学習を読み直す
     foreign_seen: u64,
-    /// 文脈をくれないアプリのための、直前に確定したと見込む字（`engine_answer`）
+    /// 文脈をくれないアプリのための、直前に確定した字（`heard`）
     recent: Recent,
     /// 直前の頼みで、zenz で並べ替えたか（記録に書く）
     pub zenz_used: bool,
@@ -108,22 +113,114 @@ pub struct Core {
 }
 
 /// 文脈をくれないアプリ（記録で、文脈が空の変換のあと次も空だったのが 40 回）で、前に確定した字を文脈の代わりにする。
-/// 核には「何を確定したか」が来ないので、変換が終わったとき（次の変換の読みが始まったとき）の1位を確定したものと見込む。
-/// 殻で1位でない候補を選んだときは、殻の learning.jsonl の chosen で直す
+/// 使うのは、フロントエンドが確定の知らせ（compat.rs の notice）で渡した字だけ。前は、読みが替わったら1位を確定したと見込んでいて、
+/// 打ちかけのローマ字（「ことw」→「ことわ」）や消した字まで積み、次の変換がそれに引きずられた
 #[derive(Default)]
 struct Recent {
-    /// いまの変換の読みと1位、その変換にアプリが文脈をくれたか
-    pending: Option<(String, String, bool)>,
-    /// 文脈が空のまま続いた変換で確定したと見込む字（後ろ 80 字まで）
+    /// いまの変換の読みと1位（「もしかして」を断ったかを見る）
+    pending: Option<(String, String)>,
+    /// 前の変換のアプリ（小文字）と、そのアプリが文脈をくれなかったか
+    app: String,
+    no_context: bool,
+    /// 文脈をくれないアプリで確定した字（後ろ 80 字まで）
     text: String,
     at: Option<Instant>,
+    /// すぐ前の確定の番号・読み・字（字は Backspace で消した分を引いた残り）
+    last: Option<(u64, String, String)>,
     /// 文脈の代わりに使う文脈（同じ変換の continue_beam でも同じものを使う）
     used: String,
+}
+
+impl Recent {
+    fn forget(&mut self) {
+        self.text.clear();
+        self.last = None;
+        self.at = None;
+    }
+
+    /// 変換の頼みが来た。アプリが替わったか、アプリが文脈をくれたら、覚えた字は使わない
+    fn asked(&mut self, app: &str, no_context: bool) {
+        let app = app.to_lowercase();
+        if app != self.app || !no_context {
+            self.forget();
+        }
+        self.app = app;
+        self.no_context = no_context;
+    }
+
+    fn fresh(&self, now: Instant) -> bool {
+        self.at.is_some_and(|t| now.saturating_duration_since(t).as_secs() < RECENT_SECS)
+    }
+
+    /// 確定の知らせ。文脈をくれないアプリの分だけ覚える
+    fn committed(&mut self, app: &str, id: u64, reading: &str, text: &str, now: Instant) {
+        if !self.no_context || app.to_lowercase() != self.app {
+            self.forget();
+            return;
+        }
+        if !self.fresh(now) {
+            self.text.clear();
+        }
+        // 同じ読みを打ち直して確定した。前の字は消された物なので、残すと次の変換が引きずられる
+        if clen(reading) >= 3 && self.retyping(reading) {
+            self.text = self.without_last().to_string();
+        }
+        self.text = tail(&format!("{}{text}", self.text), 80);
+        self.last = Some((id, reading.to_string(), text.to_string()));
+        self.at = Some(now);
+    }
+
+    /// 確定した字を Backspace で消した知らせ。`left` は残った字
+    fn retracted(&mut self, id: u64, left: &str) {
+        let Some((_, _, text)) = self.last.as_mut().filter(|(last, _, _)| *last == id) else { return };
+        match self.text.strip_suffix(text.as_str()) {
+            Some(head) => {
+                self.text = format!("{head}{left}");
+                *text = left.to_string();
+            }
+            // 80 字で切れて合わないとき
+            None => self.forget(),
+        }
+    }
+
+    /// すぐ前の確定と同じ読みを打っているか（続きまで・途中までも）。短い読み（助詞など）は見ない
+    fn retyping(&self, reading: &str) -> bool {
+        let typed = reading.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        self.last.as_ref().is_some_and(|(_, r, _)| clen(r) >= 3 && !typed.is_empty() && (typed.starts_with(r.as_str()) || r.starts_with(typed)))
+    }
+
+    /// 覚えた字から、すぐ前の確定を除いた物
+    fn without_last(&self) -> &str {
+        self.last.as_ref().map_or(self.text.as_str(), |(_, _, t)| self.text.strip_suffix(t.as_str()).unwrap_or(""))
+    }
+
+    /// `reading` を変換するときの、文脈の代わり。すぐ前の確定と同じ読みを打っているときは、その確定を除く：
+    /// 消したことを教えてくれないアプリで、誤って確定した字を消して打ち直すと、誤った字に引きずられるため
+    fn context_for(&self, reading: &str, now: Instant) -> String {
+        if !self.fresh(now) {
+            return String::new();
+        }
+        let text = if self.retyping(reading) { self.without_last() } else { &self.text };
+        tail(text, RECENT_CHARS)
+    }
+}
+
+/// 全角の英数字・記号と空白を半角に。フロントエンドは頼みの読みと文脈を NFKC にして送るが、確定の知らせの字は打ったままなので、形をそろえる
+fn half_width(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '！'..='～' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            '\u{3000}' => ' ',
+            _ => c,
+        })
+        .collect()
 }
 
 /// 前に確定した字を文脈の代わりに使う長さと、使える間（これより前のものは別の欄のものかもしれないので使わない）
 const RECENT_CHARS: usize = 40;
 const RECENT_SECS: u64 = 60;
+/// 書けずに待たせておく確定の数の上限
+const UNSAVED_MAX: usize = 200;
 /// 判断2：核の答えに無い1番目の候補（作品辞書の語など）に、核のいちばん良い点より足す点（フロントエンドの下線の幅 3.0 を越える）
 const UNSEEN_TOP_LEAD: f32 = 4.0;
 /// 「もしかして」を出すか（元の読みの1位の点 `s0`、直した読みの1位の点 `s1`）。どちらかに合うとき（測って決めた）：
@@ -369,7 +466,7 @@ fn any_in(reading: &str, t: &Terms) -> bool {
 
 impl Core {
     pub fn new(base: Base, zenz: Option<Zenz>) -> Self {
-        Self { base, zenz, shown_corrected: None, terms: HashMap::new(), speech: HashMap::new(), learns: HashMap::new(), homo: data::homophones(), kata_en: data::kata_en(), zenz_top: 10, last_req: None, shell_seen: 0, foreign_seen: 0, recent: Recent::default(), zenz_used: false, ctx_from: "", ctx_len: 0, picker: Default::default(), srcs: HashMap::new(), pick_why: "", last_work: String::new(), pick_vertical: None, last_pinned: vec![], last_scores: None, typo_shown: None, head_empty: true, typo_seen: HashMap::new(), last_ans: None, reused: false }
+        Self { base, zenz, shown_corrected: None, terms: HashMap::new(), speech: HashMap::new(), learns: HashMap::new(), unsaved: vec![], homo: data::homophones(), kata_en: data::kata_en(), zenz_top: 10, last_req: None, shell_seen: 0, foreign_seen: 0, recent: Recent::default(), zenz_used: false, ctx_from: "", ctx_len: 0, picker: Default::default(), srcs: HashMap::new(), pick_why: "", last_work: String::new(), pick_vertical: None, last_pinned: vec![], last_scores: None, typo_shown: None, head_empty: true, typo_seen: HashMap::new(), last_ans: None, reused: false }
     }
     /// 作品の手がかり（統合の作品辞書・フォルダー）を、IME の頼みと同じように持たせる（辞書チューニングの③④が本文を変換するとき）
     pub fn set_src(&mut self, key: &str, w: crate::pick::WorkRef) {
@@ -814,7 +911,7 @@ impl Core {
         }
         order = [cut(&order, 0, 3), cut(&extra_g, 0, 3), cut(&order, 3, order.len())].concat();
         // 日付・時刻（ふつうの語の後ろ・5番目から）と英語（2番目から）。置き場は place_extra
-        let dates = datetime_cands(reading);
+        let dates = if q.no_dates { vec![] } else { datetime_cands(reading) };
         for c in &dates {
             src.insert(c.clone(), "日付・時刻".into());
         }
@@ -973,8 +1070,21 @@ impl Core {
         self.engine_answer_full(reading, context, continue_beam, app, title, Ask::default())
     }
 
-    /// `ask.recheck`：殻がスペースのときに送る「もしかして」の確かめ直し（打っている途中の候補をそのまま出したスペースのあと）。
-    /// `ask.reorder`：手が止まったあとの zenz での並べ直し（打っている途中は zenz なしで速く答え、あとで並べ直す）
+    /// フロントエンドの確定の知らせ（`{"commit":{"text","reading","app","id"}}`・`{"retract":{"id","left"}}`）を、文脈の代わりに使うために覚える。
+    /// メモリーに置くだけで、どこにも書かない。試しの身なりの分は、呼ぶ側が渡さない
+    pub fn heard(&mut self, n: &serde_json::Value) {
+        let s = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let id = |v: &serde_json::Value| v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+        if let Some(c) = n.get("commit") {
+            if c.get("private").and_then(|p| p.as_bool()) == Some(true) {
+                return self.recent.forget();
+            }
+            self.recent.committed(&s(c, "app"), id(c), &half_width(&s(c, "reading")), &half_width(&s(c, "text")), Instant::now());
+        } else if let Some(r) = n.get("retract") {
+            self.recent.retracted(id(r), &half_width(&s(r, "left")));
+        }
+    }
+
     /// 確定の知らせを送る口（crate::pick::Picker::commit_targets）
     pub fn commit_targets(&mut self, app: &str) -> Vec<String> {
         self.picker.commit_targets(app)
@@ -1011,6 +1121,8 @@ impl Core {
         }
     }
 
+    /// `ask.recheck`：殻がスペースのときに送る「もしかして」の確かめ直し（打っている途中の候補をそのまま出したスペースのあと）。
+    /// `ask.reorder`：手が止まったあとの zenz での並べ直し（打っている途中は zenz なしで速く答え、あとで並べ直す）
     pub fn engine_answer_full(&mut self, reading: &str, context: &str, continue_beam: usize, app: Option<&str>, title: Option<&str>, ask: Ask) -> Result<(Vec<String>, Vec<Vec<u32>>)> {
         // 打っている途中かは、頼みが着いた時で決める（点数づけのあとで決めると、その時間の分だけ間が長く見える）
         let arrived = Instant::now();
@@ -1101,42 +1213,36 @@ impl Core {
                 if let Err(e) = self.commit(&r, &c, &key) {
                     eprintln!("[novel-ime-core] 殻の選び直しを覚えられない：{e:#}");
                 }
-                // 終わったばかりの変換で選び直したものなら、確定した字の見込みも直す
-                if let Some((pr, top, _)) = self.recent.pending.as_mut() {
+                // 終わったばかりの変換で選び直したものなら、「もしかして」を断ったかの見立ても直す
+                if let Some((pr, top)) = self.recent.pending.as_mut() {
                     if *pr == r {
                         *top = c.clone();
                     }
                 }
             }
         }
-        // 新しい変換が始まったら、前の変換の1位を確定したものと見込む（文脈をくれなかった変換のときだけ溜める）
         if self.last_req.as_ref().map_or(true, |(r, _)| new_composition(r, reading)) {
             // 前の変換で「もしかして」を出したのに、作者が別のもの（元の読みの字）で確定したと見込めたら、断った回数を足す
-            if let (Some((pr, top, _)), Some((tr, tf)), false) = (&self.recent.pending, &self.typo_shown, ask.trial) {
+            if let (Some((pr, top)), Some((tr, tf)), false) = (&self.recent.pending, &self.typo_shown, ask.trial) {
                 if pr == tr && top != tf {
                     if let Err(e) = data::bump_typo_refusal(pr) {
                         eprintln!("[novel-ime-core] 「もしかして」の断りを書けない：{e:#}");
                     }
                 }
             }
-            if let Some((_, top, app_empty)) = self.recent.pending.take().filter(|_| !ask.trial) {
-                let fresh = self.recent.at.is_some_and(|t| t.elapsed().as_secs() < RECENT_SECS);
-                if app_empty {
-                    let mut t = if fresh { std::mem::take(&mut self.recent.text) } else { String::new() };
-                    t.push_str(&top);
-                    self.recent.text = tail(&t, 80);
-                    self.recent.at = Some(Instant::now());
-                } else {
-                    self.recent.text.clear();
-                }
+            if !ask.trial {
+                self.recent.pending = None;
             }
         }
         // アプリが文脈をくれず、すぐ前の変換もそうだったときだけ、前に確定した字を文脈の代わりにする（NOVEL_IME_CTX_FALLBACK=0 で止める）
         let on = crate::paths::var("NOVEL_IME_CTX_FALLBACK").map_or(true, |v| v != "0");
-        let fresh = self.recent.at.is_some_and(|t| t.elapsed().as_secs() < RECENT_SECS);
-        let ctx = if context.is_empty() && on && fresh && !self.recent.text.is_empty() {
+        if !ask.trial {
+            self.recent.asked(app.unwrap_or(""), context.is_empty());
+        }
+        let instead = if context.is_empty() && on && !ask.trial { self.recent.context_for(reading, Instant::now()) } else { String::new() };
+        let ctx = if !instead.is_empty() {
             self.ctx_from = "前の確定";
-            tail(&self.recent.text, RECENT_CHARS)
+            instead
         } else {
             self.ctx_from = if context.is_empty() { "なし" } else { "アプリ" };
             context.to_string()
@@ -1166,11 +1272,12 @@ impl Core {
             learn: true,
             typo,
             vertical: pick.vertical,
+            no_dates: ask.no_dates,
         };
         let out = self.convert(&q)?;
         if let Some(c) = out.cands.first() {
             if !ask.trial {
-                self.recent.pending = Some((reading.to_string(), c.text.clone(), context.is_empty()));
+                self.recent.pending = Some((reading.to_string(), c.text.clone()));
             }
         }
         let pos: HashMap<&str, &Vec<u32>> = raw.iter().map(|c| (c.text.as_str(), &c.reading_pos)).collect();
@@ -1211,10 +1318,27 @@ impl Core {
     }
 
     pub fn commit(&mut self, reading: &str, text: &str, work: &str) -> Result<()> {
-        let an = self.base.analyze(text);
-        // 試しの画面の核と IME の核が同じファイルに書くので、足す前に読み直す（片方の分を消さない）
-        self.learns.insert(work.to_string(), Learn::load(work));
-        self.learner(work).add(reading, text, &an)
+        // 学習のファイルがいま読めない・書けないときは、足さずに待たせて、次の確定のときに一緒に書く（空から書き直さない）
+        self.unsaved.push((reading.to_string(), text.to_string(), work.to_string()));
+        let mut failed = None;
+        let _lock = data::write_lock();
+        for (r, t, w) in std::mem::take(&mut self.unsaved) {
+            let an = self.base.analyze(&t);
+            // 試しの画面の核と IME の核が同じファイルに書くので、足す前に読み直す（片方の分を消さない）
+            let done = Learn::load_to_write(&w).and_then(|mut l| l.add(&r, &t, &an).map(|_| l));
+            match done {
+                Ok(l) => {
+                    self.learns.insert(w, l);
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    if self.unsaved.len() < UNSAVED_MAX {
+                        self.unsaved.push((r, t, w));
+                    }
+                }
+            }
+        }
+        failed.map_or(Ok(()), Err)
     }
 
     /// 再変換で読みを戻す（IME-F-37）。戻りは（読み, どこから, 推したか）
@@ -1243,6 +1367,29 @@ impl Core {
         }
         let r: String = self.base.analyze(&plain).iter().map(|w| w.r.as_str()).collect();
         (r, "推し量り", true)
+    }
+
+    /// IME の再変換の読み（IME-F-37）。いま打っている所（アプリ・作品）の、覚えた確定・ルビ・登録した語・作品辞書から引く。
+    /// 選んだ字の中に辞書の語があるときは、その所だけ辞書の読みにして、残りを解析器で読む。何も当たらなければ None（今までの解析で）
+    pub fn reconversion_reading(&mut self, text: &str, app: Option<&str>, title: Option<&str>) -> Option<String> {
+        let st = data::state();
+        let pick = self.picker.decide(app, title, &st.work, &st.work_at);
+        if let Some(w) = &pick.work {
+            self.srcs.insert(pick.key.clone(), w.clone());
+        }
+        let (r, _, guessed) = self.guess_reading(text, &pick.key);
+        if !guessed {
+            return Some(hira(&r));
+        }
+        let mut terms = data::user_words(&pick.key);
+        if !pick.key.is_empty() {
+            terms.extend(data::user_words(""));
+        }
+        terms.extend(self.work_terms(&pick.key));
+        if let Some((_, r)) = terms.iter().find(|(w, _)| w == text) {
+            return Some(hira(r));
+        }
+        reading_with_terms(text, &terms, &|t| self.base.analyze(t))
     }
 
     /// 取り違えやすい同音語
@@ -1602,6 +1749,8 @@ pub struct Ask {
     pub reorder: bool,
     /// 試しの窓からの頼み（RITTOKU_TRIAL で起こした試し用のアプリ）：作者の学習・断り・文脈の見込みに何も残さない
     pub trial: bool,
+    /// 日付・時刻の候補は要らない（設定で切ってある）
+    pub no_dates: bool,
 }
 
 /// 頼みに、zenz で並べるか・「もしかして」を試すかを決める。`typing`：打っている途中、`space`：前と同じ読み、
@@ -1679,8 +1828,76 @@ pub fn put_typo(mut cands: Vec<String>, mut pos: Vec<Vec<u32>>, fix: &str) -> (V
     (cands, pos)
 }
 
+/// `text` の中の辞書の語（2字以上・漢字かカタカナを含む・前後が同じ種類の字で続かない。長い語が先）を辞書の読みに、
+/// 残りを `analyze` の読みにしてつなぐ。辞書の語が1つも無ければ None
+fn reading_with_terms(text: &str, terms: &[(String, String)], analyze: &dyn Fn(&str) -> Vec<Word>) -> Option<String> {
+    let kind = |c: char| match c {
+        '一'..='鿿' | '々' => 1,
+        'ァ'..='ヶ' | 'ー' => 2,
+        _ => 0,
+    };
+    let joins = |a: Option<char>, b: Option<char>| matches!((a, b), (Some(a), Some(b)) if kind(a) != 0 && kind(a) == kind(b));
+    let mut out = String::new();
+    let mut plain = String::new();
+    let mut hit = false;
+    let mut at = 0;
+    let read = |s: &str| analyze(s).iter().map(|w| w.r.as_str()).collect::<String>();
+    while at < text.len() {
+        let rest = &text[at..];
+        let term = terms
+            .iter()
+            .filter(|(w, _)| {
+                clen(w) >= 2
+                    && rest.starts_with(w.as_str())
+                    && w.chars().any(|c| kind(c) != 0)
+                    && !joins(text[..at].chars().next_back(), w.chars().next())
+                    // 人の名前のあとの敬称・複数の字は、語の続きと見ない
+                    && (rest[w.len()..].starts_with(['様', '君', '殿', '氏', '達']) || !joins(w.chars().next_back(), rest[w.len()..].chars().next()))
+            })
+            .max_by_key(|(w, _)| w.len());
+        if let Some((w, r)) = term {
+            if !plain.is_empty() {
+                out.push_str(&read(&plain));
+                plain.clear();
+            }
+            out.push_str(&hira(r));
+            hit = true;
+            at += w.len();
+        } else {
+            let c = rest.chars().next()?;
+            plain.push(c);
+            at += c.len_utf8();
+        }
+    }
+    if !hit {
+        return None;
+    }
+    if !plain.is_empty() {
+        out.push_str(&read(&plain));
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
+    /// 再変換：選んだ字の中の辞書の語は辞書の読み、残りは解析器の読み
+    #[test]
+    fn reads_the_dictionary_words_inside_a_selection() {
+        let an = |t: &str| vec![crate::Word { s: t.to_string(), r: format!("<{t}>") }];
+        let t = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        let terms = t(&[("月影", "つきかげ"), ("月影丸", "つきかげまる"), ("リナ", "りな"), ("ああ", "ああ")]);
+        let r = |s: &str| super::reading_with_terms(s, &terms, &an);
+        assert_eq!(r("月影が来た").as_deref(), Some("つきかげ<が来た>"));
+        assert_eq!(r("朝、月影丸とリナが").as_deref(), Some("<朝、>つきかげまる<と>りな<が>"), "長い語が先");
+        // 前後に漢字・カタカナが続くときは、別の語の一部かもしれないので使わない
+        assert_eq!(r("半月影絵"), None);
+        assert_eq!(r("カリナの"), None);
+        assert_eq!(r("月影様").as_deref(), Some("つきかげ<様>"), "敬称は別");
+        assert_eq!(r("カリナと月影").as_deref(), Some("<カリナと>つきかげ"));
+        assert_eq!(r("ああ走った"), None, "かなだけの語では替えない");
+        assert_eq!(super::reading_with_terms("月影", &[], &an), None);
+    }
+
     use super::*;
 
     /// 「なに」を「何」にした形：語の頭の「なに」だけを替え、「みなに」「なにわ」「なにげない」は替えない
@@ -1915,5 +2132,58 @@ mod tests {
         }
         // 英語の綴りは2番目からのまま
         assert_eq!(place_extra("てすと", v(&["テスト", "手数と"]), &[], &v(&["test"])), v(&["テスト", "test", "手数と"]));
+    }
+
+    /// 文脈の代わりは、本当に確定した字だけ（通しは）
+    #[test]
+    fn only_what_was_committed_stands_in_for_the_context() {
+        let t = Instant::now();
+        let later = |s: u64| t + std::time::Duration::from_secs(s);
+        let mut r = Recent::default();
+        r.asked("LINE.exe", true);
+        assert_eq!(r.context_for("きのう", t), "");
+        r.committed("line.exe", 1, "きのうは", "昨日は", t);
+        r.committed("line.exe", 2, "", "、", t);
+        r.committed("line.exe", 3, "あめが", "雨が", t);
+        assert_eq!(r.context_for("ふる", t), "昨日は、雨が");
+        // すぐ前の確定と同じ読みを打ち直している（続きまで打ったとき・打ちかけのローマ字があるときも）
+        for again in ["あ", "あめ", "あめg", "あめが", "あめがふる"] {
+            assert_eq!(r.context_for(again, t), "昨日は、", "{again}");
+        }
+        // 1字ずつ消した。番号の違う知らせは見ない
+        r.retracted(2, "");
+        r.retracted(3, "雨");
+        assert_eq!(r.context_for("ふる", t), "昨日は、雨");
+        r.retracted(3, "");
+        assert_eq!(r.context_for("ふる", t), "昨日は、");
+        // 時間がたったら使わない。次の確定は、古い字に続けない
+        assert_eq!(r.context_for("ふる", later(RECENT_SECS)), "");
+        r.committed("line.exe", 4, "ふる", "降る", later(RECENT_SECS));
+        assert_eq!(r.context_for("よる", later(RECENT_SECS)), "降る");
+        // 短い読み（助詞など）は、打ち直しと見ない
+        r.committed("line.exe", 5, "は", "は", later(RECENT_SECS));
+        assert_eq!(r.context_for("はれ", later(RECENT_SECS)), "降るは");
+        // ほかのアプリの確定・ほかのアプリでの変換・文脈をくれるアプリでは、覚えを捨てる
+        r.committed("notepad.exe", 6, "あ", "亜", later(RECENT_SECS));
+        assert_eq!(r.context_for("よる", later(RECENT_SECS)), "");
+        r.asked("Code.exe", false);
+        r.committed("Code.exe", 7, "あさ", "朝", t);
+        assert_eq!(r.context_for("よる", t), "");
+        // 誤って確定した字を、アプリが教えないまま消して、同じ読みで確定し直した。誤りは残らない
+        r.asked("LINE.exe", true);
+        r.committed("LINE.exe", 9, "それを", "それを", t);
+        r.committed("LINE.exe", 10, "ことわるなら", "コトワルナラ", t);
+        r.committed("LINE.exe", 11, "ことわるなら", "断るなら", t);
+        assert_eq!(r.context_for("いま", t), "それを断るなら");
+        // 短い読みの確定は、打ち直しと見ない
+        r.committed("LINE.exe", 12, "こと", "事", t);
+        assert_eq!(r.context_for("いま", t), "それを断るなら事");
+        assert_eq!(half_width("ほんと？　Ａ１…「」"), "ほんと? A1…「」");
+        // 長く続いても後ろだけ。切れた確定を消されたら、全部捨てる
+        r.asked("LINE.exe", true);
+        r.committed("LINE.exe", 8, "", &"長".repeat(100), t);
+        assert_eq!(clen(&r.context_for("よる", t)), RECENT_CHARS);
+        r.retracted(8, "長");
+        assert_eq!(r.context_for("よる", t), "");
     }
 }

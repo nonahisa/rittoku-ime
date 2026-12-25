@@ -23,20 +23,21 @@ pub fn stamp(work: &str) -> u64 {
     fs::metadata(path(work)).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0)
 }
 
+/// 見るだけの読み（書き直す前は `read_to_write`）
 fn read(p: &Path) -> Map<String, Value> {
-    match fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()) {
-        Some(Value::Object(o)) => o,
-        _ => Map::new(),
+    read_to_write(p).unwrap_or_default()
+}
+/// 書き直す前の読み：「無い」だけを空とみなす（読めない・壊れているまま書くと、前に覚えた文章が全部消える）
+fn read_to_write(p: &Path) -> anyhow::Result<Map<String, Value>> {
+    match crate::data::read_strict(p) {
+        Ok(None) => Ok(Map::new()),
+        Ok(Some(Value::Object(o))) => Ok(o),
+        Ok(Some(_)) => anyhow::bail!("文章から覚えた語のファイルの形が違うので、書かずに止めた"),
+        Err(e) => anyhow::bail!("文章から覚えた語のファイルが{e}ので、書かずに止めた"),
     }
 }
 fn write(p: &Path, o: &Map<String, Value>) -> anyhow::Result<()> {
-    if let Some(d) = p.parent() {
-        fs::create_dir_all(d)?;
-    }
-    let tmp = p.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string(&Value::Object(o.clone()))?)?;
-    fs::rename(&tmp, p)?;
-    Ok(())
+    crate::data::write_atomic(p, &serde_json::to_string(&Value::Object(o.clone()))?)
 }
 
 /// 渡した文章の印：名前（ファイルの道など）から作る短い印
@@ -174,7 +175,8 @@ pub fn learn(work: &str, name: &str, text: &str, analyze: &dyn Fn(&str) -> Vec<W
     }
     let tag = tag_of(name);
     let p = path(work);
-    let mut all = read(&p);
+    let _lock = crate::data::write_lock();
+    let mut all = read_to_write(&p)?;
     let keys = words.len();
     let mut src = Map::new();
     src.insert("name".into(), Value::from(name));
@@ -201,7 +203,8 @@ pub fn list(work: &str) -> Vec<(String, String, String, u64, usize)> {
 /// 印 `tag` の文章から覚えたものを消す（無ければ false）
 pub fn forget(work: &str, tag: &str) -> anyhow::Result<bool> {
     let p = path(work);
-    let mut all = read(&p);
+    let _lock = crate::data::write_lock();
+    let mut all = read_to_write(&p)?;
     if all.remove(tag).is_none() {
         return Ok(false);
     }

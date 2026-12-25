@@ -108,7 +108,7 @@ impl Files {
 /// The reply to a user dictionary message: its entries, and a status.
 fn dictionary(files: &Files, elevated: bool, action: &str, message: &Value) -> Value {
     let Some(path) = files.dictionary.clone() else {
-        return json!({"type": "dict", "entries": [], "status": "設定ディレクトリが見つかりません。"});
+        return json!({"type": "dict", "entries": [], "status": "設定ディレクトリが見つかりません。", "failed": true});
     };
     let as_json = |entries: &[Entry]| -> Vec<Value> {
         entries
@@ -116,16 +116,25 @@ fn dictionary(files: &Files, elevated: bool, action: &str, message: &Value) -> V
             .map(|e| json!({"reading": e.reading, "word": e.word, "pos": e.pos, "comment": e.comment}))
             .collect()
     };
+    // rittoku: 読めない単語の一覧を空として見せない・上書きしない（`unreadable` の間、画面は一覧を保存に出さない）
+    if action != "dict_import" {
+        if let Err(e) = user_dict::load_strict(&path) {
+            return json!({"type": "dict", "unreadable": true, "failed": true,
+                "status": format!("登録した単語のファイルを読めないので、触らずに止めました（{e}）: {}", path.display())});
+        }
+    }
     match action {
         "dict_save" if elevated => json!({
             "type": "dict",
             "entries": as_json(&user_dict::load(&path)),
             "status": "管理者として実行中は辞書を保存できません。",
+            "failed": true,
         }),
         "dict_save" if !message["entries"].is_array() => json!({
             "type": "dict",
             "entries": as_json(&user_dict::load(&path)),
             "status": "辞書を保存できませんでした: 単語の一覧がありません。",
+            "failed": true,
         }),
         "dict_save" => {
             let mut entries = Vec::new();
@@ -161,7 +170,9 @@ fn dictionary(files: &Files, elevated: bool, action: &str, message: &Value) -> V
                     comment: s("comment"),
                 });
             }
-            let status = match user_dict::save(&path, &entries) {
+            let saved = user_dict::save(&path, &entries);
+            let failed = saved.is_err();
+            let status = match saved {
                 Ok(()) if bad > 0 => format!(
                     "{} 件の単語を保存しました（読みまたは単語が不正な {bad} 件は除外しました）。",
                     entries.len()
@@ -172,12 +183,12 @@ fn dictionary(files: &Files, elevated: bool, action: &str, message: &Value) -> V
                 ),
                 Err(e) => format!("辞書の保存に失敗しました: {e}"),
             };
-            json!({"type": "dict", "entries": as_json(&user_dict::load(&path)), "status": status})
+            json!({"type": "dict", "entries": as_json(&user_dict::load(&path)), "status": status, "failed": failed})
         }
         "dict_import" => {
             let text = message["text"].as_str().unwrap_or_default();
             if text.len() > IMPORT_LIMIT {
-                return json!({"type": "dict", "status": "辞書ファイルが大きすぎます（16 MB まで）。"});
+                return json!({"type": "dict", "status": "辞書ファイルが大きすぎます（16 MB まで）。", "failed": true});
             }
             let (entries, skipped) = user_dict::parse(text);
             let status = if skipped.is_empty() {
@@ -805,6 +816,23 @@ mod tests {
         assert!(reply.get("imported").is_none());
         assert!(!dir.join("user_dictionary.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// rittoku: UTF-8 でない単語のファイルは、空に見せず、保存でも上書きしない
+    #[test]
+    fn a_user_dictionary_that_cannot_be_read_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("rittoku-dict-unreadable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("user_dictionary.txt");
+        let sjis = b"\x82\xa9\x82\xb3\t\x8eP\t\x96\xbc\x8e\x8c\n";
+        std::fs::write(&path, sjis).unwrap();
+        let files = Files { dictionary: Some(path.clone()), ..Files::default() };
+        let load = dictionary(&files, false, "dict_load", &json!({}));
+        assert!(load["unreadable"] == true && load.get("entries").is_none(), "{load}");
+        let save = dictionary(&files, false, "dict_save", &json!({"entries": [{"reading": "あ", "word": "亜"}]}));
+        assert_eq!(save["failed"], true);
+        assert_eq!(std::fs::read(&path).unwrap(), sjis);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

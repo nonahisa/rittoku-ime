@@ -1,6 +1,6 @@
 ﻿# Rittoku IME：作者の入力の一覧に Rittoku IME を足して既定にする（-Remove で外す）。
 # 訳：登録（regsvr32）は IME を Windows に知らせるだけで、作者の入力の一覧には入らない。そのため、再起動のあとどの窓も既定の
-# Microsoft IME で始まっていた（節【共通】）。
+# Microsoft IME で始まっていた（「4. 改善案」【共通】）。
 # 足し方：Windows の InstallLayoutOrTip（input.dll。利用者ごとの設定 HKCU なので管理者は要らない）に "0411:{CLSID}{プロファイル}" を渡す。
 #   足すとき ILOT_DEFPROFILE（既定にする）。外すとき ILOT_UNINSTALL。
 # 前の一覧と既定は <Root>\控え\入力の一覧_<時刻>.txt に書いてから替える（戻すときに見る）。

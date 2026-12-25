@@ -199,6 +199,7 @@ impl Config {
         e.engine_exe = i.engine_exe.clone();
         on(&mut e.analyzer_manifest, &i.analyzer_manifest, no_path);
         on(&mut e.corrector_manifest, &i.corrector_manifest, no_path);
+        on(&mut e.reranker_manifest, &i.reranker_manifest, no_path);
         on(&mut e.translator_manifest, &i.translator_manifest, no_path);
         let (f, i) = (&mut self.frontend, &installed.frontend);
         // a built-in romaji table by its name; a file is the installer's
@@ -232,6 +233,7 @@ impl Config {
         fill(&mut e.engine_exe, &i.engine_exe);
         fill(&mut e.analyzer_manifest, &i.analyzer_manifest);
         fill(&mut e.corrector_manifest, &i.corrector_manifest);
+        fill(&mut e.reranker_manifest, &i.reranker_manifest);
         fill(&mut e.translator_manifest, &i.translator_manifest);
         let (f, i) = (&mut self.frontend, &installed.frontend);
         fill(&mut f.mixed_model, &i.mixed_model);
@@ -264,6 +266,9 @@ impl Config {
         }
         if !e.corrector {
             e.corrector_manifest = Some(PathBuf::new());
+        }
+        if !e.reranker {
+            e.reranker_manifest = Some(PathBuf::new());
         }
     }
 
@@ -338,6 +343,9 @@ pub struct EngineCfg {
     /// corrector reads it, the reading as typed offered too. Empty = none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub corrector_manifest: Option<PathBuf>,
+    /// Optional standalone Stage-2 neural reranker manifest (`--reranker`). Empty = none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reranker_manifest: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub translator_manifest: Option<PathBuf>,
     /// How much surer of its reading than of the one typed the reading
@@ -351,6 +359,8 @@ pub struct EngineCfg {
     pub corrector_threshold: Option<f32>,
     pub analyzer: bool,
     pub corrector: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub reranker: bool,
     pub translator: bool,
     pub context_reading: bool,
     pub context_chars: usize,
@@ -378,10 +388,12 @@ impl Default for EngineCfg {
             emit_frames: Default::default(),
             analyzer_manifest: None,
             corrector_manifest: None,
+            reranker_manifest: None,
             translator_manifest: None,
             corrector_threshold: None,
             analyzer: true,
             corrector: true,
+            reranker: true,
             translator: true,
             context_reading: true,
             context_chars: DEFAULT_CONTEXT_CHARS,
@@ -749,6 +761,10 @@ pub struct ExternalDictCfg {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 /// `[frontend] toggle_keys` where config.toml names none. On Linux a bare
@@ -1265,7 +1281,12 @@ impl Config {
         static SAVES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = path.with_extension(format!("toml.{}-{n}.tmp", std::process::id()));
-        if let Err(e) = std::fs::write(&tmp, doc.to_string()) {
+        // rittoku: ディスクへ流し切ってから置き換える（直後の停電で空の設定が残ると、既定として読まれ、次の保存で作者の設定が消える）
+        let written = std::fs::File::create(&tmp).and_then(|mut f| {
+            std::io::Write::write_all(&mut f, doc.to_string().as_bytes())?;
+            f.sync_all()
+        });
+        if let Err(e) = written {
             let _ = std::fs::remove_file(&tmp);
             return Err(e).with_context(|| format!("write {}", tmp.display()));
         }
@@ -1330,6 +1351,12 @@ pub fn config_dir() -> Option<PathBuf> {
     base.map(|b| crate::place::app_dir(&b))
 }
 
+static NO_CACHE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn disable_cache() {
+    NO_CACHE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Where data made from the installed files is kept to be read again (the
 /// mixed-input model's tables, `mixed_tables`): `cache` in the app's state
 /// directory where it named one ([`set_app_dirs`]: Android), else
@@ -1339,7 +1366,7 @@ pub fn config_dir() -> Option<PathBuf> {
 pub fn cache_dir() -> Option<PathBuf> {
     // nor this crate's tests, which would leave their models' tables in the
     // user's cache
-    if process_is_elevated() || cfg!(test) {
+    if process_is_elevated() || cfg!(test) || NO_CACHE.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
     if let Some(dirs) = app_dirs() {

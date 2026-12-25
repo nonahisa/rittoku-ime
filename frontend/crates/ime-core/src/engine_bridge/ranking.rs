@@ -20,6 +20,19 @@ pub fn order_candidates(lexicon: Option<&crate::lexicon::Lexicon>, result: &mut 
     order_candidates_with(lexicon, result, Order::Whole, true);
 }
 
+/// An engine's candidate the model scores no more than this (nats) below its
+/// best stays in the list, whatever the lexicon makes of it: the lexicon
+/// costs 80 for はちじゅう as chars it cannot read, and a name or a kanji
+/// numeral in more pieces, so what the model held level with its first went
+/// (一万円札を五枚 beside 1万円札を5枚, 100回 beside 百回, 藩校明新館). Answers
+/// dropped from Diphylleia-v1.1-flash's candidates (with Primula-v1.1): 83
+/// to 53 of the standard sets' 5,935 and 17 to 3 of 3,000 readings of a word
+/// or two, the lists 9.9 candidates to 10.3 and 9.6 to 9.6; of
+/// Cymbidium-v1.3's, 46 to 28 and 5 to 0. At 3 the short readings gain
+/// nothing more and get は約 for はやく; what the lexicon is to drop (だ際 for
+/// ださい, 続当 for ぞくとう) lies 4 to 12 below.
+const NEAR_TOP: f32 = 2.0;
+
 const BROKEN_GAP: f32 = 8.0;
 const BROKEN_WITHIN: f32 = 1.5;
 
@@ -63,7 +76,7 @@ pub(super) fn order_candidates_with(
     mode: Order,
     mend: bool,
 ) {
-    use unicode_normalization::UnicodeNormalization;
+    use crate::postprocess::engine_nfkc;
     // the lexicon that judges the engine's candidates: not a partial one,
     // whose missing words are no slips (Lexicon::partial)
     let ranking = lexicon.filter(|l| !l.partial());
@@ -71,7 +84,7 @@ pub(super) fn order_candidates_with(
         drop_far_below_top(result);
     }
     let mut n = result.candidates.len();
-    let reading: Vec<char> = result.reading.nfkc().collect();
+    let reading: Vec<char> = engine_nfkc(&result.reading).chars().collect();
     let words_wanted = ranking.is_some()
         && mode != Order::Quick
         && reading.len() <= crate::lexicon::WORD_READING
@@ -84,7 +97,7 @@ pub(super) fn order_candidates_with(
     let corrected: Option<Vec<char>> = result
         .corrected_reading
         .as_ref()
-        .map(|r| r.nfkc().collect());
+        .map(|r| engine_nfkc(r).chars().collect());
     let (mut order, mut rest): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| {
         let c = &result.candidates[i];
         crate::reading_align::spells_out(c, &reading)
@@ -134,7 +147,7 @@ pub(super) fn order_candidates_with(
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let c: String = c.nfkc().collect();
+                let c: String = engine_nfkc(c);
                 let typed = lex.cost_and_shape(&c, &r);
                 as_typed[i] = typed.is_some();
                 typed.or_else(|| fixed.as_deref().and_then(|f| lex.cost_and_shape(&c, f)))
@@ -171,7 +184,7 @@ pub(super) fn order_candidates_with(
                 || result
                     .candidates
                     .iter()
-                    .any(|c| c.nfkc().eq(surface.chars()))
+                    .any(|c| engine_nfkc(c) == surface)
             {
                 continue;
             }
@@ -199,7 +212,7 @@ pub(super) fn order_candidates_with(
                 if let Some(i) = result
                     .candidates
                     .iter()
-                    .position(|c| c.nfkc().eq(surface.chars()))
+                    .position(|c| engine_nfkc(c) == surface)
                 {
                     found.push(i);
                     continue;
@@ -221,6 +234,7 @@ pub(super) fn order_candidates_with(
         let best = costs.iter().flatten().fold(f32::INFINITY, |a, &b| a.min(b));
         if best.is_finite() {
             let worst = best + crate::lexicon::MARGIN;
+            let near = result.scores.iter().copied().fold(f32::MIN, f32::max) - NEAR_TOP;
             // the engine's top stays whatever it costs, and so does a
             // one-char word of a reading of a kana or two (`char_words`)
             let chars: Vec<String> = lex.char_words(&r).into_iter().map(|(w, _)| w).collect();
@@ -228,13 +242,14 @@ pub(super) fn order_candidates_with(
                 *i == 0
                     || Some(*i) == model_top
                     || *i >= words_from
+                    || result.scores.get(*i).is_some_and(|&s| s >= near)
                     || found.contains(i)
                     || costs[*i].is_some_and(|c| c <= worst) && plain(shapes[*i], costs[*i])
                     // オリジナルIME：エンジンの「もしかして」のひらがなの直し（読みとは読めないが落とさない）
                     || crate::kana_candidates::is_typo_fix_of(&r, &result.candidates[*i])
                     || chars
                         .iter()
-                        .any(|w| result.candidates[*i].nfkc().eq(w.chars()))
+                        .any(|w| engine_nfkc(&result.candidates[*i]) == *w)
             };
             order.retain(keep);
             rest.retain(keep);

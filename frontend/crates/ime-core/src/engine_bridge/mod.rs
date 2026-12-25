@@ -617,6 +617,7 @@ impl EngineBridge {
             text: text.to_string(),
             context: self.ctx.context.clone(),
             reading: (!reading.is_empty()).then(|| reading.to_string()),
+            reconvert: false,
         };
         if let Some(words) = self.analyses.borrow().get(&request) {
             return Some(words.clone());
@@ -771,6 +772,7 @@ impl EngineBridge {
         self.forget_context();
         // rittoku: アプリが終わらせた・捨てた再変換は、見えていた字がアプリに残る
         self.reconv.original = None;
+        self.reconv.marks = None;
         self.reconv.menu = None;
         self.reconv.request = None;
         if was_active {
@@ -829,6 +831,27 @@ impl EngineBridge {
 
     pub fn set_vertical_hint(&mut self, vertical: Option<bool>) {
         self.ctx.vertical = vertical;
+    }
+
+    /// rittoku: 括弧の対で自分が送る矢印（確定のあとの1字戻る・閉じ括弧の外へ出る）の、書く向き。`app`：アプリの答え、`shape`：打っている欄の形。
+    /// 縦書きの原稿エディターはアプリの答えが横書きなので、横書きの答えは最後に使う（作者の知らせ）。
+    /// エンジンの知らせは前に出ている原稿の向きで、打っている欄（チャットの入力欄など）の向きとは限らないので、形のほうを先に使う
+    pub fn arrow_vertical(&self, app: Option<bool>, shape: Option<bool>) -> Option<bool> {
+        if app == Some(true) { app } else { shape.or(self.ctx.last_told_vertical).or(app) }
+    }
+
+    /// rittoku: 閉じ括弧の外へ出る矢印の向き。`caret`：カーソルの形。Chromium の縦書きのふつうの欄は、カーソルの形を幅0で返すので
+    /// 形では決まらない（横書きは行の高さで決まる）。決まらないときは、すぐ前の括弧の対で字の形が縦だったかを先に見る。
+    /// 横だった覚えは、欄を移ると古くなるので使わない
+    pub fn step_out_vertical(&self, app: Option<bool>, caret: Option<bool>) -> Option<bool> {
+        self.arrow_vertical(app, caret.or(self.ctx.pair_vertical.then_some(true)))
+    }
+
+    /// rittoku: 括弧の対を足したときに、字の形で見た向きを覚える（測れなかったときは前のまま）
+    pub fn note_pair_shape(&mut self, shape: Option<bool>) {
+        if let Some(vertical) = shape {
+            self.ctx.pair_vertical = vertical;
+        }
     }
 
     /// rittoku: 記号の隣の漢数字を数字にするか（設定が入で、縦書きと分かっていない欄。分からないときは横として入。

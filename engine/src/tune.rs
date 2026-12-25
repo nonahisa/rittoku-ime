@@ -131,14 +131,9 @@ fn has_kanji(s: &str) -> bool {
     s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c) || ('\u{3400}'..='\u{4dbf}').contains(&c) || c == '々')
 }
 
-/// JSON のファイル：無ければ Ok(None)、読めなければ Err（壊れている）
+/// JSON のファイル：無ければ Ok(None)、いま読めない・壊れているなら Err
 fn read_file_json(p: &Path) -> Result<Option<Value>, String> {
-    match fs::read(p) {
-        Err(_) => Ok(None),
-        Ok(b) => serde_json::from_slice::<Value>(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b))
-            .map(Some)
-            .map_err(|_| format!("壊れている（JSON として読めない）：{}", p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default())),
-    }
+    data::read_strict(p).map_err(|e| format!("{e}：{}", p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()))
 }
 
 /// 作品の登録した語（自分の機械のファイルに、ほかの機械の出来事を当てたもの）。壊れていれば Err
@@ -202,35 +197,22 @@ pub fn resolve_work(work: &str) -> String {
     if w == COMMON {
         return String::new();
     }
-    let p = pick::state_dir().join("integration-works.json");
-    if let Ok(Some(v)) = read_file_json(&p) {
-        for x in v["works"].as_array().into_iter().flatten() {
-            let uid = x["workUid"].as_str().unwrap_or("");
-            let dir_name = x["workDir"].as_str().and_then(|d| Path::new(d).file_name().map(|f| f.to_string_lossy().to_string()));
-            if !uid.is_empty() && (x["title"] == w || dir_name.as_deref() == Some(w)) {
-                return uid.to_string();
-            }
-        }
+    if let Some(x) = pick::Picker::default().find_work(None, Some(w)) {
+        return x.uid;
     }
     data::uid_aliases().get(w).cloned().unwrap_or_else(|| w.to_string())
 }
 
 /// エンジンに作品の手がかり（作品辞書・フォルダー）を渡す（本物の IME と同じく、統合の作品辞書とよく使う語も効くように）
 fn give_src(core: &mut crate::convert::Core, work: &str) {
-    let p = pick::state_dir().join("integration-works.json");
-    let Ok(Some(v)) = read_file_json(&p) else { return };
-    if let Some(x) = v["works"].as_array().into_iter().flatten().find(|x| x["workUid"] == work) {
-        let s = |k: &str| x[k].as_str().unwrap_or("").to_string();
-        let path = |k: &str| x[k].as_str().filter(|d| !d.is_empty()).map(PathBuf::from);
-        core.set_src(work, pick::WorkRef { uid: s("workUid"), title: s("title"), dir: path("workDir"), dict: path("dictionary"), hash: s("dictionaryHash") });
+    if let Some(x) = pick::Picker::default().find_work(Some(work), None) {
+        core.set_src(work, x);
     }
 }
 
-/// 作品のフォルダー（統合の作品の一覧の workDir）
+/// 作品のフォルダー（名乗ったアプリの作品の一覧の folder）
 fn work_dir(work: &str) -> Option<PathBuf> {
-    let p = pick::state_dir().join("integration-works.json");
-    let Ok(Some(v)) = read_file_json(&p) else { return None };
-    v["works"].as_array()?.iter().find(|w| w["workUid"] == work || w["title"] == work)?["workDir"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from)
+    pick::Picker::default().works().into_iter().find(|w| w.uid == work || w.title == work)?.dir
 }
 
 /// 作品の本文（作品の直下の .txt の【本文…】の後ろ。「 - 」で始まる写しは除く。番号の順）。段階0a の測りと同じ読み方
@@ -464,23 +446,13 @@ pub fn measure_proposal(id: &str, core: &mut crate::convert::Core) -> Result<Val
     measure(&json!({"work": work, "proposal": id}), core)
 }
 
-/// 統合の作品の一覧（作品の番号・題・作品辞書の置き場）
-fn integration_works() -> Vec<(String, String, Option<PathBuf>)> {
-    let p = pick::state_dir().join("integration-works.json");
-    let Ok(Some(v)) = read_file_json(&p) else { return vec![] };
-    v["works"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|w| {
-            let uid = w["workUid"].as_str()?.to_string();
-            Some((uid, w["title"].as_str().unwrap_or("").to_string(), w["dictionary"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from)))
-        })
-        .collect()
+/// 名乗ったアプリの作品の一覧（作品の番号・題・作品辞書の置き場）
+fn listed_works() -> Vec<(String, String, Option<PathBuf>)> {
+    pick::Picker::default().works().into_iter().map(|w| (w.uid, w.title, w.dict)).collect()
 }
 /// 作品辞書（統合が書き出す。読むだけ）：（字, 読み, よく使う語か）
 fn dict_of(work: &str) -> Vec<(String, String, bool)> {
-    let Some(p) = integration_works().into_iter().find(|(u, t, _)| u == work || t == work).and_then(|(_, _, d)| d) else { return vec![] };
+    let Some(p) = listed_works().into_iter().find(|(u, t, _)| u == work || t == work).and_then(|(_, _, d)| d) else { return vec![] };
     let mut out: Vec<(String, String, bool)> = data::dict_terms(&p).map(|(t, _)| t).unwrap_or_default().into_iter().map(|(s, r)| (s, r, false)).collect();
     out.extend(data::dict_frequent(&p).into_iter().map(|(s, r)| (s, r, true)));
     out
@@ -515,11 +487,11 @@ fn list(args: &Value) -> Result<Value, String> {
         "works" => {
             let mut names: Vec<String> = word_works();
             names.extend(learn_works());
-            names.extend(integration_works().into_iter().map(|(u, _, _)| u));
+            names.extend(listed_works().into_iter().map(|(u, _, _)| u));
             names.sort();
             names.dedup();
             for n in names {
-                let title = integration_works().into_iter().find(|(u, _, _)| *u == n).map(|(_, t, _)| t).unwrap_or_default();
+                let title = listed_works().into_iter().find(|(u, _, _)| *u == n).map(|(_, t, _)| t).unwrap_or_default();
                 items.push(json!({"work": n, "title": title}));
             }
         }
@@ -643,7 +615,7 @@ fn review(args: &Value) -> Result<Value, String> {
 fn learn_trends(args: &Value) -> Result<Value, String> {
     let min = args["min_count"].as_i64().unwrap_or(3).max(1);
     let limit = args["limit"].as_u64().unwrap_or(100).min(LIST_MAX as u64) as usize;
-    let titles: std::collections::HashMap<String, String> = integration_works().into_iter().map(|(u, t, _)| (u, t)).collect();
+    let titles: std::collections::HashMap<String, String> = listed_works().into_iter().map(|(u, t, _)| (u, t)).collect();
     let name = |k: &str| if k == data::safe_name("") { COMMON.to_string() } else { k.to_string() };
     // 鍵 → 読み → （いちばん多い字, 回数）
     let mut by: Vec<(String, std::collections::HashMap<String, (String, i64)>)> = vec![];
@@ -753,12 +725,7 @@ fn read_proposals() -> Result<Vec<Value>, String> {
     }
 }
 fn write_atomic(p: &Path, s: &str) -> Result<(), String> {
-    if let Some(d) = p.parent() {
-        fs::create_dir_all(d).map_err(|e| e.to_string())?;
-    }
-    let tmp = p.with_extension("tmp");
-    fs::write(&tmp, s).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, p).map_err(|e| e.to_string())
+    data::write_atomic(p, s).map_err(|e| e.to_string())
 }
 fn write_proposals(v: &[Value]) -> Result<(), String> {
     write_atomic(&proposals_path(), &serde_json::to_string_pretty(&Value::Array(v.to_vec())).map_err(|e| e.to_string())?)

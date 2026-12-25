@@ -1700,7 +1700,7 @@ impl Session {
             "report_copy_summary" => {
                 let Some(r) = self.shown.as_ref() else { return None };
                 let ok = clipboard::set(self.hwnd, &r.summary);
-                Some(json!({"type": "report_status", "status": if ok { "要約を写しました" } else { "写せませんでした" }}))
+                Some(json!({"type": "report_status", "ok": ok, "status": if ok { "要約を写しました" } else { "写せませんでした" }}))
             }
             "report_folder" => {
                 let _ = std::fs::create_dir_all(&places.out);
@@ -1781,7 +1781,7 @@ fn open_folder(p: &Path) {
     let _ = p;
 }
 
-mod clipboard {
+pub mod clipboard {
     /// 字をクリップボードへ（Windows の CF_UNICODETEXT）
     #[cfg(windows)]
     pub fn set(hwnd: isize, text: &str) -> bool {

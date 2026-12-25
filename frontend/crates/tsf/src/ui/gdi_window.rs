@@ -73,6 +73,11 @@ impl GdiCandidateUi {
         self.visible
     }
 
+    /// Rittoku IME：何か見えているか（一覧の窓か、先読みの行だけの小窓）。欄や窓が替わって消すときは、こちらで見る
+    pub fn is_shown(&self) -> bool {
+        self.visible || self.look_alone
+    }
+
     pub fn set_on_select(&mut self, on_select: Box<dyn Fn(usize)>) {
         self.inner.set_on_select(on_select);
     }
@@ -114,5 +119,28 @@ impl GdiCandidateUi {
     /// 右クリックで固定した行（元の `set_marks`。Rittoku では「もしかして」の印の marks と分けて pins と呼ぶ）
     pub fn set_pins(&mut self, pins: &[usize]) {
         self.inner.set_pins(pins);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 先読みの行だけの小窓は一覧の窓に数えないが、欄が替わったときに消す物には数える
+    /// （数えていなかったので、別の窓が前を取ると小窓が画面に残った。0.11.6 まで）
+    #[test]
+    fn a_lookahead_alone_counts_as_shown_until_hidden() {
+        let mut ui = GdiCandidateUi {
+            inner: CandidateWindow::without_window(),
+            visible: false,
+            suggesting: false,
+            look_alone: false,
+        };
+        assert!(!ui.is_shown());
+        ui.show_lookahead(&["傘の下で待った。".to_string()], None, None);
+        assert!(!ui.is_visible(), "一覧の窓ではない");
+        assert!(ui.is_shown(), "見えているので、消す物に数える");
+        ui.hide();
+        assert!(!ui.is_shown());
     }
 }

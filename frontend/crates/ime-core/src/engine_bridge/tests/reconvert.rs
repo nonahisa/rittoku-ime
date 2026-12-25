@@ -1,5 +1,6 @@
 // rittoku: 再変換の試し（engine_bridge/reconvert.rs）
 use super::*;
+use crate::engine_bridge::reconvert::marks_of;
 
 fn word(surface: &str, reading: Option<&str>) -> crate::engine_client::Word {
     crate::engine_client::Word {
@@ -69,6 +70,29 @@ fn the_reading_comes_from_a_commit_then_the_analyzer_then_the_text() {
     assert!(out.consumed);
     assert_eq!(mock.dispatched_readings().last().unwrap(), "かさ");
     assert!(bridge.is_reconverting());
+}
+
+/// 確定した組に無い字は、再変換の印を付けてエンジンに頼む（作品辞書の名前などを丸ごと1語で返してくる）
+#[test]
+fn the_engine_is_asked_for_a_reading_of_a_name_it_knows() {
+    let (mut bridge, mock) = bridge_after_kasa();
+    mock.state
+        .analyses
+        .borrow_mut()
+        .insert("月影丸が来た".into(), vec![word("月影丸が来た", Some("つきかげまるがきた"))]);
+    assert_eq!(
+        bridge.reconversion_reading("月影丸が来た"),
+        ("つきかげまるがきた".to_string(), ReadingFrom::Analyzer)
+    );
+    let last = mock.state.asked.borrow().last().cloned().unwrap();
+    assert!(last.reconvert && last.context.is_empty() && last.reading.is_none(), "{last:?}");
+    // 確定した組にある字は頼まない
+    let n = mock.state.asked.borrow().len();
+    assert_eq!(bridge.reconversion_reading("傘").1, ReadingFrom::Commit);
+    assert_eq!(mock.state.asked.borrow().len(), n);
+    let out = bridge.start_reconversion("月影丸が来た", None).unwrap();
+    assert!(out.consumed);
+    assert_eq!(mock.dispatched_readings().last().unwrap(), "つきかげまるがきた");
 }
 
 #[test]
@@ -213,6 +237,94 @@ fn a_candidate_chosen_replaces_the_text() {
     assert_eq!(mock.state.commits.borrow().last().unwrap().0, "笠");
     // 選び直した組を覚える
     assert_eq!(bridge.reconversion_reading("笠").0, "かさ");
+}
+
+/// ルビと傍点の印は、字だけを替えて残す。やめたら元のまま。学習と知らせには字だけ
+#[test]
+fn ruby_and_emphasis_marks_stay_when_the_word_is_changed() {
+    for (original, want) in [("傘《かさ》", "笠《かさ》"), ("｜傘《かさ》", "｜笠《かさ》"), ("《《傘》》", "《《笠》》"), ("赤い傘《かさ》を", "笠")] {
+        for escape in [false, true] {
+            let (mut bridge, mock) = bridge_after_kasa();
+            let out = bridge.start_reconversion(original, Some("かさ")).unwrap();
+            assert!(commits(&bridge.guard_reconversion(out.actions)).is_empty());
+            mock.set_result("かさ", &["傘", "笠", "かさ"]);
+            let shown = bridge.apply_async_result();
+            let _ = bridge.guard_reconversion(shown);
+            let out = if escape {
+                bridge.cancel()
+            } else {
+                bridge.handle_down();
+                bridge.handle_enter().actions
+            };
+            let out = bridge.guard_reconversion(out);
+            assert_eq!(commits(&out), vec![if escape { original } else { want }], "{original}");
+            if !escape {
+                assert_eq!(mock.state.commits.borrow().last().unwrap().0, "笠", "知らせは字だけ");
+            }
+            // 次の確定に、前の印が付かない
+            type_str(&mut bridge, "kasa");
+            mock.set_result("かさ", &["傘"]);
+            bridge.apply_async_result();
+            let out = bridge.handle_enter().actions;
+            assert!(commits(&bridge.guard_reconversion(out)).iter().all(|c| !c.contains(['《', '｜'])), "{original}");
+        }
+    }
+    assert_eq!(marks_of("漢字《かんじ》"), Some(("", "漢字", "《かんじ》")));
+    for no in ["漢字", "《かんじ》", "漢字《》", "漢字《かんじ》の", "山《やま》川《かわ》", "《《》》", "｜《かんじ》", "漢《か》ん《じ》"] {
+        assert_eq!(marks_of(no), None, "{no}");
+    }
+}
+
+/// 候補を選んだまま次の字を打つ（Enter を押さない）と、印はその確定で前後とも付き、次の言葉にはずれない（レビュー）
+#[test]
+fn the_marks_do_not_move_to_the_next_word() {
+    for (original, want) in [("傘《かさ》", "笠《かさ》"), ("｜傘《かさ》", "｜笠《かさ》"), ("《《傘》》", "《《笠》》")] {
+        let next: [(&str, fn(&mut EngineBridge) -> Vec<Action>); 3] = [
+            ("かな", |b| b.handle_char('k').actions),
+            ("句点", |b| b.handle_punctuation("。").actions),
+            ("大文字", |b| b.handle_shifted_alpha('K').actions),
+        ];
+        for (name, key) in next {
+            for escape in [false, true] {
+                let (mut bridge, mock) = bridge_after_kasa();
+                let out = bridge.start_reconversion(original, Some("かさ")).unwrap();
+                let _ = bridge.guard_reconversion(out.actions);
+                mock.set_result("かさ", &["傘", "笠", "かさ"]);
+                let shown = bridge.apply_async_result();
+                let _ = bridge.guard_reconversion(shown);
+                bridge.handle_down();
+                let out = key(&mut bridge);
+                assert_eq!(commits(&bridge.guard_reconversion(out)), vec![want], "{original} {name}");
+                let out = if escape { bridge.cancel() } else { bridge.handle_enter().actions };
+                let rest = commits(&bridge.guard_reconversion(out));
+                assert!(rest.iter().all(|c| !c.contains(['《', '》', '｜'])), "{original} {name}: {rest:?}");
+            }
+        }
+    }
+}
+
+/// 読みを渡さない（ふだんの）再変換で、読みに印が残らない。エンジンが答えないときも、印は二重にならない
+#[test]
+fn the_reading_of_a_marked_word_has_no_marks() {
+    for original in ["《《雨傘》》", "雨傘《あまがさ》", "｜雨傘《あまがさ》"] {
+        for answers in [true, false] {
+            let (mut bridge, mock) = bridge_with_mock();
+            if answers {
+                // 印つきのままだと、記号の間に読みが付いて返る形
+                mock.state.analyses.borrow_mut().insert(
+                    "《《雨傘》》".into(),
+                    vec![word("《《", None), word("雨傘", Some("あまがさ")), word("》》", None)],
+                );
+                mock.state.analyses.borrow_mut().insert("雨傘".into(), vec![word("雨傘", Some("あまがさ"))]);
+            }
+            let out = bridge.start_reconversion(original, None).unwrap();
+            let _ = bridge.guard_reconversion(out.actions);
+            assert_eq!(bridge.composing.full_reading(), if answers { "あまがさ" } else { "雨傘" }, "{original}");
+            let out = bridge.handle_enter().actions;
+            let got = commits(&bridge.guard_reconversion(out)).concat();
+            assert_eq!(got.matches('《').count(), original.matches('《').count(), "{original}: {got}");
+        }
+    }
 }
 
 #[test]

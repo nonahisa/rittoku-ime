@@ -63,6 +63,7 @@ impl Rewriter {
         } else {
             self.last.clone()
         };
+        let mut failed = false;
         let status = match action {
             "rewriter_state" => None,
             "sign_in" => Some(self.sign_in(&store, msg["new_account"].as_bool() == Some(true))),
@@ -75,13 +76,15 @@ impl Rewriter {
                 let proxy = self.proxy.clone();
                 std::thread::spawn(move || {
                     let agent = api::agent(Duration::from_secs(15));
-                    let status = match oauth::sign_out(&store, &agent) {
+                    let r = oauth::sign_out(&store, &agent);
+                    let failed = r.is_err();
+                    let status = match r {
                         Ok(true) => "サインアウトしました。".to_string(),
                         Ok(false) => "サインアウトしました（トークンの取り消しを確認できなかったため、必要に応じて ChatGPT の設定からアプリの連携を解除してください）。".to_string(),
                         Err(e) => format!("サインアウトに失敗しました: {e:#}"),
                     };
                     let _ = proxy.send_event(UserEvent::Reply(json!({
-                        "type": "rewriter_refresh", "op": op, "status": status,
+                        "type": "rewriter_refresh", "op": op, "status": status, "failed": failed,
                     })));
                 });
                 return None;
@@ -95,6 +98,7 @@ impl Rewriter {
                     .then(|| api::check_base_url(&endpoint.base_url).err())
                     .flatten();
                 if let Some(e) = refused {
+                    failed = true;
                     Some(format!("API キーを保存できません: {e:#}"))
                 } else {
                     let slot = api_key_slot(&endpoint.base_url);
@@ -108,13 +112,14 @@ impl Rewriter {
                             }
                             Ok(())
                         });
+                        let failed = r.is_err();
                         let status = match r {
                             Ok(()) if key.is_empty() => "API キーを削除しました。".to_string(),
                             Ok(()) => "API キーを保存しました。".to_string(),
                             Err(e) => format!("API キーの保存に失敗しました: {e:#}"),
                         };
                         let _ = proxy.send_event(UserEvent::Reply(json!({
-                            "type": "rewriter_refresh", "status": status,
+                            "type": "rewriter_refresh", "status": status, "failed": failed,
                         })));
                     });
                     return None;
@@ -153,7 +158,9 @@ impl Rewriter {
             }
             _ => return None,
         };
-        Some(self.state(&store, &endpoint, status))
+        let mut state = self.state(&store, &endpoint, status);
+        state["failed"] = json!(failed);
+        Some(state)
     }
 
     /// The account and key state for the page's endpoint.
@@ -190,6 +197,8 @@ impl Rewriter {
             return json!({"type": "rewriter", "status": status});
         };
         let mut state = self.state(&store, &self.last.clone(), status);
+        // rittoku: 失敗の文は、画面が赤い太字にする
+        state["failed"] = json!(current && done["failed"] == true);
         if current {
             state["show_plan_notice"] = done["show_plan_notice"].clone();
         }
@@ -214,7 +223,7 @@ impl Rewriter {
         std::thread::spawn(move || {
             let failed = |status: String| {
                 json!({
-                    "type": "rewriter_refresh", "op": op, "signed_in": false, "status": status,
+                    "type": "rewriter_refresh", "op": op, "signed_in": false, "status": status, "failed": true,
                 })
             };
             let client_id = if new_account {

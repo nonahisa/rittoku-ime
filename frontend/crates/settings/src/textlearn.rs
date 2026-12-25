@@ -18,7 +18,16 @@ const NO_WINDOW: u32 = 0x0800_0000;
 
 /// 置き場（新しい置き場が先）のうち、エンジンの exe がある所。名前は新しい名前（rittoku-ime-core）を先に、前の名前（rittoku-core・novel-ime-core）
 pub(crate) fn find_engine(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let beside = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    find_engine_in(beside.as_deref(), dirs)
+}
+
+/// 設定のアプリの隣（0.7.0 からの置き場）が先。無ければ、前の置き場（%LOCALAPPDATA%）を新しい名前から
+fn find_engine_in(beside: Option<&Path>, dirs: &[PathBuf]) -> Option<PathBuf> {
     let ext = if cfg!(windows) { ".exe" } else { "" };
+    if let Some(exe) = beside.map(|d| d.join(format!("rittoku-ime-core{ext}"))).filter(|p| p.is_file()) {
+        return Some(exe);
+    }
     dirs.iter()
         .flat_map(|d| ["rittoku-ime-core", "rittoku-core", "novel-ime-core"].map(|n| d.join(format!("{n}{ext}"))))
         .find(|p| p.is_file())
@@ -74,12 +83,13 @@ fn learn_items(exe: &Path, target: &str, items: &[(String, String)]) -> Value {
             Err(e) => err = Some(e),
         }
     }
+    let failed = err.is_some();
     let status = match err {
         Some(e) if ok == 0 => e,
         Some(e) => format!("{ok} 件を覚えました（{chars} 字）。覚えられなかったものがあります: {e}"),
         None => format!("{ok} 件を覚えました（{chars} 字）。次に打つときから効きます。"),
     };
-    json!({"type": "text", "available": true, "sources": sources(exe, target), "status": status, "done": true})
+    json!({"type": "text", "available": true, "sources": sources(exe, target), "status": status, "failed": failed, "done": true})
 }
 
 /// `text_load`・`text_forget` はその場で、`text_learn` は別のスレッドで答える（None を返し、終わったら proxy へ）
@@ -107,12 +117,12 @@ pub fn handle(dirs: &[PathBuf], action: &str, message: &Value, proxy: &EventLoop
             let mut a = vec!["forget-text".to_string()];
             a.extend(work_args(&target));
             a.push(message["tag"].as_str().unwrap_or_default().to_string());
-            let status = match run_json(&exe, &a, None) {
-                Ok(v) if v["forgot"] == true => "消しました。次に打つときから効きます。".to_string(),
-                Ok(_) => "消せませんでした".to_string(),
-                Err(e) => e,
+            let (failed, status) = match run_json(&exe, &a, None) {
+                Ok(v) if v["forgot"] == true => (false, "消しました。次に打つときから効きます。".to_string()),
+                Ok(_) => (true, "消せませんでした".to_string()),
+                Err(e) => (true, e),
             };
-            Some(json!({"type": "text", "available": true, "sources": sources(&exe, &target), "status": status}))
+            Some(json!({"type": "text", "available": true, "sources": sources(&exe, &target), "status": status, "failed": failed}))
         }
         _ => Some(json!({"type": "text", "available": true, "sources": sources(&exe, &target)})),
     }
@@ -121,6 +131,14 @@ pub fn handle(dirs: &[PathBuf], action: &str, message: &Value, proxy: &EventLoop
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// エンジンが動かないときの答えには、失敗の印が付く（画面が赤い太字にする）
+    #[test]
+    fn a_text_that_was_not_learned_is_marked_failed() {
+        let r = learn_items(Path::new("無いエンジン.exe"), "", &[("a.txt".into(), "今日は晴れ。".into())]);
+        assert_eq!(r["failed"], json!(true), "{r}");
+        assert_eq!(learn_items(Path::new("無いエンジン.exe"), "", &[])["failed"], json!(false), "渡す物が無ければ、失敗ではない");
+    }
 
     /// 本物のエンジン（NOVEL_IME_CORE の exe）で、覚える・一覧・消すを通す。学習は一時のフォルダーへ向ける
     /// `NOVEL_IME_CORE=<exe> cargo test -p setsuna-settings --release -- --ignored --nocapture`
@@ -168,6 +186,13 @@ mod tests {
         assert_eq!(find_engine(&dirs), Some(new.join(format!("rittoku-core{ext}"))), "新しい置き場の新しい名前が先");
         std::fs::write(new.join(format!("rittoku-ime-core{ext}")), "").unwrap();
         assert_eq!(find_engine(&dirs), Some(new.join(format!("rittoku-ime-core{ext}"))), "rittoku-ime-core（2026-11-18 の名前）がいちばん先");
+        // 0.7.0 から、エンジンは設定のアプリの隣（Program Files）にある。置き場に残った前のエンジンより先に見る
+        let beside = new.parent().unwrap().join("隣");
+        std::fs::create_dir_all(&beside).unwrap();
+        assert_eq!(find_engine_in(Some(&beside), &dirs), find_engine(&dirs), "隣に無ければ、前のとおり");
+        std::fs::write(beside.join(format!("rittoku-ime-core{ext}")), "").unwrap();
+        assert_eq!(find_engine_in(Some(&beside), &dirs), Some(beside.join(format!("rittoku-ime-core{ext}"))), "隣が先");
+        assert_eq!(find_engine_in(Some(&beside), &[]), Some(beside.join(format!("rittoku-ime-core{ext}"))), "初めて入れた人");
         let _ = std::fs::remove_dir_all(&base);
     }
 

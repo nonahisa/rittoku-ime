@@ -34,6 +34,8 @@ pub(crate) struct Reconv {
     pub(crate) menu: Option<usize>,
     /// メニューで選んだ、フロントエンドに頼むこと（設定のアプリを開く）
     pub(crate) request: Option<MenuRequest>,
+    /// 選んだ字に付いていたルビか傍点の印の前と後ろ（`marks_of`）。候補を確定したら（`with_marks`）、字だけを替えて印を戻す
+    pub(crate) marks: Option<(String, String)>,
     /// 守りが元の字の確定に替えた（フロントエンドが括弧の対を足さないための印。ブリッジの中で守りを通したときも残す）
     pub(crate) restored: bool,
 }
@@ -48,6 +50,20 @@ pub enum MenuRequest {
     Register { word: String, reading: String },
     /// 設定のアプリの「文章から覚える」を、字を埋めて開く
     Learn { text: String },
+}
+
+/// 選んだ字が、丸ごと1つのルビ（`｜字《よみ》`・`字《よみ》`）か傍点（`《《字》》`）なら、（前の印, 字, 後ろの印）。
+/// 前後にほかの字があるとき・いくつも並ぶときは None（どこへ戻すか決められないので、今までどおり丸ごと置き換える）
+pub fn marks_of(text: &str) -> Option<(&str, &str, &str)> {
+    let plain = |s: &str| !s.is_empty() && !s.contains(['｜', '《', '》']);
+    if let Some(base) = text.strip_prefix("《《").and_then(|t| t.strip_suffix("》》")) {
+        return plain(base).then_some(("《《", base, "》》"));
+    }
+    let bar = if text.starts_with('｜') { '｜'.len_utf8() } else { 0 };
+    let open = text.find('《')?;
+    let ruby = text[open + '《'.len_utf8()..].strip_suffix('》')?;
+    let base = text.get(bar..open)?;
+    (plain(base) && plain(ruby)).then_some((&text[..bar], base, &text[open..]))
 }
 
 /// 再変換の読みをどこから取ったか
@@ -88,18 +104,30 @@ impl EngineBridge {
             && !text.trim().is_empty()
     }
 
-    /// 再変換の読み：確定した組（丸ごと合う、いちばん新しいもの）→ 解析器 → 字のまま
+    /// 再変換の読み：確定した組（丸ごと合う、いちばん新しいもの）→ エンジン（覚えた確定・作品辞書 → 解析器）→ 字のまま
     pub fn reconversion_reading(&self, text: &str) -> (String, ReadingFrom) {
         if let Some((_, r)) = self.reconv.pairs.iter().rev().find(|(t, _)| t == text) {
             return (r.clone(), ReadingFrom::Commit);
         }
+        // エンジンは、作品辞書などから読みを引けたら、字を丸ごと1語で返す
+        let request = crate::engine_client::AnalyzeRequest { reconvert: true, ..crate::engine_client::AnalyzeRequest::of(text) };
         let analyzed = self.client.as_ref().and_then(|c| {
-            let words = c.analyze(&[crate::engine_client::AnalyzeRequest::of(text)], RECONVERT_ANALYSIS_WAIT)?.pop()?;
+            let words = c.analyze(&[request], RECONVERT_ANALYSIS_WAIT)?.pop()?;
             reading_of_words(text, &words)
         });
         match analyzed {
             Some(r) => (r, ReadingFrom::Analyzer),
             None => (text.to_string(), ReadingFrom::AsIs),
+        }
+    }
+
+    /// 再変換の読み。印つきの字は、まず印ごと引く（エンジンはルビの読みを使う）。返った読みに印が残っている・推せなかったときは、
+    /// 印の中の字だけで引き直す（印つきの読みで変換すると、確定で印が二重になる）
+    fn reading_without_marks(&self, original: &str) -> (String, ReadingFrom) {
+        let got = self.reconversion_reading(original);
+        match marks_of(original) {
+            Some((_, base, _)) if got.1 == ReadingFrom::AsIs || got.0.contains(['｜', '《', '》']) => self.reconversion_reading(base),
+            _ => got,
         }
     }
 
@@ -117,7 +145,7 @@ impl EngineBridge {
         self.reconv.menu = None;
         let (reading, from) = match reading {
             Some(r) if !r.is_empty() => (r.to_string(), ReadingFrom::Commit),
-            _ => self.reconversion_reading(original),
+            _ => self.reading_without_marks(original),
         };
         self.reconv.as_is = from == ReadingFrom::AsIs;
         self.ctx.passing = false;
@@ -126,6 +154,7 @@ impl EngineBridge {
         let candidates = self.dispatch_live();
         self.phase = Phase::Composing { candidates };
         self.reconv.original = Some(original.to_string());
+        self.reconv.marks = marks_of(original).map(|(a, _, b)| (a.to_string(), b.to_string()));
         let mut out = self.handle_space();
         out.consumed = true;
         if !self.is_active() {
@@ -199,9 +228,11 @@ impl EngineBridge {
                 Some(out)
             }
             Some(1) => {
-                let (reading, from) = self.reconversion_reading(&original);
+                let (reading, from) = self.reading_without_marks(&original);
                 let reading = if from == ReadingFrom::AsIs { String::new() } else { reading };
-                Some(self.close_menu(Some(MenuRequest::Register { word: original, reading })))
+                // 登録するのは字だけ（ルビと傍点の印は付けない）
+                let word = marks_of(&original).map_or(original.as_str(), |(_, base, _)| base).to_string();
+                Some(self.close_menu(Some(MenuRequest::Register { word, reading })))
             }
             Some(2) => Some(self.close_menu(Some(MenuRequest::Learn { text: original }))),
             _ => Some(self.close_menu(None)),
@@ -287,6 +318,7 @@ impl EngineBridge {
             // 選んだ候補で置き換えた（一部だけ確定して残りを打っていても、残りはふつうの打つ字になる）
             self.reconv.original = None;
             self.reconv.menu = None;
+            self.reconv.marks = None;
             return actions;
         }
         let ends = |a: &Action| match a {
@@ -296,6 +328,7 @@ impl EngineBridge {
         };
         if let Some(i) = actions.iter().position(ends) {
             actions[i] = Action::Commit { text: original };
+            self.reconv.marks = None;
             self.reconv.original = None;
             self.reconv.menu = None;
             self.reconv.restored = true;
@@ -310,9 +343,20 @@ impl EngineBridge {
         if !self.is_active() {
             // ほかの道で終わった（アプリが終わらせた・捨てた）：字はアプリに残っている
             self.reconv.original = None;
+            self.reconv.marks = None;
             self.reconv.menu = None;
         }
         actions
+    }
+
+    /// 確定した字を、控えたルビか傍点の印で包む。確定の道（候補の確定・打つ字の確定）が字を作ったその場で呼ぶ：
+    /// 動きの並びをあとから直す形だと、確定と同じ1打で次の字を打ち始めたとき・確定に先読みの続きを足したときに、印が次の言葉の後ろへずれる。
+    /// 途中までの確定は無い（確定は、いつも打つ字の全部）ので、印は前後とも1度で付く
+    pub(crate) fn with_marks(&mut self, text: String) -> String {
+        match self.reconv.marks.take() {
+            Some((before, after)) if !text.is_empty() => format!("{before}{text}{after}"),
+            _ => text,
+        }
     }
 
     /// `guard_reconversion` と、その確定が元の字を戻すものか（戻すときは、フロントエンドは括弧の対などを足さずにそのまま書く）

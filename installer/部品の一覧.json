@@ -1,41 +1,41 @@
 {
  "v": 1,
- "note": "Rittoku IME が入れたときに取るモデルと辞書（既定のモデルを Diphylleia-v1.0-flash へ（元の 0.3.0 の models.json と同じ版 cd178d6）。lexicon-v1・詰めた解析器はそのまま）。to は <Root>\\models からの道。読みの直し役 Nandina-v1.0-tiny（元の 0.3.0 の models.json の corrector と同じ版 9d72bb6・Apache-2.0）を足し、config の corrector_manifest に書く。（判断4）：読み辞書を lexicon-v1（232,575,200 バイト）から lexicon-v6（27,089,552 バイト。元の辞書の版 1eb917d・CC BY-SA 4.0）へ。作品の区切り 300 で1位の当たりは v1 と同じ（235・235）。0.9.0-beta.11 から",
+ "note": "Rittoku IME が入れたときに取るモデルと辞書（既定のモデルを Diphylleia-v1.0-flash へ（元の 0.3.0 の models.json と同じ版 cd178d6）。lexicon-v1・詰めた解析器はそのまま）。to は <Root>\\models からの道。読みの直し役 Nandina-v1.0-tiny（元の 0.3.0 の models.json の corrector と同じ版 9d72bb6・Apache-2.0）を足し、config の corrector_manifest に書く。（判断4）：読み辞書を lexicon-v1（232,575,200 バイト）から lexicon-v6（27,089,552 バイト。元の辞書の版 1eb917d・CC BY-SA 4.0）へ。作品の区切り 300 で1位の当たりは v1 と同じ（235・235）。0.9.0-beta.11 から。変換モデルを Diphylleia-v1.1-flash へ（元の 0.4.0 の models.json と同じ版 aa17310・Apache-2.0。 。公開するかは、作者が使ってから）",
  "items": [
   {
-   "name": "Diphylleia/Diphylleia-v1.0-flash.manifest.json",
-   "url": "https://huggingface.co/esehe/Diphylleia-v1.0-flash/resolve/cd178d6c02283fb0c308cdfb41d698311de77761/Diphylleia-v1.0-flash.manifest.json",
-   "sha256": "1d5f3d81c5cc3adb42e955c629c9f8ecd818e15ab8919eaac23981d68d190bca",
-   "bytes": 1061,
-   "to": "Diphylleia-v1.0-flash/Diphylleia-v1.0-flash.manifest.json"
+   "name": "Diphylleia-v1.1/Diphylleia-v1.1-flash.manifest.json",
+   "url": "https://huggingface.co/esehe/Diphylleia-v1.1-flash/resolve/aa1731051c93a7e09e7b607a5a4601ebead86936/Diphylleia-v1.1-flash.manifest.json",
+   "sha256": "61e102bd2f3b46f0a4a0e8a139f00654477cfbe6e75eb68624836a28ccf10ff4",
+   "bytes": 887,
+   "to": "Diphylleia-v1.1-flash/Diphylleia-v1.1-flash.manifest.json"
   },
   {
-   "name": "Diphylleia/Diphylleia-v1.0-flash.encoder.safetensors",
-   "url": "https://huggingface.co/esehe/Diphylleia-v1.0-flash/resolve/cd178d6c02283fb0c308cdfb41d698311de77761/Diphylleia-v1.0-flash.encoder.safetensors",
-   "sha256": "c04bc91a5a89a256d8255677a170f92d48c9419db74954ef8f4840c4c31fc1e7",
-   "bytes": 22264649,
-   "to": "Diphylleia-v1.0-flash/Diphylleia-v1.0-flash.encoder.safetensors"
+   "name": "Diphylleia-v1.1/Diphylleia-v1.1-flash.encoder.safetensors",
+   "url": "https://huggingface.co/esehe/Diphylleia-v1.1-flash/resolve/aa1731051c93a7e09e7b607a5a4601ebead86936/Diphylleia-v1.1-flash.encoder.safetensors",
+   "sha256": "ed86884a348da74399112c7cbaa91323ca7aa246df10ab8a3bc95e00fe219094",
+   "bytes": 14609946,
+   "to": "Diphylleia-v1.1-flash/Diphylleia-v1.1-flash.encoder.safetensors"
   },
   {
-   "name": "Diphylleia/Diphylleia-v1.0-flash.ar_step.safetensors",
-   "url": "https://huggingface.co/esehe/Diphylleia-v1.0-flash/resolve/cd178d6c02283fb0c308cdfb41d698311de77761/Diphylleia-v1.0-flash.ar_step.safetensors",
-   "sha256": "d4478c23153a6a50c21289d777c1ab6d5cb98bf9ce9f4972af6f5c676e39d797",
-   "bytes": 2348990,
-   "to": "Diphylleia-v1.0-flash/Diphylleia-v1.0-flash.ar_step.safetensors"
+   "name": "Diphylleia-v1.1/Diphylleia-v1.1-flash.ar_step.safetensors",
+   "url": "https://huggingface.co/esehe/Diphylleia-v1.1-flash/resolve/aa1731051c93a7e09e7b607a5a4601ebead86936/Diphylleia-v1.1-flash.ar_step.safetensors",
+   "sha256": "05502ea539838948b632ccaf6896f8b933c3be9b7c39c3ed0a24cfd569b927d7",
+   "bytes": 2209448,
+   "to": "Diphylleia-v1.1-flash/Diphylleia-v1.1-flash.ar_step.safetensors"
   },
   {
-   "name": "Diphylleia/Diphylleia-v1.0-flash.vocab.hex.tsv",
-   "url": "https://huggingface.co/esehe/Diphylleia-v1.0-flash/resolve/cd178d6c02283fb0c308cdfb41d698311de77761/Diphylleia-v1.0-flash.vocab.hex.tsv",
+   "name": "Diphylleia-v1.1/Diphylleia-v1.1-flash.vocab.hex.tsv",
+   "url": "https://huggingface.co/esehe/Diphylleia-v1.1-flash/resolve/aa1731051c93a7e09e7b607a5a4601ebead86936/Diphylleia-v1.1-flash.vocab.hex.tsv",
    "sha256": "5a15c688b99120c68e72d7cb47f056ca0a82081a1a25ff0649d8bf873f895072",
    "bytes": 95166,
-   "to": "Diphylleia-v1.0-flash/Diphylleia-v1.0-flash.vocab.hex.tsv"
+   "to": "Diphylleia-v1.1-flash/Diphylleia-v1.1-flash.vocab.hex.tsv"
   },
   {
-   "name": "Diphylleia/config.json",
-   "url": "https://huggingface.co/esehe/Diphylleia-v1.0-flash/resolve/cd178d6c02283fb0c308cdfb41d698311de77761/config.json",
-   "sha256": "2090fe0f164650b4b0d5696294576c471ccf988e4435194c61f9c449e01be437",
+   "name": "Diphylleia-v1.1/config.json",
+   "url": "https://huggingface.co/esehe/Diphylleia-v1.1-flash/resolve/aa1731051c93a7e09e7b607a5a4601ebead86936/config.json",
+   "sha256": "77e769be52fef61c8b4d2f09a35069106f3f141b0a7ac918af6abe3ac8799c1b",
    "bytes": 113,
-   "to": "Diphylleia-v1.0-flash/config.json"
+   "to": "Diphylleia-v1.1-flash/config.json"
   },
   {
    "name": "lexicon-v6.lexicon",
@@ -88,7 +88,7 @@
   }
  ],
  "config": {
-  "model_manifest": "Diphylleia-v1.0-flash/Diphylleia-v1.0-flash.manifest.json",
+  "model_manifest": "Diphylleia-v1.1-flash/Diphylleia-v1.1-flash.manifest.json",
   "analyzer_manifest": "analyzer/nid-ma-v2-600k-tb-packed/analyzer.manifest.json",
   "corrector_manifest": "Nandina-v1.0-tiny/Nandina-v1.0-tiny.manifest.json",
   "lexicon.file": "lexicon/lexicon-v6.lexicon"

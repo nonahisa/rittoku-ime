@@ -33,6 +33,14 @@ use std::time::{Duration, Instant, SystemTime};
 
 const DEFAULT_PORT: u16 = 11434;
 const STALE: Duration = Duration::from_secs(90 * 60);
+/// 手元の推論エンジン Strata の口（載せている間ずっと GPU を持つので、そのあいだ Ollama のモデルは読み込めない）
+const STRATA_PORT: u16 = 47831;
+/// Strata へつなぐのを待つ長さ。居なければ、閉じた番号へのつなぎ直しでこの長さだけ待つので短く
+const STRATA_CONNECT: Duration = Duration::from_millis(60);
+/// つながったあと、答えを待つ長さ（字を作っている間は遅いことがある）
+const STRATA_WAIT: Duration = Duration::from_millis(300);
+/// 見た答えを使い回す長さ（打つたびに見直さない）
+const STRATA_EVERY: Duration = Duration::from_secs(5);
 /// Ollama にモデルを置いておかせる間（書いている間は下ろさせない）
 const KEEP_ALIVE: &str = "30m";
 
@@ -107,9 +115,42 @@ fn take_lock(model: &str) -> Option<Lock> {
     Some(Lock(p))
 }
 
+/// `/v1/models` の答えに、Strata が載せているモデルがあるか。形は `{"data":[{"owned_by":"strata","status":{"value":"loaded"}}]}`。
+/// ほかのサーバーの行・状態の分からない行は数えない（統合の `core/localAiPeerLoad.ts` と同じ決まり）
+fn strata_loaded(v: &Value) -> bool {
+    v["data"].as_array().is_some_and(|rows| {
+        rows.iter().any(|r| r["owned_by"].as_str().is_some_and(|o| o.eq_ignore_ascii_case("strata")) && r["status"]["value"].as_str() == Some("loaded"))
+    })
+}
+
+/// Strata がモデルを載せているか。127.0.0.1 だけに、短く訊く。
+/// つながらない・Strata でないものが答えたときは載っていないとみなす。つながったのに答えが遅い・鍵が要ると断られたときは、
+/// 載っているほうに倒す（GPU を取り合うより、先読みを休む）
+fn strata_busy() -> bool {
+    static SEEN: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, busy)) = *seen {
+        if at.elapsed() < STRATA_EVERY {
+            return busy;
+        }
+    }
+    let port = std::env::var("RITTOKU_STRATA_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(STRATA_PORT);
+    let up = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), STRATA_CONNECT).is_ok();
+    let busy = up
+        && match request(port, "GET", "/v1/models", "", Instant::now() + STRATA_WAIT) {
+            Ok(v) => strata_loaded(&v),
+            Err(Fail::Timeout | Fail::Denied) => true,
+            Err(_) => false,
+        };
+    *seen = Some((Instant::now(), busy));
+    busy
+}
+
 enum Fail {
     Unreachable,
     Timeout,
+    /// 鍵が要ると断られた（401・403）
+    Denied,
     /// あとから続きの頼みが来た
     Stale,
 }
@@ -123,12 +164,26 @@ fn generate(model: &str, prompt: &str, deadline: Instant) -> Result<String, Fail
 
 /// 127.0.0.1 の Ollama の /api/generate へ1回だけ頼み、答えの JSON を返す
 fn post(body: &Value, deadline: Instant) -> Result<Value, Fail> {
+    request(port(), "POST", "/api/generate", &body.to_string(), deadline)
+}
+
+/// 答えを、頭に書かれた長さ（Content-Length）の分まで読み終えたか。長さが書かれていなければ、閉じられるまで分からない
+fn whole(buf: &[u8]) -> bool {
+    let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..i]).to_ascii_lowercase();
+    let len = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok());
+    len.is_some_and(|n| buf.len() >= i + 4 + n)
+}
+
+/// 127.0.0.1 の `port` へ1回だけ頼み、答えの JSON を返す
+fn request(port: u16, method: &str, path: &str, body: &str, deadline: Instant) -> Result<Value, Fail> {
     let left = |d: Instant| d.saturating_duration_since(Instant::now());
-    let addr = SocketAddr::from(([127, 0, 0, 1], port()));
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
     // 127.0.0.1 で動いていれば、つなぐのはすぐ済む。つなげずに時間が過ぎたら（Windows は閉じた番号へ2秒ほど試し直す）、動いていないとみなす
     let mut s = TcpStream::connect_timeout(&addr, left(deadline).max(Duration::from_millis(1))).map_err(|_| Fail::Unreachable)?;
-    let body = body.to_string();
-    let head = format!("POST /api/generate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    let head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
     let _ = s.set_write_timeout(Some(left(deadline).max(Duration::from_millis(1))));
     s.write_all(head.as_bytes()).and_then(|_| s.write_all(body.as_bytes())).map_err(|_| Fail::Unreachable)?;
     let mut buf = Vec::new();
@@ -141,14 +196,24 @@ fn post(body: &Value, deadline: Instant) -> Result<Value, Fail> {
         let _ = s.set_read_timeout(Some(rest));
         match s.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                // 長さの分を読み終えたら、相手が接続を閉じるのを待たない
+                if whole(&buf) {
+                    break;
+                }
+            }
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Err(Fail::Timeout),
             Err(_) => return Err(Fail::Unreachable),
         }
     }
     let text = String::from_utf8_lossy(&buf).to_string();
     let (headers, body) = text.split_once("\r\n\r\n").ok_or(Fail::Unreachable)?;
-    if !headers.starts_with("HTTP/1.") || !headers.split_whitespace().nth(1).is_some_and(|c| c == "200") {
+    let code = headers.split_whitespace().nth(1).unwrap_or_default();
+    if headers.starts_with("HTTP/1.") && matches!(code, "401" | "403") {
+        return Err(Fail::Denied);
+    }
+    if !headers.starts_with("HTTP/1.") || code != "200" {
         return Err(Fail::Unreachable);
     }
     let body = if headers.to_ascii_lowercase().contains("transfer-encoding: chunked") { unchunk(body) } else { body.to_string() };
@@ -310,6 +375,9 @@ fn answer(req: &Value, stale: &dyn Fn() -> bool) -> Value {
     if !cfg.enabled || !cfg.host_ok || req["private"].as_bool() == Some(true) {
         return skip("off");
     }
+    if strata_busy() {
+        return skip("busy");
+    }
     if req["warm"].as_bool() == Some(true) {
         let Some(_lock) = take_lock(&cfg.model) else {
             return skip("busy");
@@ -349,7 +417,7 @@ fn answer(req: &Value, stale: &dyn Fn() -> bool) -> Value {
             json!({"id": id, "lines": lines})
         }
         Err(Fail::Timeout) => skip("timeout"),
-        Err(Fail::Unreachable) => skip("unreachable"),
+        Err(Fail::Unreachable | Fail::Denied) => skip("unreachable"),
         Err(Fail::Stale) => skip("stale"),
     }
 }
@@ -459,6 +527,24 @@ mod tests {
     fn model_markers_are_dropped_from_lines() {
         assert_eq!(split_lines("<|channel|>final<|message|> 雨が止んだ。\n店を出た。", 3), vec!["雨が止んだ。", "店を出た。"]);
         assert_eq!(split_lines("<|channel|>final<|message|>", 3), Vec::<String>::new());
+    }
+
+    #[test]
+    fn only_a_model_strata_holds_makes_it_busy() {
+        let rows = |r: Value| strata_loaded(&json!({"data": [r]}));
+        assert!(rows(json!({"id": "q", "owned_by": "strata", "status": {"value": "loaded"}})));
+        assert!(!rows(json!({"id": "q", "owned_by": "strata", "status": {"value": "unloaded"}})));
+        assert!(!rows(json!({"id": "q", "owned_by": "strata"})), "状態が分からない行は数えない");
+        assert!(!rows(json!({"id": "q", "owned_by": "llamacpp", "status": {"value": "loaded"}})), "ほかのサーバー");
+        assert!(!strata_loaded(&json!({"error": "no"})));
+    }
+
+    #[test]
+    fn an_answer_is_whole_at_its_stated_length() {
+        assert!(!whole(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n"));
+        assert!(!whole(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc"));
+        assert!(whole(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nabcd"));
+        assert!(!whole(b"HTTP/1.1 200 OK\r\n\r\nabcd"), "長さが無ければ、閉じられるまで待つ");
     }
 
     #[test]

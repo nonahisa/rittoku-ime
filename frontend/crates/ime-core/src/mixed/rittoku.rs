@@ -57,6 +57,31 @@ impl MixedModel {
         }
     }
 
+    /// 日本語の区切りの頭（`start`）から `at` の w までが、よく使う英単語（few・show・window）：その w は笑いではない
+    pub(crate) fn word_to_w(&self, chars: &[char], start: usize, at: usize) -> bool {
+        chars[start..=at].iter().all(|c| c.is_ascii_alphabetic()) && self.common_word(&chars[start..=at])
+    }
+
+    /// `a..b` の2字の英単語（ok）を中に持つ、もっと長いよく使う英単語（took）が、日本語の区切り `span` の中にある
+    pub(crate) fn inside_a_longer_word(&self, chars: &[char], span: Span, a: usize, b: usize) -> bool {
+        (span.start.max(a.saturating_sub(12))..=a).any(|x| {
+            (b..=span.end.min(b + 12)).any(|y| {
+                y - x > b - a
+                    && chars[x..y].iter().all(|c| c.is_ascii_alphabetic())
+                    && self.common_word(&chars[x..y])
+            })
+        })
+    }
+
+    fn common_word(&self, chars: &[char]) -> bool {
+        let word: String = chars.iter().map(|c| c.to_ascii_lowercase()).collect();
+        if self.known(&word).is_some_and(|f| f >= self.params.letter_word_floor) {
+            return true;
+        }
+        // `known` は日本語の文での頻度が主。英文でよく使う語（few・took）は、英文の側の頻度で見る
+        self.tables.word(&word).is_some_and(|(_, en)| f64::from(en) >= 1e-5 * self.tables.en_total())
+    }
+
     /// 段落の頭（`head_latin` の重みを足す所）で打った先頭の語が、足さなければ英単語で、そのよく使う英単語の読みが
     /// 読み辞書に1語として無い（か、とてもまれな）とき：日本語と取り違えたのではないので、英字のまま残す（note・house）
     pub(crate) fn english_at_head(
@@ -244,5 +269,30 @@ mod tests {
         assert_eq!(lex("made"), [Lang::Ja]);
         drop(lexicon);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 元のいまの重みで、w で終わる英単語の w が笑いに、took の中の ok が
+    /// 1語に読まれていた。笑い（たなあwww・ねw）と、日本語のあとの ok は、元の重みのとおり
+    #[test]
+    fn a_word_ending_in_w_is_no_laugh_and_ok_is_not_cut_out_of_a_word() {
+        let (_, m) = &models()[0];
+        for before in ["その", "歩いた。　", "歩いた。"] {
+            for typed in ["few", "show", "window", "review", "follow"] {
+                let got = shown(m, typed, before, true);
+                assert!(!got.ends_with('w') || got == typed, "{before:?} {typed} → {got}");
+            }
+            for typed in ["took", "look", "book"] {
+                let got = shown(m, typed, before, true);
+                assert!(!got.contains("OK"), "{before:?} {typed} → {got}");
+            }
+            for (typed, want) in [
+                ("tanaawww", "たなあwww"),
+                ("hanasenaindesukedonew", "はなせないんですけどねw"),
+                ("sugoiw", "すごいw"),
+                ("itametejunbiokdesu", "いためてじゅんびOKです"),
+            ] {
+                assert_eq!(shown(m, typed, before, true), want, "{before:?}");
+            }
+        }
     }
 }

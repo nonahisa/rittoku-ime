@@ -311,6 +311,8 @@ impl SetsunaTextService_Impl {
                     if key == crate::pairs::PairKey::StepOut {
                         if let Some((how, root)) = chromium_host(context) {
                             let vertical = crate::tsf::edit_session::caret_vertical(context, client_id);
+                            let shape = crate::tsf::edit_session::caret_shape_vertical(context, client_id);
+                            let vertical = self.inner.borrow().engine.step_out_vertical(vertical, shape);
                             if send_step_out(self, how, root, vertical) {
                                 return Ok(TRUE);
                             }
@@ -993,7 +995,11 @@ fn apply_actions_inner(
             // Chromium の TSFTextStore は、IME からの選択だけの変更を、IME（TIP）が相手のときはレンダラーへ伝えない
             // （tsf_text_store.cc の RequestLock・CommitTextAndEndCompositionIfAny の !IsInputIME()）。確定の字は
             // InsertText(kMoveCursorAfterText) で入り、カーソルは閉じ括弧の後ろになる。そこで矢印のキーを自分で送る
-            let (count, vertical) = pair_arrows.get().unwrap_or((0, None));
+            let (count, vertical, shape) = pair_arrows.get().unwrap_or((0, None, None));
+            let vertical = service.inner.borrow().engine.arrow_vertical(vertical, shape);
+            if let Ok(mut inner) = service.inner.try_borrow_mut() {
+                inner.engine.note_pair_shape(shape);
+            }
             send_pair_arrows(service, how, root, count, vertical);
         } else if let Some((caret, after)) = pending {
             let fix: ITfEditSession =
@@ -1079,9 +1085,10 @@ fn apply_actions_inner(
             )
         })
     };
+    // rittoku: 先読みの行だけの小窓も数える（`is_visible` は一覧の窓だけ。先読みを Enter で入れたあと、小窓が残っていた）
     let window_up = candidate_window
         .as_ref()
-        .is_some_and(|cw| cw.borrow().is_visible());
+        .is_some_and(|cw| cw.borrow().is_shown());
     // typing without live conversion: its conversions beside the kana, or
     // none (unless the list was opened or closed just now)
     if typing
@@ -1301,6 +1308,11 @@ pub(crate) struct Field {
     /// A password or a PIN: the IME never composes there (it starts off
     /// too, and keys go to the app even when the user turns it on).
     pub secret: bool,
+}
+
+/// rittoku: この範囲の欄の種類
+pub(crate) unsafe fn field_at(context: &ITfContext, ec: u32, range: &ITfRange) -> Field {
+    field_of(&unsafe { input_scopes(context, ec, range) })
 }
 
 fn field_of(scopes: &[InputScope]) -> Field {

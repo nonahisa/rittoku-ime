@@ -52,6 +52,11 @@ impl Hub {
         let exe = std::env::current_exe().context("この exe の場所")?;
         let mut args: Vec<OsString> = vec!["serve".into(), "--manifest".into(), a.manifest.clone().unwrap_or_default().into()];
         args.extend(a.raw_flags.iter().map(OsString::from));
+        // 名前には入れず、起こすときにだけ渡す（元の 030ad8d）
+        for f in &a.resident {
+            args.push("--resident".into());
+            args.push(f.clone().into());
+        }
         args.push("--pipe".into());
         args.push(name.clone().into());
         if let Some(l) = &a.log {

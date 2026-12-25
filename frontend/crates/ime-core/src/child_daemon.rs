@@ -62,6 +62,9 @@ struct DaemonRequest<'a> {
     /// 六徳 IME：試しの窓の中からの頼み（`config::trial`。エンジンは作者の学習・断りに何も残さない）
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     trial: bool,
+    /// Rittoku IME：設定で「日付・時刻の変換候補」を切ってある（エンジンも日付を足さない）
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    no_dates: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     translate: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -606,7 +609,7 @@ fn request_line(shared: &Shared, pending: &Pending) -> Option<String> {
     // restored on the way back (postprocess), keyed on the original
     // reading kept in `in_flight`.
     let context: String = pending.context.nfkc().collect();
-    let reading: String = pending.reading.nfkc().collect();
+    let reading: String = crate::postprocess::engine_nfkc(&pending.reading);
     let hint = APP_HINT.lock().map(|h| h.clone()).unwrap_or_default();
     if let Some(notice) = &pending.notice {
         // 六徳 IME：確定の知らせ。前面のアプリの exe の名前だけを添える（窓の題名は送らない）。字は記録に書かない
@@ -628,6 +631,7 @@ fn request_line(shared: &Shared, pending: &Pending) -> Option<String> {
         recheck: pending.req_id != 0 && pending.req_id == recheck_req(),
         reorder: pending.req_id != 0 && pending.req_id == reorder_req(),
         trial: crate::config::trial(),
+        no_dates: NO_DATES.load(Ordering::SeqCst),
         translate: pending.translate.as_deref().filter(|_| !pending.ahead),
         pretranslate: pending.translate.as_deref().filter(|_| pending.ahead),
     };
@@ -900,7 +904,14 @@ pub fn spawn_with_config(
                 }
             };
         } else {
-            match pipe::PipeEngineClient::start(&manifest, &engine_exe, notify, &cfg.engine) {
+            let resident = resident_files(cfg);
+            match pipe::PipeEngineClient::start(
+                &manifest,
+                &engine_exe,
+                notify,
+                &cfg.engine,
+                &resident,
+            ) {
                 Ok(c) => return Some(Box::new(c)),
                 Err((e, notify)) => {
                     crate::diagnostics::log(format!(
@@ -970,6 +981,17 @@ fn spawn_child(
     }
 }
 
+/// The files the IME reads with every key, on the app's thread: the lexicon
+/// and the mixed-input tables. The shared server keeps them in RAM for every
+/// app (`setsuna_pipe::resident`).
+#[cfg(windows)]
+fn resident_files(cfg: &crate::config::Config) -> Vec<PathBuf> {
+    let set = |p: &Option<String>| p.clone().filter(|p| !p.is_empty()).map(PathBuf::from);
+    let tables =
+        set(&cfg.frontend.mixed_model).and_then(|dir| crate::mixed_tables::mapped_file(&dir));
+    tables.into_iter().chain(set(&cfg.lexicon.file)).collect()
+}
+
 /// Daemon command line derived from the engine config. Only knobs the
 /// config sets are passed; the rest come from the manifest's
 /// `decode_defaults` and the engine defaults. Values use the `--flag=value`
@@ -1004,6 +1026,13 @@ fn corrector_of(cfg: &crate::config::EngineCfg) -> Option<&Path> {
         .filter(|p| !p.as_os_str().is_empty())
 }
 
+/// The Stage-2 neural reranker's manifest (`[engine] reranker_manifest`), when one is set.
+fn reranker_of(cfg: &crate::config::EngineCfg) -> Option<&Path> {
+    cfg.reranker_manifest
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
 /// The flags after the manifest, `daemon`'s and `serve`'s: what changes the
 /// engine's answers, and so what a shared server is named by.
 fn decode_flags(engine_cfg: &crate::config::EngineCfg) -> Vec<String> {
@@ -1022,6 +1051,10 @@ fn decode_flags(engine_cfg: &crate::config::EngineCfg) -> Vec<String> {
     flag(
         "corrector",
         corrector_of(c).map(|p| p.display().to_string()),
+    );
+    flag(
+        "reranker",
+        reranker_of(c).map(|p| p.display().to_string()),
     );
     // the IME's default where config.toml sets none (or not a number, rather than an engine that
     // does not start), given whenever a corrector is configured
@@ -1211,6 +1244,10 @@ mod tests {
                 let v: serde_json::Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(v["analyze"][0]["text"], "今日");
                 assert!(v["analyze"][0].get("context").is_none());
+                // rittoku: 再変換の印は、付けたときだけ送る（元のエンジンへ渡る形を替えない）
+                assert!(v["analyze"][0].get("reconvert").is_none());
+                let asked = AnalyzeRequest { reconvert: true, ..AnalyzeRequest::of("今日") };
+                assert_eq!(serde_json::to_value(&asked).unwrap()["reconvert"], true);
                 let answer = format!(
                     r#"{{"id":{},"analyses":[[{{"surface":"今日","start":0,"end":2,"reading":"きょう","pos":"名詞","pos2":"普通名詞","cost":100}}]],"engine_ms":0.1}}"#,
                     first.req_id

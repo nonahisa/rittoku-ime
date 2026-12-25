@@ -1066,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "setsuna-artifact"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "setsuna-engine"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1086,11 +1086,12 @@ dependencies = [
  "setsuna-analyzer",
  "setsuna-artifact",
  "setsuna-pipe",
+ "unicode-normalization",
 ]
 
 [[package]]
 name = "setsuna-pipe"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "windows-sys",

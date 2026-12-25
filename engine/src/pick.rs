@@ -67,6 +67,8 @@ pub fn app_key(app: &str) -> String {
 /// アプリ連動の口の置き場（`stateDir\連携\<アプリID>\`）と、統合のアプリID
 pub const LINK_DIR: &str = "連携";
 pub const INTEGRATION_APP: &str = "novel-ai-assistant";
+/// 最後の作品の控え
+const LAST_WORK: &str = "last-work.json";
 
 /// アプリID：英小文字・数字・`-`・`.` で 3〜64字（`.` で始まり・終わらない、`..` を含まない）
 pub fn valid_app_id(s: &str) -> bool {
@@ -128,12 +130,17 @@ fn str_of(v: &Value, k: &str) -> String {
 fn path_of(v: &Value, k: &str) -> Option<PathBuf> {
     v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from)
 }
+/// 欄の一般の名前（`id`・`folder`）を正に、小説の言葉の前の名前（`workUid`・`workDir`）も同じ意味で読む（疎結合。案 6章の3）
+fn uid_of(v: &Value) -> String {
+    let id = str_of(v, "id");
+    if id.is_empty() { str_of(v, "workUid") } else { id }
+}
 fn work_of(v: &Value) -> Option<WorkRef> {
-    let uid = str_of(v, "workUid");
+    let uid = uid_of(v);
     if uid.is_empty() {
         return None;
     }
-    Some(WorkRef { uid, title: str_of(v, "title"), dir: path_of(v, "workDir"), dict: path_of(v, "dictionary"), hash: str_of(v, "dictionaryHash") })
+    Some(WorkRef { uid, title: str_of(v, "title"), dir: path_of(v, "folder").or_else(|| path_of(v, "workDir")), dict: path_of(v, "dictionary"), hash: str_of(v, "dictionaryHash") })
 }
 fn at_of(v: &Value) -> Option<DateTime<FixedOffset>> {
     DateTime::parse_from_rfc3339(v.get("at")?.as_str()?).ok()
@@ -215,7 +222,7 @@ impl Picker {
     /// `app` が無い（前の形の頼み）ときは統合の口だけ
     fn notice_for(&mut self, app: Option<&str>) -> Option<(bool, Option<WorkRef>, Option<DateTime<FixedOffset>>, Option<bool>, &'static str)> {
         let fa = app.filter(|a| !a.is_empty()).map(fold);
-        let mut best: Option<(Option<DateTime<FixedOffset>>, Value, String)> = None;
+        let mut best: Option<(Option<DateTime<FixedOffset>>, Value)> = None;
         for (id, procs, file) in self.links() {
             let hit = match &fa {
                 Some(a) => procs.iter().any(|p| p == a),
@@ -227,17 +234,17 @@ impl Picker {
             let Some(v) = self.read(&file) else { continue };
             let at = at_of(&v);
             if best.as_ref().is_none_or(|b| at >= b.0) { // 同じ時刻なら、新しい形の口（あとに並ぶ）
-                best = Some((at, v, id));
+                best = Some((at, v));
             }
         }
-        let (at, v, id) = best?;
+        let (at, v) = best?;
         let fresh = at.is_some_and(|t| (Local::now().fixed_offset() - t).num_seconds() <= STALE_SECS);
         let w = work_of(&v);
         if let Some(w) = &w {
             self.remember_last(w);
         }
         let vertical = v.get("vertical").and_then(Value::as_bool);
-        Some((fresh, w, at, vertical, if id == INTEGRATION_APP { "統合" } else { "連携" }))
+        Some((fresh, w, at, vertical, "連携"))
     }
 
     /// `link-check <アプリID>`：その口のファイルが読めたか（アプリの作り手の確かめ用。作品の番号・題・時刻だけを出し、本文は出さない）
@@ -264,7 +271,7 @@ impl Picker {
         let ctx = self.read(&ctx_file).map(|v| {
             let at = at_of(&v);
             let fresh = at.is_some_and(|t| (Local::now().fixed_offset() - t).num_seconds() <= STALE_SECS);
-            json!({"workUid": str_of(&v, "workUid"), "title": str_of(&v, "title"), "at": v.get("at"), "fresh": fresh, "vertical": v.get("vertical")})
+            json!({"id": uid_of(&v), "title": str_of(&v, "title"), "at": v.get("at"), "fresh": fresh, "vertical": v.get("vertical")})
         });
         if ctx.is_none() {
             problems.push(format!("{ctx_file} が無いか、v が 1 でない"));
@@ -307,31 +314,39 @@ impl Picker {
         if self.last.as_ref() != Some(w) {
             self.last = Some(w.clone());
             let v = json!({"v": 1, "workUid": w.uid, "title": w.title, "workDir": w.dir, "dictionary": w.dict, "dictionaryHash": w.hash});
-            let _ = write_atomic(&state_dir().join("last-integration-work.json"), &v.to_string());
+            let _ = write_atomic(&state_dir().join(LAST_WORK), &v.to_string());
         }
     }
     /// 最後の作品はファイルから読む（変わったときだけ読み直す。試しのあとで控えから戻したときも、戻した作品になる）
     fn load_last(&mut self) {
         self.last_loaded = true;
-        self.last = self.read("last-integration-work.json").as_ref().and_then(work_of);
+        // 前の名前は、新しい名前のファイルがまだ無いあいだだけ読む
+        self.last = self.read(LAST_WORK).or_else(|| self.read("last-integration-work.json")).as_ref().and_then(work_of);
     }
 
     /// 作品の一覧から、番号か名前（題・フォルダーの名前）で引く
     pub fn find_work(&mut self, uid: Option<&str>, name: Option<&str>) -> Option<WorkRef> {
-        // 統合の前の形の一覧を先に、つぎに名乗ったアプリの口の works.json（アプリ連動の口の案 2.1）
-        let mut files = vec!["integration-works.json".to_string()];
-        files.extend(self.links().into_iter().skip(1).map(|(id, _, _)| format!("{LINK_DIR}/{id}/works.json")));
+        self.works().into_iter().find(|w| {
+            uid.is_some_and(|u| w.uid == u)
+                || name.is_some_and(|n| w.title == n || w.dir.as_ref().and_then(|d| d.file_name()).is_some_and(|f| f.to_string_lossy() == n))
+        })
+    }
+
+    /// 名乗ったアプリの作品の一覧（`連携\\<アプリID>\\works.json`）を全部並べる。統合の前の形の一覧（`integration-works.json`）は、
+    /// 同じ番号の作品が新しい方に無いときだけ足す（疎結合。案 6章の1）
+    pub fn works(&mut self) -> Vec<WorkRef> {
+        let mut files: Vec<String> = self.links().into_iter().skip(1).map(|(id, _, _)| format!("{LINK_DIR}/{id}/works.json")).collect();
+        files.push("integration-works.json".to_string());
+        let mut out: Vec<WorkRef> = vec![];
         for f in files {
             let Some(v) = self.read(&f) else { continue };
-            let found = v.get("works").and_then(Value::as_array).into_iter().flatten().filter_map(work_of).find(|w| {
-                uid.is_some_and(|u| w.uid == u)
-                    || name.is_some_and(|n| w.title == n || w.dir.as_ref().and_then(|d| d.file_name()).is_some_and(|f| f.to_string_lossy() == n))
-            });
-            if found.is_some() {
-                return found;
+            for w in v.get("works").and_then(Value::as_array).into_iter().flatten().filter_map(work_of) {
+                if !out.iter().any(|o| o.uid == w.uid) {
+                    out.push(w);
+                }
             }
         }
-        None
+        out
     }
 
     /// 窓の題名（そろえた形）に名前（題・フォルダーの名前）が入っている作品。いくつも入っていれば、長い名前のもの。名前は2字から
@@ -339,18 +354,13 @@ impl Picker {
         if folded_title.is_empty() {
             return None;
         }
-        let mut files = vec!["integration-works.json".to_string()];
-        files.extend(self.links().into_iter().skip(1).map(|(id, _, _)| format!("{LINK_DIR}/{id}/works.json")));
         let mut best: Option<(usize, WorkRef)> = None;
-        for f in files {
-            let Some(v) = self.read(&f) else { continue };
-            for w in v.get("works").and_then(Value::as_array).into_iter().flatten().filter_map(work_of) {
-                let names = [Some(w.title.clone()), w.dir.as_ref().and_then(|d| d.file_name()).map(|f| f.to_string_lossy().to_string())];
-                for n in names.into_iter().flatten().map(|n| fold(&n)) {
-                    let len = n.chars().count();
-                    if len >= 2 && folded_title.contains(&n) && best.as_ref().is_none_or(|b| len > b.0) {
-                        best = Some((len, w.clone()));
-                    }
+        for w in self.works() {
+            let names = [Some(w.title.clone()), w.dir.as_ref().and_then(|d| d.file_name()).map(|f| f.to_string_lossy().to_string())];
+            for n in names.into_iter().flatten().map(|n| fold(&n)) {
+                let len = n.chars().count();
+                if len >= 2 && folded_title.contains(&n) && best.as_ref().is_none_or(|b| len > b.0) {
+                    best = Some((len, w.clone()));
                 }
             }
         }
@@ -408,7 +418,7 @@ impl Picker {
             }
         }
         let fresh_work = notice.as_ref().filter(|n| n.0).and_then(|n| n.1.clone());
-        let why = notice.as_ref().map_or("統合", |n| n.4);
+        let why = notice.as_ref().map_or("連携", |n| n.4);
         let last = self.last.clone();
         // 前の形の頼み（殻がアプリを知らせない）：統合の知らせ、無ければいまの作品の選び方のまま
         let Some(app) = app.filter(|a| !a.is_empty()) else {
@@ -560,7 +570,7 @@ mod tests {
         assert_eq!(e.vertical, Some(true));
         let c = p.decide(Some("Code.exe"), None, "", "");
         assert_eq!(c.work.as_ref().map(|w| w.uid.as_str()), Some("u1"), "VS Code は前の形の統合の知らせのまま");
-        assert_eq!((c.why, c.vertical), ("統合", Some(false)));
+        assert_eq!((c.why, c.vertical), ("連携", Some(false)));
         let n = p.decide(Some("notepad.exe"), None, "", "");
         assert_ne!(n.work.as_ref().map(|w| w.uid.as_str()), Some("e1"), "ほかのアプリでは使わない");
         assert_eq!(n.vertical, None);
@@ -592,6 +602,32 @@ mod tests {
         assert_eq!(p.link_report("Bad ID")["ok"], json!(false));
         assert_eq!(p.link_report("novel-ai-assistant")["ok"], json!(true), "統合の前の形の知らせも確かめられる");
         assert!(valid_app_id("novel-ai-assistant") && valid_app_id("com.example.editor") && !valid_app_id("ab") && !valid_app_id("Bad ID") && !valid_app_id("..x"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 疎結合（案 6章）：統合の名前を1つも使わないアプリだけで、作品の一覧・いまの作品・最後の作品が動く。両方あれば新しい方が勝つ
+    #[test]
+    fn an_app_with_plain_field_names_works_alone_and_wins_over_the_old_list() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("rittoku-test-plain-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let d = dir.join(LINK_DIR).join("com.example.editor");
+        fs::create_dir_all(&d).unwrap();
+        std::env::set_var("NOVEL_IME_STATE", dir.join("state.json"));
+        let now = Local::now().to_rfc3339();
+        fs::write(d.join("app.json"), json!({"v": 1, "appId": "com.example.editor", "processes": ["Editor.exe"], "at": now}).to_string()).unwrap();
+        fs::write(d.join("context.json"), json!({"v": 1, "id": "e1", "title": "書類", "folder": "C:/d/書類", "at": now}).to_string()).unwrap();
+        fs::write(d.join("works.json"), json!({"v": 1, "works": [{"id": "e1", "title": "書類"}, {"id": "e2", "workUid": "前", "title": "二つ目"}]}).to_string()).unwrap();
+        let mut p = Picker::default();
+        let k = p.decide(Some("Editor.exe"), None, "", "");
+        assert_eq!((k.why, k.work.as_ref().map(|w| (w.uid.as_str(), w.dir.clone()))), ("連携", Some(("e1", Some(PathBuf::from("C:/d/書類"))))));
+        assert!(dir.join(LAST_WORK).is_file() && !dir.join("last-integration-work.json").exists());
+        assert_eq!(p.works().iter().map(|w| w.uid.as_str()).collect::<Vec<_>>(), ["e1", "e2"], "id があれば workUid より先");
+        // 前の形の一覧は、新しい方に無い作品だけを足す
+        fs::write(dir.join("integration-works.json"), json!({"v": 1, "works": [{"workUid": "e1", "title": "前の題"}, {"workUid": "o1", "title": "前だけ"}]}).to_string()).unwrap();
+        let mut p = Picker::default();
+        assert_eq!(p.works().iter().map(|w| w.title.as_str()).collect::<Vec<_>>(), ["書類", "二つ目", "前だけ"]);
+        std::env::remove_var("NOVEL_IME_STATE");
         let _ = fs::remove_dir_all(&dir);
     }
 

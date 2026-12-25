@@ -77,3 +77,20 @@ pub fn writing_direction_with(app: Option<bool>, r: Rect, chars: usize) -> Optio
         writing_direction_of(r, chars)
     }
 }
+
+/// rittoku：1字ぶんの形、またはカーソルの形（`w`・`h`）から書く向き。括弧の対の矢印に使う。
+/// Chromium は、1字では横書きは縦に長い形（19×35）、縦書きは横に長い形（35×16）を返す（〜12 の窓の記録。
+/// 縦書きの原稿エディターは、アプリの答えは横書き）。カーソルは、横書きでは幅0・行の高さ、縦書きのふつうの欄では幅0・高さ1〜2 で、
+/// 縦書きは決まらない（Chromium のソースから。窓ではまだ）。真四角に近いときと小さすぎるときは決めない
+pub fn direction_of_one(w: i32, h: i32) -> Option<bool> {
+    let (w, h) = (w.max(0) as i64, h.max(0) as i64);
+    if w.max(h) < 8 {
+        None
+    } else if w * 5 >= h * 6 {
+        Some(true)
+    } else if h * 5 >= w * 6 {
+        Some(false)
+    } else {
+        None
+    }
+}

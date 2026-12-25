@@ -379,6 +379,31 @@ fn lookahead_shows_while_typing_only_when_the_setting_says_so() {
     }
 }
 
+/// 欄が替わったら（打ちかけは残っていても）、待っていた先読みはあとから出ず、見えない先読みに Tab を取られない
+#[test]
+fn a_lookahead_held_or_shown_goes_when_the_field_changes() {
+    for held in [true, false] {
+        let (mut bridge, mock) = bridge_with_mock();
+        let saki = MockSaki::default();
+        saki.typing.set(true);
+        bridge.set_sakiyomi(Some(Box::new(saki.clone())));
+        type_str(&mut bridge, "kasano");
+        mock.set_result("かさの", &["傘の"]);
+        bridge.apply_async_result();
+        bridge.saki.as_mut().expect("先読みの時").until = Instant::now();
+        bridge.tick();
+        let id = saki.asked.borrow()[0].0;
+        *saki.next.borrow_mut() = Some(crate::sakiyomi::SakiAnswer { req_id: id, lines: vec!["傘の下で待った。".into()] });
+        bridge.saki_show_at = Some(Instant::now() + if held { Duration::from_secs(5) } else { Duration::ZERO });
+        assert_eq!(lookahead(&bridge.apply_async_result()).is_some(), !held);
+        bridge.forget_context();
+        bridge.forget_saki();
+        bridge.saki_show_at = bridge.saki_show_at.map(|_| Instant::now());
+        assert_eq!(lookahead(&bridge.tick()), None);
+        assert!(bridge.lookahead_key(&KeyKind::Tab).is_err(), "見えない先読みは Tab を取らない");
+    }
+}
+
 fn lookahead(actions: &[Action]) -> Option<Vec<String>> {
     actions.iter().find_map(|a| match a {
         Action::ShowLookahead { lines, .. } => Some(lines.0.clone()),
@@ -1427,3 +1452,169 @@ fn a_commit_by_the_next_key_is_told_as_any_commit() {
     assert_eq!(t[0].0, "カサノ");
 }
 
+/// 本物の重みの英日混在のブリッジ（英単語かどうかは、試しの小さい重みでは分からない）
+fn real_mixed_bridge() -> EngineBridge {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/mixed");
+    let model = std::sync::Arc::new(crate::mixed::MixedModel::load(&dir).unwrap());
+    let (mut bridge, _mock) = bridge_with_mock();
+    bridge.set_mixed(Some(model), &crate::config::default_symbol_map(), crate::mixed::Casing::default());
+    bridge
+}
+
+/// z のあとの「.」で「……」、「-」で「――」（作者が操作手順を減らす案から選んだ）
+#[test]
+fn z_and_a_symbol_type_an_ellipsis_or_a_dash() {
+    for mixed in [false, true] {
+        let entered = |typed: &str| {
+            let mut bridge = if mixed { real_mixed_bridge() } else { bridge_with_mock().0 };
+            type_str(&mut bridge, typed);
+            commits(&bridge.handle_enter().actions).concat()
+        };
+        for (typed, want) in [
+            ("z.", "……"),
+            ("z-", "――"),
+            ("karez.", "かれ……"),
+            ("karez-", "かれ――"),
+            ("honz.", "ほん……"),
+            ("honnz-", "ほん――"),
+            ("z.z.", "…………"),
+            ("z-soudesu", "――そうです"),
+            ("soudesu.z.", "そうです。……"),
+            // 言いよどみ（oz・kaz・demo と同じ綴り）
+            ("oz.", "お……"),
+            ("kaz.", "か……"),
+            ("arez.", "あれ……"),
+            ("sorez-", "それ――"),
+            ("bakanaz.", "ばかな……"),
+        ] {
+            assert_eq!(entered(typed), want, "{typed}（混在 {mixed}）");
+        }
+        // z で始まるふつうの打ち方と、矢印は替えない
+        for (typed, want) in [
+            ("za", "ざ"),
+            ("kazu", "かず"),
+            ("zya", "じゃ"),
+            ("ze-", "ぜー"),
+            ("kaze-", "かぜー"),
+            ("kaze.", "かぜ。"),
+            ("za-za-", "ざーざー"),
+            ("zhzjzkzl", "←↓↑→"),
+            ("zzl", "っ→"),
+        ] {
+            assert_eq!(entered(typed), want, "{typed}（混在 {mixed}）");
+        }
+    }
+}
+
+/// 英日混在：英単語のあとの日本語でも効く
+#[test]
+fn an_ellipsis_comes_after_japanese_that_follows_english() {
+    let mut bridge = real_mixed_bridge();
+    type_str(&mut bridge, "Googledez.");
+    assert_eq!(commits(&bridge.handle_enter().actions).concat(), "Googleで……");
+}
+
+/// 英単語の終わりの z では替えない（英日混在）
+#[test]
+fn an_english_word_ending_in_z_keeps_its_symbol() {
+    for word in ["quiz", "jazz", "blitz", "waltz", "topaz", "buzz", "pizzazz", "Fritz", "Leibniz", "korewaquiz", "GHz"] {
+        for sym in ['.', '-'] {
+            let mut bridge = real_mixed_bridge();
+            type_str(&mut bridge, word);
+            bridge.handle_char(sym);
+            let got = commits(&bridge.handle_enter().actions).concat();
+            assert!(!got.contains(['…', '―']), "{word}{sym} → {got}");
+        }
+    }
+}
+
+/// 英数のモード・z を消したあと・カーソルを動かしたあとは、今までどおり
+#[test]
+fn only_a_z_being_typed_makes_the_symbol() {
+    let (mut bridge, _mock) = bridge_with_mock();
+    type_str(&mut bridge, "karez");
+    bridge.handle_backspace();
+    bridge.handle_punctuation("。");
+    assert_eq!(commits(&bridge.handle_enter().actions), vec!["かれ。"]);
+    // カーソルが z の前にある
+    type_str(&mut bridge, "karez");
+    bridge.handle_move_cursor(-1);
+    bridge.handle_punctuation("。");
+    assert!(!commits(&bridge.handle_enter().actions).concat().contains('…'));
+    // Backspace は1字ずつ消す
+    type_str(&mut bridge, "karez.");
+    bridge.handle_backspace();
+    assert_eq!(commits(&bridge.handle_enter().actions), vec!["かれ…"]);
+}
+
+/// 「…」は3字の「...」に直さずにエンジンへ送る。ほかの記号は元と同じ NFKC
+#[test]
+fn an_ellipsis_goes_to_the_engine_as_typed() {
+    use crate::postprocess::engine_nfkc;
+    assert_eq!(engine_nfkc("それは……ほんとう！（％）"), "それは……ほんとう!(%)");
+    assert_eq!(engine_nfkc("…"), "…");
+    assert_eq!(engine_nfkc("ｶﾞ１"), "ガ1");
+}
+
+/// 作者「「を入力してenterを押したら、カッコが閉じられて改行されました」：縦書きの原稿エディターは、アプリの答えが
+/// 横書きなので、確定のあとに ←（縦書きでは次の行。文書の末尾では統合が改行を足す）を送っていた。
+/// 改行の Enter がアプリへ流れると向きの知らせは消え（forget_context）、「 の1字ではエンジンの答えも来ないので、前の知らせで決める
+#[test]
+fn the_pair_arrows_follow_the_engines_word_after_a_line_break() {
+    let (mut bridge, mock) = bridge_with_mock();
+    let answer = |bridge: &mut EngineBridge, mock: &MockClient, told: Option<bool>| {
+        type_str(bridge, "kinou");
+        let (req_id, _, reading) = mock.state.dispatched.borrow().last().cloned().unwrap();
+        *mock.state.next.borrow_mut() =
+            Some(EngineResult { req_id, reading, candidates: vec!["昨日".into()], vertical: told, ..Default::default() });
+        bridge.apply_async_result();
+        bridge.handle_enter();
+        bridge.forget_context(); // 改行の Enter がアプリへ
+    };
+    let open = |bridge: &mut EngineBridge| {
+        bridge.handle_punctuation("「");
+        assert!(bridge.is_active());
+        bridge.handle_enter();
+        assert!(!bridge.is_active());
+    };
+    // 知らせがまだ無ければ、アプリの答え
+    for app in [None, Some(false), Some(true)] {
+        assert_eq!(bridge.arrow_vertical(app, None), app);
+    }
+    answer(&mut bridge, &mock, Some(true));
+    open(&mut bridge);
+    assert_eq!(bridge.arrow_vertical(Some(false), None), Some(true), "縦書きと知らされた。アプリの答えは横書き");
+    assert_eq!(bridge.arrow_vertical(None, None), Some(true));
+    // 縦書きの原稿を前に出したまま、横書きの欄（チャットの入力欄など）で打つ：欄の形を先に使う
+    assert_eq!(bridge.arrow_vertical(Some(false), Some(false)), Some(false));
+    // 横書きに替えた・知らせが無くなった
+    answer(&mut bridge, &mock, Some(false));
+    open(&mut bridge);
+    assert_eq!(bridge.arrow_vertical(Some(false), None), Some(false));
+    assert_eq!(bridge.arrow_vertical(Some(true), None), Some(true), "アプリが縦書きと答えたら縦書き");
+    // 前の横書きの知らせが残ったまま、縦書きの原稿へ移った
+    assert_eq!(bridge.arrow_vertical(Some(false), Some(true)), Some(true));
+    answer(&mut bridge, &mock, Some(true));
+    answer(&mut bridge, &mock, None);
+    open(&mut bridge);
+    assert_eq!(bridge.arrow_vertical(Some(false), None), Some(false), "知らせが無くなれば、アプリの答え");
+}
+
+/// 縦書きの欄ではカーソルの形が幅0で返り、向きが決まらない（2回目のレビュー）。起動してすぐ「→ Enter → 」 の手前で Enter でも、
+/// 「 の確定で測れた字の形で決める
+#[test]
+fn stepping_out_uses_the_last_vertical_pair_shape() {
+    let (mut bridge, _mock) = bridge_with_mock();
+    assert_eq!(bridge.step_out_vertical(Some(false), None), Some(false), "何も分からなければアプリの答え");
+    bridge.note_pair_shape(Some(true));
+    bridge.forget_context();
+    assert_eq!(bridge.step_out_vertical(Some(false), None), Some(true));
+    bridge.note_pair_shape(None);
+    assert_eq!(bridge.step_out_vertical(Some(false), None), Some(true), "測れなかった回では消さない");
+    // 横書きの欄へ移った：カーソルの形（行の高さ）で決まる
+    assert_eq!(bridge.step_out_vertical(Some(false), Some(false)), Some(false));
+    // 横だった覚えは、エンジンの知らせより先に使わない
+    bridge.note_pair_shape(Some(false));
+    bridge.ctx.last_told_vertical = Some(true);
+    assert_eq!(bridge.step_out_vertical(Some(false), None), Some(true));
+}

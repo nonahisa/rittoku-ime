@@ -3071,6 +3071,7 @@ fn the_analysis_reads_the_conversion_after_the_context_as_typed() {
             text: "館では".into(),
             context: "仏像".into(),
             reading: Some("かんでは".into()),
+            reconvert: false,
         }));
 }
 
@@ -3208,7 +3209,7 @@ fn the_lexicon_scores_the_candidates_and_drops_the_near_misses() {
     answer_scored(
         &mock,
         &["続頭", "続当", "続投", "続騰"],
-        &[-0.5, -0.6, -1.0, -1.5],
+        &[-0.5, -5.6, -1.0, -1.5],
     );
     bridge.apply_async_result();
     let (list, _) = shown(&bridge.handle_space().actions).unwrap();
@@ -3219,6 +3220,25 @@ fn the_lexicon_scores_the_candidates_and_drops_the_near_misses() {
     assert_eq!(list[1], "続投");
     assert!(!list.contains(&"続当".to_string()), "{list:?}");
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn what_the_model_scores_near_its_first_stays_whatever_the_lexicon_costs_it() {
+    let table = "百\tひゃく\t9.0\tnoun\n回\tかい\t8.0\tsuff\n百回\tひゃっかい\t10.0\tnoun\n";
+    let lexicon = crate::lexicon::Lexicon::from_table(table);
+    let listed = |score: f32| {
+        let mut r = EngineResult {
+            reading: "ひゃっかい".into(),
+            candidates: v(&["百回", "100回"]),
+            scores: vec![-0.1, score],
+            ..EngineResult::default()
+        };
+        super::order_candidates(Some(&lexicon), &mut r);
+        r.candidates.contains(&"100回".to_string())
+    };
+    // 100回 costs far over MARGIN: the lexicon reads no digits as ひゃっ
+    assert!(listed(-0.1) && listed(-2.0));
+    assert!(!listed(-2.2) && !listed(-6.0));
 }
 
 #[test]
@@ -3239,7 +3259,7 @@ fn a_live_preview_goes_without_the_lexicons_costs_until_the_idle_makes_the_list(
     answer_scored(
         &mock,
         &["続頭", "続当", "続投", "続騰"],
-        &[-0.5, -0.6, -2.1, -2.5],
+        &[-0.5, -5.6, -2.1, -2.5],
     );
     let actions = bridge.apply_async_result();
     // the preview: the engine's first, which the lexicon's order keeps first
@@ -4645,7 +4665,7 @@ fn a_list_leaves_out_what_takes_more_words_than_the_models_first() {
         (
             "asahayaito",
             &["朝早いと", "朝は灸", "朝速いと"][..],
-            &[-0.1, -2.0, -3.0][..],
+            &[-0.1, -7.0, -6.0][..],
             &["朝早いと", "朝速いと"][..],
             &["朝は灸"][..],
         ),
@@ -5255,4 +5275,144 @@ fn a_conversion_of_one_word_lists_the_lexicons_compounds_of_its_homophones() {
         }
     }
     let _ = std::fs::remove_file(&path);
+}
+
+fn raw_ascii_bridge() -> EngineBridge {
+    let cfg = crate::config::FrontendCfg {
+        auto_ascii: false,
+        ..Default::default()
+    };
+    EngineBridge::with_frontend(None, &cfg)
+}
+
+fn preedit_action(text: &str) -> Action {
+    Action::UpdatePreedit {
+        text: text.to_string(),
+    }
+}
+
+fn commit(text: &str) -> Action {
+    Action::Commit {
+        text: text.to_string(),
+    }
+}
+
+#[test]
+fn with_auto_ascii_off_shift_starts_a_raw_word_that_enter_commits() {
+    let mut bridge = raw_ascii_bridge();
+    assert_eq!(
+        bridge.handle_shifted_alpha('G').actions,
+        [preedit_action("G")]
+    );
+    for (c, text) in [('i', "Gi"), ('t', "Git"), ('-', "Git-"), ('2', "Git-2")] {
+        assert_eq!(bridge.handle_char(c).actions, [preedit_action(text)]);
+    }
+    assert_eq!(
+        bridge.handle_shifted_alpha('H').actions,
+        [preedit_action("Git-2H")]
+    );
+    assert_eq!(bridge.handle_backspace().actions, [preedit_action("Git-2")]);
+    let tab = bridge.handle_tab(false);
+    assert!(tab.consumed && tab.actions.is_empty());
+    assert!(!bridge.handle_shifted_alpha('1').consumed);
+    assert_eq!(bridge.handle_enter().actions, [commit("Git-2")]);
+    assert!(matches!(bridge.phase, Phase::Empty));
+    assert!(bridge.context().ends_with("Git-2"), "{}", bridge.context());
+}
+
+#[test]
+fn with_auto_ascii_off_backspace_and_escape_end_a_raw_word() {
+    let mut bridge = raw_ascii_bridge();
+    bridge.handle_shifted_alpha('A');
+    assert_eq!(bridge.handle_backspace().actions, [Action::EndComposition]);
+    assert!(matches!(bridge.phase, Phase::Empty));
+    assert!(!bridge.handle_backspace().consumed);
+    bridge.handle_shifted_alpha('A');
+    bridge.handle_char('b');
+    assert_eq!(bridge.handle_escape().actions, [Action::EndComposition]);
+    assert!(matches!(bridge.phase, Phase::Empty));
+    assert!(!bridge.handle_escape().consumed);
+}
+
+#[test]
+fn with_auto_ascii_off_shift_commits_the_kana_typed_first() {
+    let mut bridge = raw_ascii_bridge();
+    type_str(&mut bridge, "neko");
+    let out = bridge.handle_shifted_alpha('C');
+    assert_eq!(out.actions, [commit("ねこ"), preedit_action("C")]);
+    assert_eq!(bridge.handle_enter().actions, [commit("C")]);
+}
+
+#[test]
+fn f6_on_a_raw_word_reads_its_letters_as_romaji() {
+    let mut bridge = raw_ascii_bridge();
+    bridge.handle_shifted_alpha('N');
+    type_str(&mut bridge, "eko");
+    let out = bridge.handle_convert_to(Form::Hiragana);
+    assert!(out.consumed);
+    assert_eq!(
+        out.actions.iter().rev().find_map(|a| match a {
+            Action::UpdatePreedit { text } => Some(text.as_str()),
+            _ => None,
+        }),
+        Some("ねこ"),
+        "{:?}",
+        out.actions
+    );
+    assert_eq!(
+        bridge.handle_enter().actions,
+        [commit("ねこ"), Action::HideCandidates]
+    );
+}
+
+#[test]
+fn editing_keys_with_nothing_composed_go_to_the_app() {
+    let (mut bridge, _mock) = bridge_with_mock();
+    assert!(!bridge.handle_delete().consumed);
+    assert!(!bridge.handle_home_end(true).consumed);
+    assert!(!bridge.handle_home_end(false).consumed);
+    let mut raw = raw_ascii_bridge();
+    raw.handle_shifted_alpha('A');
+    let out = raw.handle_delete();
+    assert!(out.consumed && out.actions.is_empty());
+    let out = raw.handle_home_end(true);
+    assert!(out.consumed && out.actions.is_empty());
+    assert_eq!(raw.handle_enter().actions, [commit("A")]);
+}
+
+#[test]
+fn punctuation_after_a_raw_english_word_goes_on_with_it() {
+    let mut bridge = raw_ascii_bridge();
+    bridge.handle_shifted_alpha('H');
+    type_str(&mut bridge, "ello");
+    assert_eq!(
+        bridge.handle_punctuation("、").actions,
+        [preedit_action("Hello,")]
+    );
+    assert_eq!(bridge.handle_enter().actions, [commit("Hello,")]);
+}
+
+#[test]
+fn other_punctuation_commits_a_raw_word_and_starts_a_composition() {
+    let mut bridge = raw_ascii_bridge();
+    bridge.handle_shifted_alpha('A');
+    bridge.handle_char('b');
+    let out = bridge.handle_punctuation("「");
+    assert_eq!(out.actions, [commit("Ab"), preedit_action("「")]);
+    assert!(matches!(bridge.phase, Phase::Composing { .. }));
+}
+
+#[test]
+fn a_comma_after_english_text_is_one_and_sentence_case_off_keeps_the_japanese() {
+    let (mut bridge, _mock) = bridge_with_mock();
+    // rittoku: 確定した英文のあとの句読点を英字にするのは、設定が入のときだけ（既定は切）
+    bridge.english_punctuation = true;
+    bridge.set_app_context(Some("Hello world"));
+    assert_eq!(bridge.handle_punctuation("、").actions, [commit(",")]);
+    bridge.cfg.sentence_case = false;
+    bridge.set_app_context(Some("Hello world"));
+    assert_eq!(
+        bridge.handle_punctuation("。").actions,
+        [preedit_action("。")]
+    );
 }

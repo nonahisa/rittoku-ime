@@ -31,6 +31,15 @@ fn nfkc(c: char) -> String {
     c.to_string().nfkc().collect()
 }
 
+/// rittoku: エンジンへ送る読みの形。元と同じ NFKC で、「…」だけは「...」に直さない（3字に増えると、返ってきた候補を打った字に
+/// 戻せず、「それは……ほんとう」の漢字の候補が落ちていた。エンジンは「…」をそのまま返せる）
+pub(crate) fn engine_nfkc(s: &str) -> String {
+    s.split('…')
+        .map(|p| p.nfkc().collect::<String>())
+        .collect::<Vec<_>>()
+        .join("…")
+}
+
 fn is_open(c: char) -> bool {
     matches!(c, '(' | '（')
 }

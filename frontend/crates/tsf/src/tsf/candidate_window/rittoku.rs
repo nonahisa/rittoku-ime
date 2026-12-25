@@ -43,6 +43,12 @@ impl CandidateWindow {
         }
     }
 
+    /// 窓を作らない形（試しで、画面に出さずに出し入れの数え方だけを見る）
+    #[cfg(test)]
+    pub(crate) fn without_window() -> Self {
+        Self { hwnd: HWND::default(), anchor: None }
+    }
+
     /// 六徳 IME：一覧の無い、先読みの行だけの小窓を出す（打っている間、候補の窓が無いとき。
     /// 先読みの設定の「打っている間も出す」が入のときだけ呼ばれる）
     pub fn show_lookahead_alone(&mut self, lines: &[String], selected: Option<usize>) {

@@ -20,9 +20,21 @@ use std::time::Instant;
 /// 中継が起こした親の stderr はどこにも出ないので、eprintln でなくこれを使う
 pub fn note(msg: &str) {
     #[cfg(windows)]
-    setsuna_pipe::server::say(msg);
+    // 記録を開くのは、受け口を包み直した pipe_guard の側（元の say に書くと、開いていない記録へ行って消える。見つけた）
+    crate::pipe_guard::say(msg);
     #[cfg(not(windows))]
     eprintln!("[novel-ime-core] {msg}");
+}
+
+/// 同じ知らせは1度だけ記録に書く（メモリーに置けないファイルが2つあると、元の守りは直前の1つしか覚えないので、5秒ごとに2行ずつ増え続けた）
+#[cfg(windows)]
+fn say_once(msg: String) {
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&msg) && said.len() < 64 {
+        crate::pipe_guard::say(&msg);
+        said.push(msg);
+    }
 }
 
 /// 試しで固まる読み（NOVEL_IME_TEST_HANG。ふだんは無い）
@@ -75,6 +87,9 @@ pub struct Args {
     pub hub: bool,
     /// 殻が付けた変換の設定（--manifest・--pipe・--log などを除いた残り、付いた順）。親の名前と、親を起こす引数に使う
     pub raw_flags: Vec<String>,
+    /// アプリが1打ごとに読むファイル（読み辞書・英日混在の表）。親がメモリーに置いたままにする（元の 030ad8d の `--resident`、くり返せる）。
+    /// 答えは替わらないので `raw_flags`（親の名前の元）には入れない：教えられないアプリ（AppContainer）も同じ親を見つける
+    pub resident: Vec<PathBuf>,
 }
 
 fn flag_bool(v: Option<&str>) -> bool {
@@ -91,7 +106,7 @@ impl Args {
                 None => (rest[i].clone(), None),
             };
             // 値を取る引数：--x=v か --x v
-            let takes = ["--manifest", "--analyzer", "--ort-dylib", "--pipe", "--log", "--exit-after-secs", "--corrector", "--corrector-threshold"].contains(&k.as_str());
+            let takes = ["--manifest", "--analyzer", "--ort-dylib", "--pipe", "--log", "--exit-after-secs", "--corrector", "--corrector-threshold", "--resident"].contains(&k.as_str());
             let val = if takes && inline.is_none() {
                 i += 1;
                 rest.get(i).cloned()
@@ -99,7 +114,7 @@ impl Args {
                 inline.clone()
             };
             let v = val.as_deref();
-            if !["--manifest", "--pipe", "--log", "--exit-after-secs", "--hub"].contains(&k.as_str()) {
+            if !["--manifest", "--pipe", "--log", "--exit-after-secs", "--hub", "--resident"].contains(&k.as_str()) {
                 match (&inline, takes) {
                     (None, true) => {
                         a.raw_flags.push(k.clone());
@@ -110,6 +125,7 @@ impl Args {
             }
             match k.as_str() {
                 "--hub" => a.hub = true,
+                "--resident" => a.resident.extend(v.filter(|x| !x.is_empty()).map(PathBuf::from)),
                 "--manifest" => a.manifest = v.map(PathBuf::from),
                 "--analyzer" => a.analyzer = v.map(PathBuf::from),
                 "--corrector" => a.corrector = v.filter(|x| !x.is_empty()).map(PathBuf::from),
@@ -288,6 +304,10 @@ enum AnalyzeItem {
         context: String,
         #[serde(default)]
         reading: Option<String>,
+        /// 再変換の読みを頼む（フロントエンドの再変換だけが付ける）：覚えた確定・ルビ・登録した語・作品辞書から読みを引けたら、
+        /// 字を丸ごと1語にして返す。引けなければ、ふつうの解析
+        #[serde(default)]
+        reconvert: bool,
     },
 }
 
@@ -329,6 +349,9 @@ struct Request {
     /// 殻が、手が止まったあとに送る zenz での並べ直し
     #[serde(default)]
     reorder: bool,
+    /// 設定で「日付・時刻の変換候補」を切ってある（前のフロントエンドは付けない）
+    #[serde(default)]
+    no_dates: bool,
     /// 確定の知らせ（アプリ連動の口の段2。`{"commit":{"text","reading","app","private"}}`）。答えは `{"id":N,"ok":true}` だけ
     #[serde(default)]
     notice: Option<Value>,
@@ -370,6 +393,9 @@ impl Engine {
     fn notice(&mut self, id: u64, n: &Value, trial: bool, t0: Instant) -> String {
         let app = n.get("commit").or_else(|| n.get("retract")).and_then(|c| c.get("app")).and_then(Value::as_str).unwrap_or("");
         let mut sent = 0;
+        if !trial {
+            self.core.heard(n);
+        }
         // 本物の IME で打つ試しと、試しの作品の字は送らない
         if let (Some(links), false) = (self.links.clone(), trial || crate::record::is_test_work(&self.core.last_work)) {
             if let Some(o) = crate::link::outgoing(n, &chrono::Local::now().fixed_offset().to_rfc3339()) {
@@ -399,16 +425,21 @@ impl Engine {
             Err(e) => return json!({"id": 0, "candidates": [], "candidate_scores": [], "engine_ms": 0.0, "error": format!("invalid request json: {e}")}).to_string(),
         };
         if let Some(texts) = &req.analyze {
-            let a: Vec<_> = texts
-                .iter()
-                .map(|q| match q {
+            let mut a: Vec<Value> = vec![];
+            for q in texts {
+                let tokens = match q {
                     AnalyzeItem::Text(t) => self.core.base.tokens(t),
-                    AnalyzeItem::In { text, context, reading } => {
+                    AnalyzeItem::In { text, context, reading, reconvert } => {
+                        let known = if *reconvert { self.core.reconversion_reading(text, req.app.as_deref(), req.title.as_deref()) } else { None };
+                        if let Some(r) = known {
+                            a.push(json!([{"surface": text, "start": 0, "end": crate::text::clen(text), "reading": r}]));
+                            continue;
+                        }
                         self.core.base.tokens_in(tail(context, ANALYZE_CONTEXT_CHARS), text, reading.as_deref())
                     }
-                })
-                .map(Option::unwrap_or_default)
-                .collect();
+                };
+                a.push(json!(tokens.unwrap_or_default()));
+            }
             return json!({"id": req.id, "analyses": a, "engine_ms": ms(t0)}).to_string();
         }
         if let Some(n) = &req.notice {
@@ -452,7 +483,7 @@ impl Engine {
             self.wake_zenz(need);
         }
         let waited = ms(tw);
-        let ans = self.core.engine_answer_full(&reading, &req.context, req.continue_beam, req.app.as_deref(), req.title.as_deref(), crate::convert::Ask { recheck: req.recheck, reorder: req.reorder, trial: req.trial });
+        let ans = self.core.engine_answer_full(&reading, &req.context, req.continue_beam, req.app.as_deref(), req.title.as_deref(), crate::convert::Ask { recheck: req.recheck, reorder: req.reorder, trial: req.trial, no_dates: req.no_dates });
         if let Some(p) = &self.req_log {
             let zenz = if self.core.reused {
                 "前の答え"
@@ -560,6 +591,12 @@ pub fn serve(a: Args) -> Result<()> {
             // モデルを作業メモリから追い出されにくくする（下限の目安 600MB。ノートPCで 29MB まで減って遅くなった）
             let (prio, ws) = crate::winproc::keep_memory(600);
             note(&format!("作業メモリ：優先度をふつうに{}・下限の目安 600MB を{}", if prio { "した" } else { "できなかった" }, if ws { "伝えた" } else { "伝えられなかった" }));
+            // アプリが1打ごとに読むファイルを、親がメモリーに置いたままにする（元の 030ad8d）。作業メモリの下限も、上の目安から固い形に替わる（多くて 512MB・全体の16分の1）
+            if !a.resident.is_empty() {
+                if let Err(e) = setsuna_pipe::resident::keep(a.resident.clone(), say_once) {
+                    note(&format!("メモリーに置いたままにできない：{e}"));
+                }
+            }
             // 親として動くときは、頼みごとの記録を書く（ふだん使いの課題④）
             eng.req_log.get_or_insert_with(paths::req_log);
             Ok((eng, ready))
@@ -602,6 +639,15 @@ mod tests {
         assert!(none.corrector.is_none() && none.corrector_threshold.is_none());
     }
 
+    /// メモリーに置いたままにするファイルは、くり返して受け、親の名前の元（raw_flags）には混ぜない
+    #[test]
+    fn the_files_kept_in_ram_are_read_and_do_not_name_the_parent() {
+        let a = Args::parse(&s(&["--manifest", "m.json", "--resident", "a b.lexicon", "--corrector=c.json", "--resident=t.bin", "--resident", ""]));
+        assert_eq!(a.resident, ["a b.lexicon", "t.bin"].map(std::path::PathBuf::from));
+        assert_eq!(a.raw_flags, s(&["--corrector=c.json"]), "名前は、無いときと同じ");
+        assert!(Args::parse(&s(&["--manifest", "m.json"])).resident.is_empty());
+    }
+
     /// 解析の頼みは、前のフロントエンドの字だけの形と、元の 5117a11 の前の文・読みを添えた形の両方を受ける（混ざっても）
     #[test]
     fn reads_both_shapes_of_an_analysis_request() {
@@ -615,8 +661,8 @@ mod tests {
         assert_eq!(
             r.analyze,
             Some(vec![
-                AnalyzeItem::In { text: "資料を作成".into(), context: "会議の".into(), reading: Some("しりょうをさくせい".into()) },
-                AnalyzeItem::In { text: "絵".into(), context: String::new(), reading: None },
+                AnalyzeItem::In { text: "資料を作成".into(), context: "会議の".into(), reading: Some("しりょうをさくせい".into()), reconvert: false },
+                AnalyzeItem::In { text: "絵".into(), context: String::new(), reading: None, reconvert: false },
                 AnalyzeItem::Text("明日".into()),
             ])
         );

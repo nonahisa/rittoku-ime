@@ -355,6 +355,9 @@ fn main() -> wry::Result<()> {
                 } else if action.starts_with("report_") {
                     let places = report::Places::real(ime_dirs().into_iter().next());
                     report_session.handle(places.as_ref(), action, &message)
+                } else if action == "copy" {
+                    let text = message["text"].as_str().unwrap_or_default();
+                    Some(json!({"type": "copied", "ok": !text.is_empty() && report::clipboard::set(report_session.hwnd, text)}))
                 } else if action == "about_open" {
                     about_open(&message);
                     None
@@ -372,6 +375,7 @@ fn main() -> wry::Result<()> {
                 };
                 if let (Some(reply), Some(why)) = (reply.as_mut(), refused) {
                     reply["status"] = json!(why);
+                    reply["failed"] = json!(true);
                 }
                 reply
             }
@@ -448,6 +452,18 @@ fn read_v1(p: &std::path::Path) -> Option<Value> {
     (v["v"] == 1).then_some(v)
 }
 
+/// あるのに読めない（ほかのプロセスが開いている・壊れている・`ok` でない形）か。読めないまま保存すると、
+/// 画面に出ていない分が消えるので、保存を断る
+fn unreadable(p: &std::path::Path, ok: impl Fn(&Value) -> bool) -> bool {
+    match std::fs::read(p) {
+        Ok(b) => !serde_json::from_slice::<Value>(b.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(&b)).is_ok_and(|v| ok(&v)),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+fn refused(p: &std::path::Path) -> String {
+    format!("前の設定のファイルを読めないので、触らずに止めました: {}", p.display())
+}
+
 /// オリジナルIME：アプリごとに、どの作品の辞書と学習で変換するか。
 /// 読むのは、核が覚えた最近打ったアプリ（typed-apps.json）と、統合が書く作品の一覧（integration-works.json）と、
 /// 決まり（app-dictionaries.json）。書くのは決まりだけ。オリジナルIME の無い機械では面を出さない
@@ -462,7 +478,12 @@ fn works_in(dirs: &[PathBuf], action: &str, message: &Value) -> Value {
     };
     let rules_path = dir.join("app-dictionaries.json");
     let mut status: Option<String> = None;
-    if action == "works_save" {
+    let mut failed = false;
+    let old = newer_file(dirs, "app-dictionaries.json").filter(|p| unreadable(p, |v| v["v"] == 1));
+    if let (Some(p), true) = (&old, action == "works_save") {
+        failed = true;
+        status = Some(refused(p));
+    } else if action == "works_save" {
         let rules: Vec<Value> = message["rules"]
             .as_array()
             .cloned()
@@ -481,7 +502,10 @@ fn works_in(dirs: &[PathBuf], action: &str, message: &Value) -> Value {
         status = Some(
             match std::fs::write(&tmp, body.to_string()).and_then(|_| std::fs::rename(&tmp, &rules_path)) {
                 Ok(()) => "作品の辞書の決まりを保存しました。次に打つときから効きます。".into(),
-                Err(e) => format!("保存できませんでした: {e}"),
+                Err(e) => {
+                    failed = true;
+                    format!("保存できませんでした: {e}")
+                }
             },
         );
     }
@@ -489,13 +513,7 @@ fn works_in(dirs: &[PathBuf], action: &str, message: &Value) -> Value {
         .and_then(|v| v["apps"].as_object().map(|m| m.keys().cloned().collect()))
         .unwrap_or_default();
     apps.sort_by_key(|a| a.to_lowercase());
-    let works: Vec<Value> = newer_file(dirs, "integration-works.json").and_then(|p| read_v1(&p))
-        .and_then(|v| v["works"].as_array().cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|w| w["workUid"].as_str().is_some_and(|u| !u.is_empty()))
-        .map(|w| json!({"workUid": w["workUid"], "title": w["title"]}))
-        .collect();
+    let works = listed_works(dirs);
     let r = newer_file(dirs, "app-dictionaries.json").and_then(|p| read_v1(&p)).unwrap_or(json!({}));
     json!({
         "type": "works",
@@ -505,6 +523,7 @@ fn works_in(dirs: &[PathBuf], action: &str, message: &Value) -> Value {
         "rules": r["rules"].as_array().cloned().unwrap_or_default(),
         "default": r["default"].as_str().unwrap_or("app"),
         "status": status,
+        "failed": failed,
     })
 }
 
@@ -517,15 +536,26 @@ fn valid_app_id(s: &str) -> bool {
         && !s.contains("..")
 }
 
-/// 統合のアプリID（前の形の知らせ `integration-current-work.json` だけでも名乗ったものとして並べる）
-const INTEGRATION_APP: &str = "novel-ai-assistant";
+/// 名乗ったアプリの作品の一覧（`連携\\<アプリID>\\works.json`）を全部並べる。統合の前の形の一覧は、同じ番号の作品が新しい方に無いときだけ足す。
+/// 欄の名前は一般の `id` を正に、前の `workUid` も読む（エンジンの `pick.rs` の `works` と同じ決まり。アプリ連動の口の案 6章）
+fn listed_works(dirs: &[PathBuf]) -> Vec<Value> {
+    let mut files: Vec<String> = named_apps(dirs).into_iter().map(|(id, _)| format!("連携/{id}/works.json")).collect();
+    files.push("integration-works.json".into());
+    let mut out: Vec<Value> = Vec::new();
+    for f in files {
+        let Some(v) = newer_file(dirs, &f).and_then(|p| read_v1(&p)) else { continue };
+        for w in v["works"].as_array().into_iter().flatten() {
+            let id = [&w["id"], &w["workUid"]].into_iter().filter_map(Value::as_str).find(|u| !u.is_empty());
+            if let Some(id) = id.filter(|id| !out.iter().any(|o| o["workUid"] == **id)) {
+                out.push(json!({"workUid": id, "title": w["title"]}));
+            }
+        }
+    }
+    out
+}
 
-/// アプリ連動の口の段2：名乗った口のアプリと、作者が許したか。
-/// 許しを書くのは、この設定のアプリだけ（`連携\許す.json`、先の置き場）。`links_save` の `grants` は {アプリID: 確定した字を送るか}
-fn links_in(dirs: &[PathBuf], action: &str, message: &Value) -> Value {
-    let Some(dir) = dirs.first() else {
-        return json!({"type": "links", "available": false});
-    };
+/// 名乗った口のアプリ（アプリID, 名前）。フォルダーの名前と `appId` が合うものだけ、アプリID の順
+fn named_apps(dirs: &[PathBuf]) -> Vec<(String, String)> {
     let mut apps: Vec<(String, String)> = Vec::new();
     for d in dirs {
         for e in std::fs::read_dir(d.join("連携")).into_iter().flatten().flatten() {
@@ -541,13 +571,32 @@ fn links_in(dirs: &[PathBuf], action: &str, message: &Value) -> Value {
             apps.push((id, name));
         }
     }
+    apps.sort_by(|a, b| a.0.cmp(&b.0));
+    apps
+}
+
+/// 統合のアプリID（前の形の知らせ `integration-current-work.json` だけでも名乗ったものとして並べる）
+const INTEGRATION_APP: &str = "novel-ai-assistant";
+
+/// アプリ連動の口の段2：名乗った口のアプリと、作者が許したか。
+/// 許しを書くのは、この設定のアプリだけ（`連携\許す.json`、先の置き場）。`links_save` の `grants` は {アプリID: 確定した字を送るか}
+fn links_in(dirs: &[PathBuf], action: &str, message: &Value) -> Value {
+    let Some(dir) = dirs.first() else {
+        return json!({"type": "links", "available": false});
+    };
+    let mut apps = named_apps(dirs);
     if !apps.iter().any(|(i, _)| i == INTEGRATION_APP) && newer_file(dirs, "integration-current-work.json").is_some() {
         apps.push((INTEGRATION_APP.to_string(), "統合小説執筆環境".to_string()));
     }
     apps.sort_by(|a, b| a.0.cmp(&b.0));
     let mut all = newer_file(dirs, "連携/許す.json").and_then(|p| read_v1(&p)).unwrap_or(json!({"v": 1}));
     let mut status = None;
-    if action == "links_save" {
+    let mut failed = false;
+    let old = newer_file(dirs, "連携/許す.json").filter(|p| unreadable(p, |v| v["v"] == 1));
+    if let (Some(p), true) = (&old, action == "links_save") {
+        failed = true;
+        status = Some(refused(p));
+    } else if action == "links_save" {
         let mut g = all["grants"].as_object().cloned().unwrap_or_default();
         for (id, _) in &apps {
             let want = message["grants"][id.as_str()].as_bool().unwrap_or(false);
@@ -571,7 +620,10 @@ fn links_in(dirs: &[PathBuf], action: &str, message: &Value) -> Value {
                 .and_then(|_| std::fs::rename(&tmp, &p))
             {
                 Ok(()) => "アプリ連動の許しを保存しました。次に確定したときから効きます。".to_string(),
-                Err(e) => format!("保存できませんでした: {e}"),
+                Err(e) => {
+                    failed = true;
+                    format!("保存できませんでした: {e}")
+                }
             },
         );
     }
@@ -582,7 +634,7 @@ fn links_in(dirs: &[PathBuf], action: &str, message: &Value) -> Value {
             json!({"appId": id, "name": name, "commit": commit})
         })
         .collect();
-    json!({"type": "links", "available": true, "apps": list, "status": status})
+    json!({"type": "links", "available": true, "apps": list, "status": status, "failed": failed})
 }
 
 /// 先読みの設定の置き場（係と同じ決まり：`RITTOKU_SAKIYOMI_CONFIG`、無ければ `%LOCALAPPDATA%\rittoku-ime\先読み.json`）
@@ -604,7 +656,11 @@ fn saki_in(p: &std::path::Path, action: &str, message: &Value) -> Value {
         .filter(Value::is_object)
         .unwrap_or(json!({}));
     let mut status = None;
-    if action == "saki_save" {
+    let mut failed = false;
+    if action == "saki_save" && unreadable(p, Value::is_object) {
+        failed = true;
+        status = Some(refused(p));
+    } else if action == "saki_save" {
         let model = message["model"].as_str().map(str::trim).filter(|m| !m.is_empty()).unwrap_or("gemma4:e4b");
         v["enabled"] = json!(message["enabled"].as_bool().unwrap_or(false));
         v["model"] = json!(model);
@@ -613,7 +669,7 @@ fn saki_in(p: &std::path::Path, action: &str, message: &Value) -> Value {
         // 六徳 IME：出し方（words：次の語を確率の順に／lines：続きの文）と、予測の形の句の数（3〜5）
         v["mode"] = json!(if message["mode"].as_str() == Some("words") { "words" } else { "lines" });
         v["words"] = json!(message["words"].as_u64().unwrap_or(5).clamp(3, 5));
-        // 六徳 IME：打っている間（候補の窓が無いとき）も先読みの小窓を出すか（既定は切）
+        // 六徳 IME：打っている間（候補の窓が無いとき）も先読みの小窓を出すか（既定は入）
         v["while_typing"] = json!(message["while_typing"].as_bool().unwrap_or(true));
         let tmp = p.with_extension("tmp");
         status = Some(
@@ -624,7 +680,10 @@ fn saki_in(p: &std::path::Path, action: &str, message: &Value) -> Value {
                 .and_then(|_| std::fs::rename(&tmp, p))
             {
                 Ok(()) => "先読みの設定を保存しました。次にアプリで打ち始めたときから効きます。".to_string(),
-                Err(e) => format!("保存できませんでした: {e}"),
+                Err(e) => {
+                    failed = true;
+                    format!("保存できませんでした: {e}")
+                }
             },
         );
     }
@@ -638,6 +697,7 @@ fn saki_in(p: &std::path::Path, action: &str, message: &Value) -> Value {
         "words": v["words"].as_u64().unwrap_or(5).clamp(3, 5),
         "while_typing": v["while_typing"].as_bool().unwrap_or(true),
         "status": status,
+        "failed": failed,
     })
 }
 

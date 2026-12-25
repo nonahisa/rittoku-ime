@@ -50,6 +50,21 @@ pub(crate) unsafe fn vertical_at(context: &ITfContext, ec: u32, range: &ITfRange
     }
 }
 
+/// rittoku：`range` の画面の形から書く向き（`placement::direction_of_one`）。1字かカーソルの範囲を渡す。測った幅と高さを記録に書く
+pub(crate) unsafe fn shape_vertical(context: &ITfContext, ec: u32, range: &ITfRange) -> Option<bool> {
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    let mut clipped = windows::Win32::Foundation::BOOL::default();
+    let got = unsafe { context.GetActiveView().and_then(|v| v.GetTextExt(ec, range, &mut rect, &mut clipped)) };
+    if let Err(e) = got {
+        setsuna_core::diagnostics::log(format!("pair: shape unseen {:?}", e.code()));
+        return None;
+    }
+    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+    let vertical = crate::placement::direction_of_one(w, h);
+    setsuna_core::diagnostics::log(format!("pair: shape w={w} h={h} vertical={vertical:?}"));
+    vertical
+}
+
 /// オリジナルIME：`range` の前の、同じ行の字（行の初めから `range` の頭まで。アプリが見せないときは None）。
 /// 前を200字まで読み、最後の改行の後ろを返す。改行が無く200字に届かなければ、文書の頭から
 pub(crate) unsafe fn line_before(ec: u32, range: &ITfRange) -> Option<String> {
@@ -173,7 +188,40 @@ pub(crate) fn chars_around_caret(
     result.get()
 }
 
-/// Rittoku IME：カーソルの所が縦書きか（読めないときは None）。閉じ括弧の手前の Enter で、Chromium へ → か ↓ を送るのに使う
+/// rittoku：カーソルの形から書く向き（読めない・分からないときは None）。閉じ括弧の手前の Enter で、Chromium へ → か ↓ を送るのに使う
+pub(crate) fn caret_shape_vertical(context: &ITfContext, client_id: u32) -> Option<bool> {
+    #[implement(ITfEditSession)]
+    struct Shape {
+        context: ITfContext,
+        result: Rc<Cell<Option<bool>>>,
+    }
+    impl ITfEditSession_Impl for Shape_Impl {
+        fn DoEditSession(&self, ec: u32) -> Result<()> {
+            crate::guard::catch("caret shape", Err(E_FAIL.into()), || unsafe {
+                let mut sel = [TF_SELECTION::default()];
+                let mut fetched = 0u32;
+                self.context.GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel, &mut fetched)?;
+                if fetched == 0 {
+                    return Ok(());
+                }
+                let Some(range) = core::mem::ManuallyDrop::take(&mut sel[0].range) else {
+                    return Ok(());
+                };
+                self.result.set(shape_vertical(&self.context, ec, &range));
+                Ok(())
+            })
+        }
+    }
+    let result = Rc::new(Cell::new(None));
+    let session: ITfEditSession = Shape { context: context.clone(), result: result.clone() }.into();
+    let hr = unsafe { context.RequestEditSession(client_id, &session, TF_ES_SYNC | TF_ES_READ) };
+    if !hr.is_ok_and(|hr| hr.is_ok()) {
+        return None;
+    }
+    result.get()
+}
+
+/// Rittoku IME：カーソルの所が縦書きか（アプリの答え。読めないときは None）
 pub(crate) fn caret_vertical(context: &ITfContext, client_id: u32) -> Option<bool> {
     #[implement(ITfEditSession)]
     struct Vertical {
@@ -242,11 +290,7 @@ impl ITfEditSession_Impl for PairCaret_Impl {
             // 同じ所へ置いても知らせが行かないアプリがあるので、一度閉じ括弧の後ろへ置いてから手前へ置く
             if at_caret || at_after {
                 for r in [&self.after, &self.caret] {
-                    let sel = TF_SELECTION {
-                        range: core::mem::ManuallyDrop::new(Some(r.clone())),
-                        style: TF_SELECTIONSTYLE { ase: TF_AE_END, fInterimChar: FALSE },
-                    };
-                    self.context.SetSelection(ec, &[sel])?;
+                    super::select_in(&self.context, ec, r.clone())?;
                 }
             }
             Ok(())
@@ -277,6 +321,12 @@ pub(crate) fn tail_newline_check(context: &ITfContext, client_id: u32, arrow: cr
                     return Ok(());
                 };
                 if !range.IsEmpty(ec)?.as_bool() {
+                    return Ok(());
+                }
+                // パスワードなどの欄では、字を足さない・前の字も読まない
+                let field = crate::tsf::key_event_sink::field_at(&self.context, ec, &range);
+                if field.private || field.secret || field.starts_off {
+                    setsuna_core::diagnostics::log("tail: not in this field");
                     return Ok(());
                 }
                 // 前の字（16字まで）
@@ -356,12 +406,13 @@ pub(crate) fn apply_tail_newline(context: &ITfContext, client_id: u32, text: &'s
                 };
                 let wide: Vec<u16> = self.text.encode_utf16().collect();
                 range.SetText(ec, 0, &wide)?;
+                // 1行の欄は、改行を受けても字を入れないことがある。入らなかったら足さなかったことにして、↓をアプリへ渡す
+                if range.IsEmpty(ec).is_ok_and(|e| e.as_bool()) {
+                    setsuna_core::diagnostics::log("tail: not taken");
+                    return Ok(());
+                }
                 range.Collapse(ec, TF_ANCHOR_END)?;
-                let sel = TF_SELECTION {
-                    range: core::mem::ManuallyDrop::new(Some(range)),
-                    style: TF_SELECTIONSTYLE { ase: TF_AE_END, fInterimChar: FALSE },
-                };
-                self.context.SetSelection(ec, &[sel])?;
+                super::select_in(&self.context, ec, range)?;
                 self.done.set(true);
                 Ok(())
             })

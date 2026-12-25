@@ -437,6 +437,12 @@ impl EngineBridge {
         if self.cfg.digit_select && c.is_ascii_digit() && self.window_open() {
             return self.pick_by_digit(c);
         }
+        // rittoku: z- で「――」
+        if c == '-' {
+            if let Some(out) = self.type_z_symbols("-") {
+                return out;
+            }
+        }
         let case_sensitive =
             crate::romaji_table::active().is_some_and(|t| t.case_sensitive() || t.kana_keys);
         if c.is_ascii_uppercase()
@@ -925,7 +931,8 @@ impl EngineBridge {
                     self.append_context(&text);
                     return KeyOutcome {
                         consumed: true,
-                        actions: vec![Action::Commit { text }],
+                        // rittoku: 再変換なら、ルビと傍点の印を戻す
+                        actions: vec![Action::Commit { text: self.with_marks(text) }],
                     };
                 }
                 // with the caret moved the preedit is the kana, and so is
@@ -974,7 +981,8 @@ impl EngineBridge {
                 self.append_context(&text);
                 KeyOutcome {
                     consumed: true,
-                    actions: vec![Action::Commit { text }],
+                    // rittoku: 再変換なら、ルビと傍点の印を戻す
+                    actions: vec![Action::Commit { text: self.with_marks(text) }],
                 }
             }
         }
@@ -1778,6 +1786,10 @@ impl EngineBridge {
                 }
             }
         }
+        // rittoku: z. で「……」
+        if let Some(out) = self.type_z_symbols(kana) {
+            return out;
+        }
         let ascii_char = self.ascii_of_punctuation(kana);
         // Sentence punctuation right after English, in a sentence with no
         // Japanese (`mixed::english_after`): as typed, not 、。！. After the
@@ -2079,7 +2091,8 @@ impl EngineBridge {
         self.clear_composition();
         if !text.is_empty() {
             self.append_context(&text);
-            vec![Action::Commit { text }]
+            // rittoku: 再変換なら、ルビと傍点の印を戻す（文脈・学習・知らせには字だけ）
+            vec![Action::Commit { text: self.with_marks(text) }]
         } else {
             vec![Action::EndComposition]
         }

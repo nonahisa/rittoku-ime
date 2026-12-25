@@ -208,6 +208,20 @@ pub fn kata_en() -> PathBuf {
 fn trial() -> bool {
     std::env::var_os("RITTOKU_TRIAL").is_some_and(|v| v == "1")
 }
+/// アプリみんなで使う親（`serve`）は、起こしたアプリの試しの印を受け継がない。試し用のアプリが先に親を起こすと、印が残ったまま
+/// 作者のアプリもその親につながり、作者の選びが `試し` の置き場へ入っていた（〜24）。印は頼み1つごとに `trial` で届く。
+/// 置き場を一時のフォルダーや決まった所へ向けてある試しでは、そのまま残す
+pub fn drop_inherited_trial() {
+    let get = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let named = ["NOVEL_IME_LEARN", "RITTOKU_LEARN"].iter().any(|k| std::env::var_os(k).is_some());
+    if trial() && !named && real_places(get("APPDATA").as_deref(), get("LOCALAPPDATA").as_deref(), &std::env::temp_dir()) {
+        std::env::remove_var("RITTOKU_TRIAL");
+    }
+}
+/// どちらの置き場も、一時のフォルダーの下でない
+fn real_places(roaming: Option<&Path>, local: Option<&Path>, temp: &Path) -> bool {
+    [roaming, local].iter().all(|p| p.is_some_and(|p| !p.starts_with(temp)))
+}
 /// 学習・単語の置き場：作者の PC では、いままでどおり試しの画面と分け合う置き場（`TRY`）。それが無い PC（配った先・もう1つの Windows）では、
 /// この機械の置き場（`%LOCALAPPDATA%/rittoku-ime\<name>`）。作者の PC の決まった道に新しくフォルダーを作らない（ベータ版の準備で見つけた）
 fn try_or_local(name: &str) -> PathBuf {
@@ -338,6 +352,14 @@ pub fn missing() -> Vec<(&'static str, PathBuf)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_shared_engine_keeps_the_trial_mark_only_in_temporary_places() {
+        let (r, l, t) = (Path::new("C:/u/AppData/Roaming"), Path::new("C:/u/AppData/Local"), Path::new("C:/u/AppData/Local/Temp"));
+        assert!(real_places(Some(r), Some(l), t), "本物の置き場なら、印を外す");
+        assert!(!real_places(Some(&t.join("x/roaming")), Some(l), t) && !real_places(Some(r), Some(&t.join("x/local")), t), "試しの置き場なら残す");
+        assert!(!real_places(None, Some(l), t), "分からなければ残す");
+    }
+
     #[test]
     fn user_places_keep_only_the_authors_data() {
         let m: HashMap<String, String> = [

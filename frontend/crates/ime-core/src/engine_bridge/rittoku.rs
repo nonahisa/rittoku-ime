@@ -24,7 +24,34 @@ pub(crate) fn repin(mut list: Vec<String>, pins: &[(usize, String)]) -> Vec<Stri
     list
 }
 
+/// z のあとの記号のキーで出す、小説の記号の組（作者の選び）
+fn z_symbols(key: &str) -> Option<&'static str> {
+    match key {
+        "。" | "．" | "." => Some("……"),
+        "-" => Some("――"),
+        _ => None,
+    }
+}
+
 impl EngineBridge {
+    /// 打ちかけの z のあとの「.」「-」：z を落として「……」「――」を入れる。ふつうのローマ字の表のときだけ
+    /// （AZIK などは z のあとに自分の割り当てを持つ）。当たらなければ None（今までの道へ）
+    pub(crate) fn type_z_symbols(&mut self, key: &str) -> Option<KeyOutcome> {
+        let symbols = z_symbols(key)?;
+        if !matches!(self.phase, Phase::Composing { .. })
+            || self.input_mode.is_alnum()
+            || crate::romaji_table::active().is_some()
+            || !self.composing.ends_in_lone_z()
+        {
+            return None;
+        }
+        self.composing.replace_lone_z(symbols);
+        let candidates = self.dispatch_live();
+        let text = self.live_preedit();
+        self.phase = Phase::Composing { candidates };
+        Some(consumed(vec![Action::UpdatePreedit { text }]))
+    }
+
     /// 六徳 IME：先読みの係を置く（None で先読みなし）
     pub fn set_sakiyomi(&mut self, client: Option<Box<dyn crate::sakiyomi::SakiyomiClient>>) {
         // 置いただけでは係を起こさない（作者の選び B：そのアプリで初めて打ったときに起こす）
@@ -128,7 +155,8 @@ impl EngineBridge {
     }
 
     /// 六徳 IME：キーが来た：前の先読みの頼みの答えは出さない
-    pub(crate) fn forget_saki(&mut self) {
+    /// （欄が替わったときに、フロントエンドも呼ぶ）
+    pub fn forget_saki(&mut self) {
         self.saki = None;
         self.saki_sent = 0;
         self.saki_shown = None;

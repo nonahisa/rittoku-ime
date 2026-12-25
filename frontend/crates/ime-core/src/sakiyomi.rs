@@ -292,6 +292,10 @@ pub fn spawn_with_config(
     module_dir: Option<&std::path::Path>,
     notify: crate::engine_client::Notify,
 ) -> Option<Box<dyn SakiyomiClient>> {
+    // 管理者のアプリでは先読みをしない（学習・予測・書き直しと同じ。係を管理者の権限で起こさず、打った字も渡さない）
+    if crate::config::process_is_elevated() {
+        return None;
+    }
     let settings = settings_path()?;
     read_settings(&settings)?;
     let exe = engine_exe

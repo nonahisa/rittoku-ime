@@ -109,6 +109,15 @@ impl ITfFnReconversion_Impl for FnReconversion_Impl {
         pfconvertable: *mut BOOL,
     ) -> Result<()> {
         crate::guard::catch("QueryRange", Err(E_FAIL.into()), || {
+            // 呼び手の入れ物は初期化されていないことがある。`*p = …` は前の中身を解放しにいくので、`write` で書く
+            unsafe {
+                if !ppnewrange.is_null() {
+                    ppnewrange.write(None);
+                }
+                if !pfconvertable.is_null() {
+                    pfconvertable.write(FALSE);
+                }
+            }
             let Some(range) = prange else {
                 return Err(E_INVALIDARG.into());
             };
@@ -118,11 +127,13 @@ impl ITfFnReconversion_Impl for FnReconversion_Impl {
                 .reconvertible(&context, Some(unsafe { range.Clone()? }))
                 .is_some();
             unsafe {
-                if !ppnewrange.is_null() {
-                    *ppnewrange = if ok { Some(range.Clone()?) } else { None };
-                }
-                if !pfconvertable.is_null() {
-                    *pfconvertable = if ok { TRUE } else { FALSE };
+                if ok {
+                    if !ppnewrange.is_null() {
+                        ppnewrange.write(Some(range.Clone()?));
+                    }
+                    if !pfconvertable.is_null() {
+                        pfconvertable.write(TRUE);
+                    }
                 }
             }
             setsuna_core::diagnostics::log(format!("reconvert: QueryRange ok={ok}"));

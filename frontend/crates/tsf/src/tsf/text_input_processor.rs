@@ -745,7 +745,8 @@ impl SetsunaTextService_Impl {
         };
         if let Some(cw) = window {
             if let Ok(mut cw) = cw.try_borrow_mut() {
-                if cw.is_visible() {
+                // rittoku: 先読みの行だけの小窓も消す（is_visible には数えない）
+                if cw.is_shown() {
                     cw.hide();
                 }
             }
@@ -975,7 +976,8 @@ impl SetsunaTextService_Impl {
                 .set_rewriter(rewriter.map(|c| Box::new(c) as Box<dyn RewriteClient>));
         }
         // 六徳 IME：先読みの係（設定で入れたときだけ起こす。既定は切）
-        if !self.inner.borrow().engine.has_sakiyomi() {
+        let secure = self.inner.borrow().activate_flags & TF_TMF_SECUREMODE != 0;
+        if !secure && !self.inner.borrow().engine.has_sakiyomi() {
             let saki = setsuna_core::sakiyomi::spawn_with_config(
                 cfg.engine.engine_exe.as_deref(),
                 dll_dir().as_deref(),
@@ -1411,6 +1413,8 @@ impl ITfThreadMgrEventSink_Impl for SetsunaTextService_Impl {
             setsuna_core::diagnostics::log("thread mgr OnSetFocus: forget context");
             if let Ok(mut inner) = self.inner.try_borrow_mut() {
                 inner.engine.forget_context();
+                // rittoku: 待っている先読みが、移ったあとに出ないように
+                inner.engine.forget_saki();
             }
             self.hide_window();
             self.maybe_reload(true);

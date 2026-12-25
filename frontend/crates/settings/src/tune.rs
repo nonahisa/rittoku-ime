@@ -95,17 +95,25 @@ pub fn handle(dirs: &[PathBuf], action: &str, message: &Value, proxy: &tao::even
             let v = run_json(&exe, &["dict-measure".into(), id.clone()], None).unwrap_or_else(|e| json!({"error": e}));
             let line = measured_line(&v);
             let mut st = state(&exe, Some(line.clone()));
+            st["failed"] = json!(v["error"].is_string());
             st["measured"] = json!({"id": id, "line": line});
             let _ = proxy.send_event(crate::UserEvent::Reply(st));
         });
         return None;
     }
     let arg = |k: &str| message[k].as_str().unwrap_or("").to_string();
+    let failed = std::cell::Cell::new(false);
     let run = |args: Vec<String>, ok: &str| -> String {
         match run_json(&exe, &args, None) {
-            Ok(v) if v.get("error").is_some() => format!("できませんでした：{}", v["error"].as_str().unwrap_or("")),
+            Ok(v) if v.get("error").is_some() => {
+                failed.set(true);
+                format!("できませんでした：{}", v["error"].as_str().unwrap_or(""))
+            }
             Ok(_) => ok.to_string(),
-            Err(e) => e,
+            Err(e) => {
+                failed.set(true);
+                e
+            }
         }
     };
     let status = match action {
@@ -121,7 +129,9 @@ pub fn handle(dirs: &[PathBuf], action: &str, message: &Value, proxy: &tao::even
         "tune_restore" => Some(run(vec!["dict-restore".into(), arg("name")], "案を取り消しました（その案が変えた分だけ。あとで足した語は残ります）。")),
         _ => None,
     };
-    Some(state(&exe, status))
+    let mut st = state(&exe, status);
+    st["failed"] = json!(failed.get());
+    Some(st)
 }
 
 #[cfg(test)]

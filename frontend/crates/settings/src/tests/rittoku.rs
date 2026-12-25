@@ -11,9 +11,9 @@ fn the_about_card_names_where_the_parts_come_from() {
         "setsuna-ime（MIT）を元に、小説を書く人向けに作った IME",
         "MIT、github.com/esehehelp/setsuna-ime",
         // 公開の準備：いまの中身（0.3.1 の作り・Diphylleia・Nandina）に合わせ、作者の文章で学習した zenz の行は外した
-        // 元の main 11365a6、12-06 に 5117a11、12-18 に ed20e2d を取り込んだ
-        "setsuna-ime の main ed20e2d",
-        "Diphylleia-v1.0-flash・Nandina-v1.0-tiny（Apache-2.0",
+        // 元の main 11365a6、12-06 に 5117a11、12-18 に ed20e2d、12-24 に 9da8cca（0.4.0）を取り込んだ
+        "setsuna-ime の main 9da8cca",
+        "Diphylleia-v1.1-flash・Nandina-v1.0-tiny（Apache-2.0",
         "setsuna-ime-dict（CC BY-SA 4.0",
         "JMdict（EDRDG）から作った表。CC BY-SA 4.0",
         "id=\"about_notices\"",
@@ -42,6 +42,13 @@ fn works_reads_and_writes_the_rules() {
     assert_eq!(r["apps"], json!(["Code.exe", "notepad.exe"]));
     assert_eq!(r["works"], json!([{"workUid": "u1", "title": "作品A"}]));
     assert_eq!(r["default"], "app");
+    // 名乗ったアプリの一覧（一般の欄の名前）が先に並び、前の形の一覧は、新しい方に無い作品だけ（疎結合）
+    let app = d.join("連携").join("com.example.editor");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("app.json"), r#"{"v":1,"appId":"com.example.editor","processes":["Editor.exe"]}"#).unwrap();
+    std::fs::write(app.join("works.json"), r#"{"v":1,"works":[{"id":"e1","title":"書類"},{"id":"u1","title":"新しい題"}]}"#).unwrap();
+    let r = works("works_load", &json!({}));
+    assert_eq!(r["works"], json!([{"workUid": "e1", "title": "書類"}, {"workUid": "u1", "title": "新しい題"}]));
     let msg = json!({"default": "last", "rules": [
         {"app": "notepad.exe", "use": "work", "workUid": "u1"},
         {"app": " ", "use": "last"},
@@ -89,6 +96,30 @@ fn works_reads_the_newer_of_both_places_and_writes_to_the_new_one() {
     std::fs::remove_dir_all(&base).unwrap();
     assert!(dirs_under(&base).is_empty());
     assert_eq!(works_in(&[], "works_load", &json!({}))["available"], false);
+}
+
+/// 読めない・壊れているファイルを、空として見せて上書きしない
+#[test]
+fn a_file_that_cannot_be_read_is_not_written_over() {
+    let d = std::env::temp_dir().join(format!("rittoku-unreadable-{}", std::process::id()));
+    std::fs::create_dir_all(d.join("連携")).unwrap();
+    let dirs = vec![d.clone()];
+    let saki = d.join("先読み.json");
+    for bad in ["{\"v\":1,", "", "[]"] {
+        for f in [d.join("app-dictionaries.json"), d.join("連携").join("許す.json"), saki.clone()] {
+            std::fs::write(&f, bad).unwrap();
+        }
+        assert_eq!(works_in(&dirs, "works_save", &json!({"default": "last", "rules": []}))["failed"], true, "{bad}");
+        assert_eq!(links_in(&dirs, "links_save", &json!({"grants": {}}))["failed"], true, "{bad}");
+        assert_eq!(saki_in(&saki, "saki_save", &json!({"enabled": true}))["failed"], true, "{bad}");
+        for f in [d.join("app-dictionaries.json"), d.join("連携").join("許す.json"), saki.clone()] {
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), bad, "触らない");
+            std::fs::remove_file(&f).unwrap();
+        }
+    }
+    assert_eq!(works_in(&dirs, "works_save", &json!({"default": "last", "rules": []}))["failed"], false, "無いときは書ける");
+    assert_eq!(saki_in(&saki, "saki_save", &json!({"enabled": true}))["failed"], false);
+    std::fs::remove_dir_all(&d).unwrap();
 }
 
 /// アプリ連動の口の段2：名乗った口のアプリ（`連携\<アプリID>pp.json`）を並べ、
@@ -139,7 +170,7 @@ fn lookahead_settings_round_trip_and_default_off() {
     let d = std::env::temp_dir().join(format!("rittoku-saki-settings-{}", std::process::id()));
     let p = d.join("先読み.json");
     let r = saki_in(&p, "saki_load", &json!({}));
-    assert_eq!(r, json!({"type": "saki", "enabled": false, "model": "gemma4:e4b", "lines": 3, "wait_ms": 1200, "mode": "lines", "words": 5, "while_typing": true, "status": null}), "無ければ既定（切・文の形・打っている間も小窓を出す）");
+    assert_eq!(r, json!({"type": "saki", "enabled": false, "model": "gemma4:e4b", "lines": 3, "wait_ms": 1200, "mode": "lines", "words": 5, "while_typing": true, "status": null, "failed": false}), "無ければ既定（切・文の形・打っている間も小窓を出す）");
     std::fs::create_dir_all(&d).unwrap();
     std::fs::write(&p, r#"{"enabled":false,"host":"localhost","model":"x"}"#).unwrap();
     let r = saki_in(&p, "saki_save", &json!({"enabled": true, "model": " qwen3:8b ", "lines": 9, "wait_ms": 10}));
@@ -194,4 +225,34 @@ fn the_convert_page_has_the_preedit_line() {
     let choices: Vec<(setsuna_core::config::PreeditLine, String)> = serde_json::from_str(&INDEX[at..end]).expect("設定が読める値");
     assert_eq!(choices.len(), 4);
     assert_eq!(choices[0].0, setsuna_core::config::PreeditLine::default(), "初めが既定");
+}
+
+/// 画面は with_html で読むので安全な頁として扱われず、navigator.clipboard が無い（押しても黙って何も起きない。0.11.5 の窓で見つけた）。
+/// 字のコピーは、アプリの側へ頼む（copy）
+#[test]
+fn the_page_copies_through_the_app() {
+    let page = include_str!("../../web/index.html");
+    assert!(!page.contains("navigator.clipboard"), "画面からは写せない");
+    assert_eq!(page.matches("copyText(").count(), 3, "作り1つと、字を探す・辞書チューニングの2つ");
+    assert!(page.contains(r#"send({ type: "copy", text })"#));
+    assert!(include_str!("../main.rs").contains(r#"action == "copy""#));
+}
+
+/// 0.11.7（作者の選び「赤い字で目立たせる」）：保存に失敗した・断られたときの答えには印が付き、画面はその文を赤い太字にする。
+/// 文を出す所は say 1つで、うまくいったあとに赤が残らない
+#[test]
+fn a_save_that_failed_is_shown_in_red() {
+    assert_eq!(INDEX.matches("$(\"status\").textContent").count(), 1, "文を出すのは say だけ");
+    assert!(INDEX.contains("$(\"status\").classList.toggle(\"failed\", bad)"));
+    assert!(INDEX.contains(".bar .status.failed { color: var(--danger)"));
+    let dir = std::env::temp_dir().join(format!("rittoku-failed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ok = saki_in(&dir.join("先読み.json"), "saki_save", &json!({"enabled": false}));
+    assert_eq!(ok["failed"], json!(false), "{ok}");
+    // 置き場の親がファイルなので書けない
+    std::fs::write(dir.join("ふさぐ"), "x").unwrap();
+    let bad = saki_in(&dir.join("ふさぐ").join("先読み.json"), "saki_save", &json!({"enabled": false}));
+    assert_eq!(bad["failed"], json!(true), "{bad}");
+    assert!(bad["status"].as_str().unwrap().starts_with("保存できませんでした"));
+    let _ = std::fs::remove_dir_all(&dir);
 }

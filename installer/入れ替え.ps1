@@ -107,13 +107,13 @@ if ((Test-Path -LiteralPath $ort) -and $parts -notcontains "onnxruntime.dll" -an
 # フロントエンドが読む英日混在のモデル（mixed、約6MB）はインストーラーに入れてある。取り直せるものとして、外すときに消す
 $mixed = Join-Path $From "models\mixed"
 if (Test-Path -LiteralPath $mixed) {
-  $to = Join-Path $Root "models\mixed"
+  $to = Join-Path $Root "models\$script:MixedDir"
   New-Item -ItemType Directory -Force $to | Out-Null
   $gotList = Join-Path $Root "models\取った物.txt"
   $got = @(if (Test-Path -LiteralPath $gotList) { Get-Content -LiteralPath $gotList -Encoding UTF8 | Where-Object { $_.Trim() } })
   foreach ($f in Get-ChildItem -LiteralPath $mixed -File) {
     Copy-Item -LiteralPath $f.FullName (Join-Path $to $f.Name) -Force
-    if ($got -notcontains "mixed\$($f.Name)") { $got += "mixed\$($f.Name)" }
+    if ($got -notcontains "$script:MixedDir\$($f.Name)") { $got += "$script:MixedDir\$($f.Name)" }
   }
   Set-Content -LiteralPath $gotList -Value $got -Encoding UTF8
 }

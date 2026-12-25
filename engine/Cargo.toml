@@ -47,7 +47,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 
 [workspace.dependencies]
 # 元の main ed20e2d の写し（母艦経由。英訳〔F11〕のコードも入るが、Rittoku は英訳のモデルを配らず、
-# このエンジンは英訳の頼みを受けない）。中身は 外部\setsuna-ime-main-ed20e2d\元のコミット.txt
+# このエンジンは英訳の頼みを受けない）
+# 元の 0.4.0（71aa554）の写しへ。出どころは 外部\setsuna-ime-main-71aa554\出どころ.txt
 setsuna-engine = { path = "../frontend/crates/engine" }
 setsuna-analyzer = { path = "../frontend/crates/analyzer" }
 setsuna-artifact = { path = "../frontend/crates/artifact" }

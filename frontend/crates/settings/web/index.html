@@ -191,6 +191,8 @@ input[type=range] { width: 180px; accent-color: var(--accent); }
   display: flex; align-items: center; gap: 10px;
 }
 .bar .status { flex: 1; color: var(--ink-2); font-size: 13px; }
+/* rittoku: 保存に失敗した・断られたときの文は、赤い太字で目立たせる */
+.bar .status.failed { color: var(--danger); font-weight: 700; font-size: 14px; }
 
 /* ---- rewriter ------------------------------------------------------------ */
 input[type=password] {
@@ -1054,13 +1056,13 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   <div class="row">
     <div class="text">
       <div class="title">元の IME</div>
-      <div class="desc">setsuna-ime の main ed20e2d（2026-12-10。0.3.2 とそのあとの 47 件を含む。英訳（F11）は使えない。画面の側・設定のアプリ・シム・エンジンの土台）。MIT、github.com/esehehelp/setsuna-ime</div>
+      <div class="desc">setsuna-ime の main 9da8cca（2026-12-22。0.4.0 とそのあとの 2 件を含む。英訳（F11）は使えない。画面の側・設定のアプリ・シム・エンジンの土台）。MIT、github.com/esehehelp/setsuna-ime</div>
     </div>
   </div>
   <div class="row">
     <div class="text">
       <div class="title">変換のモデル・読みの直し役</div>
-      <div class="desc">Diphylleia-v1.0-flash・Nandina-v1.0-tiny（Apache-2.0、huggingface.co/esehe）。入れるときに取ってくる</div>
+      <div class="desc">Diphylleia-v1.1-flash・Nandina-v1.0-tiny（Apache-2.0、huggingface.co/esehe）。入れるときに取ってくる</div>
     </div>
   </div>
   <div class="row">
@@ -1194,7 +1196,7 @@ let rittokuVersion = "", baseVersion = "", buildCommit = "";
 function showVersion() {
   // 元の左メニューの版の欄（メニューの下と、ページの下の2か所。[data-version]）に同じ字を書く
   const known = rittokuVersion && rittokuVersion !== "前の入れ方";
-  const detail = [buildCommit && `コミット ${buildCommit}`, baseVersion && `もとは setsuna-ime ${baseVersion} のあとの main ed20e2d`].filter(Boolean).join("・");
+  const detail = [buildCommit && `コミット ${buildCommit}`, baseVersion && `もとは setsuna-ime ${baseVersion} のあとの main 9da8cca`].filter(Boolean).join("・");
   const text = (known ? `Rittoku IME ${rittokuVersion}` : "Rittoku IME") + (detail ? `（${detail}）` : "");
   for (const el of document.querySelectorAll("[data-version]")) el.textContent = text;
 }
@@ -1590,6 +1592,13 @@ const KANJI_COLUMNS = [
   ["char", "字"], ["old", "旧字"], ["grade", "学年"], ["on", "音"], ["kun", "訓"], ["reading", "当たった読み"],
 ];
 
+// 字のコピーはアプリの側に頼む（この画面は安全な頁として扱われず、ブラウザーのコピーの口が無い）
+let copied = null;
+function copyText(text, done) {
+  copied = done;
+  send({ type: "copy", text });
+}
+
 function renderKanji(msg) {
   const box = $("kanji_rows");
   const rows = msg.rows ?? [];
@@ -1612,7 +1621,10 @@ function renderKanji(msg) {
       c.style.cursor = "pointer";
       c.title = "コピー";
       c.addEventListener("click", () => {
-        navigator.clipboard?.writeText(r.char).then(() => { c.style.opacity = "0.4"; setTimeout(() => { c.style.opacity = ""; }, 300); }, () => {});
+        copyText(r.char, (ok) => {
+          c.title = ok ? "コピー" : "コピーできませんでした";
+          if (ok) { c.style.opacity = "0.4"; setTimeout(() => { c.style.opacity = ""; }, 300); }
+        });
       });
     }
     return c;
@@ -1700,7 +1712,7 @@ $("add_app").addEventListener("click", () => {
 let works = { apps: [], works: [], rules: [], default: "app" };
 function worksChoices(withFollow) {
   const c = [];
-  if (withFollow) c.push(["follow", "統合のとおり"]);
+  if (withFollow) c.push(["follow", "アプリのとおり"]);
   // rittoku: 窓の題名に入っている作品の名前で当てる（投稿サイトの本文のページ。当たらなければ最後の作品）
   if (withFollow) c.push(["titled", "題名の作品"]);
   c.push(["last", "最後の作品"]);
@@ -1746,8 +1758,8 @@ function sakiRows() {
   $("saki_lines_row").hidden = words;
 }
 $("saki_mode").addEventListener("change", sakiRows);
-$("update_check").addEventListener("click", () => { $("status").textContent = "確かめています…"; send({ type: "update_check" }); });
-$("update_install").addEventListener("click", () => { $("status").textContent = "インストーラーを取ってきて照らしています…"; send({ type: "update_install" }); });
+$("update_check").addEventListener("click", () => { say("確かめています…"); send({ type: "update_check" }); });
+$("update_install").addEventListener("click", () => { say("インストーラーを取ってきて照らしています…"); send({ type: "update_install" }); });
 $("update_later").addEventListener("click", () => { $("update_found").hidden = true; });
 $("update_skip").addEventListener("click", () => send({ type: "update_skip" }));
 $("update_back").addEventListener("click", () => send({ type: "update_back" }));
@@ -1816,7 +1828,7 @@ function textLearn(items) {
   if (!items.length) return;
   textBusy = true;
   renderText();
-  $("status").textContent = `${items.length} 件を覚えています…`;
+  say(`${items.length} 件を覚えています…`);
   send({ type: "text_learn", target: $("text_target").value, items });
 }
 async function textFiles(input) {
@@ -1870,7 +1882,7 @@ function renderTune() {
         ...p.lines.map((l) => el("div", { className: "desc", textContent: l }))), back);
   }));
 }
-$("tune_copy").addEventListener("click", () => navigator.clipboard?.writeText($("tune_register").textContent));
+$("tune_copy").addEventListener("click", () => copyText($("tune_register").textContent));
 
 function renderDict() {
   const query = $("dict_search").value.trim();
@@ -1900,14 +1912,15 @@ $("dict_add").addEventListener("click", () => {
   $("dict_search").value = "";
   renderDict();
 });
-$("dict_save").addEventListener("click", () => send({ type: "dict_save", entries: dict }));
+let dictUnreadable = false;
+$("dict_save").addEventListener("click", () => send({ type: "dict_save", entries: dictUnreadable ? null : dict }));
 $("dict_import").addEventListener("click", () => $("dict_file").click());
 $("dict_file").addEventListener("change", async () => {
   const file = $("dict_file").files[0];
   if (!file) return;
   if (file.size > 16 * 1024 * 1024) {
     $("dict_file").value = "";
-    $("status").textContent = "辞書ファイルが大きすぎます（16 MB まで）。";
+    say("辞書ファイルが大きすぎます（16 MB まで）。", true);
     return;
   }
   const bytes = new Uint8Array(await file.arrayBuffer());
@@ -2186,7 +2199,7 @@ $("report_make").addEventListener("click", () => {
   $("report_make").disabled = true;
   $("report_shown").hidden = true;
   $("report_saved").hidden = true;
-  $("status").textContent = "記録を読んで、打った字を伏せています…";
+  say("記録を読んで、打った字を伏せています…");
   send({ type: "report_make", hours: Number($("report_range").value) || 24 });
 });
 $("report_save").addEventListener("click", () => { if (reportShown) send({ type: "report_save", id: reportShown }); });
@@ -2209,7 +2222,7 @@ function reportReceive(msg) {
     }
   } else if (msg.type === "report_built") {
     $("report_make").disabled = false;
-    if (!msg.ok) { reportShown = null; $("status").textContent = msg.status ?? ""; return; }
+    if (!msg.ok) { reportShown = null; say(msg.status ?? "", failed(msg)); return; }
     reportShown = msg.id;
     const s = msg.stats ?? {};
     $("report_counts").textContent = msg.file + "　伏せたもの：打った字 " + (s.typed ?? 0) + "・値 " + (s.values ?? 0)
@@ -2219,9 +2232,9 @@ function reportReceive(msg) {
     $("report_preview").scrollTop = 0;
     $("report_shown").hidden = false;
     $("report_saved").hidden = true;
-    $("status").textContent = "中身を見てから［保存］を押してください";
+    say("中身を見てから［保存］を押してください");
   } else if (msg.type === "report_saved") {
-    $("status").textContent = msg.status ?? "";
+    say(msg.status ?? "", failed(msg));
     if (!msg.ok) return;
     $("report_shown").hidden = true;
     $("report_saved").hidden = false;
@@ -2229,11 +2242,11 @@ function reportReceive(msg) {
     $("report_steps").textContent = "";
     $("report_copy_path").hidden = $("report_join").hidden = true;
   } else if (msg.type === "report_steps") {
-    $("status").textContent = msg.status ?? "";
+    say(msg.status ?? "", failed(msg));
     if (msg.steps) $("report_steps").textContent = msg.steps.join("\n");
     $("report_copy_path").hidden = $("report_join").hidden = !msg.steps;
   } else if (msg.type === "report_status") {
-    $("status").textContent = msg.status ?? "";
+    say(msg.status ?? "", failed(msg));
   }
 }
 
@@ -2256,7 +2269,7 @@ $("revert").addEventListener("click", () => {
   cfg = JSON.parse(saved);
   if (kb) kb = JSON.parse(kbSaved);
   render();
-  $("status").textContent = "";
+  say("");
 });
 document.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key === "s") {
@@ -2308,7 +2321,7 @@ function openRequest(r) {
     const row = $("dict_rows").firstElementChild;
     row?.scrollIntoView({ block: "center" });
     row?.querySelector("input")?.focus();
-    $("status").textContent = "読みを確かめて［辞書保存］を押すと、登録します";
+    say("読みを確かめて［辞書保存］を押すと、登録します");
   } else if (r.kind === "report") {
     showPage("about");
     $("report_head").scrollIntoView({ block: "start" });
@@ -2318,8 +2331,17 @@ function openRequest(r) {
     $("text_paste").value = r.text ?? "";
     $("text_paste").scrollIntoView({ block: "center" });
     $("text_paste").focus();
-    $("status").textContent = "［学習］を押すと、この文から覚えます";
+    say("［学習］を押すと、この文から覚えます");
   }
+}
+
+// rittoku: 窓の下の文を出す所は、ここ1つ。失敗した・断られたときだけ赤い太字に（次の文が出たら元の色に戻る）
+function say(text, bad = false) {
+  $("status").textContent = text;
+  $("status").classList.toggle("failed", bad);
+}
+function failed(msg) {
+  return msg.ok === false || msg.failed === true;
 }
 
 window.setsuna = {
@@ -2341,7 +2363,7 @@ window.setsuna = {
         renderWorks();
         renderTextTarget();
       }
-      if (msg.status) $("status").textContent = msg.status;
+      if (msg.status) say(msg.status, failed(msg));
       return;
     }
     if (msg.type === "update") {
@@ -2363,7 +2385,7 @@ window.setsuna = {
           $("update_found_summary").replaceChildren(...(f.summary ?? []).map((t) => { const d = document.createElement("div"); d.textContent = t; return d; }));
         }
       }
-      if (msg.status) $("status").textContent = msg.status;
+      if (msg.status) say(msg.status, failed(msg));
       return;
     }
     if (msg.type === "saki") {
@@ -2381,7 +2403,7 @@ window.setsuna = {
         sakiRows();
         $("saki_wait").value = ((msg.wait_ms ?? 1200) / 1000).toFixed(1);
       }
-      if (msg.status) $("status").textContent = msg.status;
+      if (msg.status) say(msg.status, failed(msg));
       return;
     }
     if (msg.type === "links") {
@@ -2390,7 +2412,7 @@ window.setsuna = {
       $("links_head").hidden = !show;
       $("links_card").hidden = !show;
       if (show) renderLinks();
-      if (msg.status) $("status").textContent = msg.status;
+      if (msg.status) say(msg.status, failed(msg));
       return;
     }
     if (msg.type === "tune") {
@@ -2402,7 +2424,7 @@ window.setsuna = {
         if (msg.measured) { tuneMeasured[msg.measured.id] = msg.measured.line; tuneMeasuring = null; }
         renderTune();
       }
-      if (msg.status) $("status").textContent = msg.status;
+      if (msg.status) say(msg.status, failed(msg));
       return;
     }
     if (msg.type === "text") {
@@ -2412,10 +2434,10 @@ window.setsuna = {
       textSources = msg.sources ?? [];
       if (msg.done) textBusy = false;
       renderText();
-      if (msg.status) $("status").textContent = msg.status;
+      if (msg.status) say(msg.status, failed(msg));
       return;
     }
-    if (msg.status !== undefined && msg.status !== null) $("status").textContent = msg.status;
+    if (msg.status !== undefined && msg.status !== null) say(msg.status, failed(msg));
     if (msg.type === "rewriter") {
       rw = msg;
       if (cfg) renderAccount();
@@ -2441,6 +2463,11 @@ window.setsuna = {
       changed();
       return;
     }
+    if (msg.type === "copied") {
+      copied?.(msg.ok);
+      copied = null;
+      return;
+    }
     if (msg.type === "kanji") {
       renderKanji(msg);
       return;
@@ -2458,6 +2485,9 @@ window.setsuna = {
       } else if (msg.entries) {
         dict = msg.entries;
       }
+      // rittoku: 読めなかった一覧（空に見える）は、読めるまで保存に出さない
+      if (msg.unreadable) dictUnreadable = true;
+      else if (msg.entries) dictUnreadable = false;
       renderDict();
       return;
     }

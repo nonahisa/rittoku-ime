@@ -26,7 +26,10 @@ pub fn dir() -> PathBuf {
 /// この機械の ID（無ければ作る）
 pub fn machine_id() -> String {
     let p = paths::machine();
-    if let Some(id) = fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok()).and_then(|v| v.get("id").and_then(Value::as_str).map(String::from)) {
+    // いま読めないだけなら、新しい ID で上書きしない（自分の記録が、ほかの機械の物に見えてしまう）
+    let file = crate::data::read_bytes(&p);
+    let busy = file.is_err();
+    if let Some(id) = file.ok().flatten().and_then(|b| String::from_utf8(b).ok()).and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok()).and_then(|v| v.get("id").and_then(Value::as_str).map(String::from)) {
         if valid_dev(&id) {
             return id;
         }
@@ -39,7 +42,9 @@ pub fn machine_id() -> String {
     if let Some(d) = p.parent() {
         let _ = fs::create_dir_all(d);
     }
-    let _ = fs::write(&p, json!({"id": id}).to_string());
+    if !busy {
+        let _ = fs::write(&p, json!({"id": id}).to_string());
+    }
     id
 }
 
@@ -103,6 +108,13 @@ pub fn append(op: &str, work: &str, reading: &str, text: &str, words: Option<&[(
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&p) {
         let _ = writeln!(f, "{}", Value::Object(o));
     }
+}
+
+/// この機械の出来事（通し番号の順）。壊れた学習のファイルを組み直すときに使う
+pub fn own() -> Vec<Value> {
+    let mut v = read(&own_path());
+    v.sort_by_key(|x| x["n"].as_u64().unwrap_or(0));
+    v
 }
 
 /// ほかの機械の出来事（時刻・機械・通し番号の順）

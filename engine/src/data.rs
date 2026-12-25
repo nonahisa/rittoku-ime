@@ -23,8 +23,84 @@ fn set_default(t: &mut Terms, k: &str, v: &str) {
     }
 }
 
+/// ファイルが読めなかった訳。書き直す前の読みでは「無い」（`Ok(None)`）と必ず分ける：
+/// 分けないと、一度読めなかっただけで空から始め、いまの1語だけで全部を上書きする（Windows版のセッションの指摘）
+#[derive(Debug)]
+pub(crate) enum Unread {
+    /// あるのに、いま読めない（ほかのプロセスが開いているなど）。次に読めることがある
+    Busy(std::io::Error),
+    /// 中身が JSON でない（空のファイルも）
+    Broken,
+}
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unread::Busy(e) => write!(f, "いま読めない（{e}）"),
+            Unread::Broken => write!(f, "壊れている（JSON として読めない）"),
+        }
+    }
+}
+
+/// 中身のバイト。無ければ `Ok(None)`。ほかのプロセスが掴んでいるだけのことがあるので、少し待って読み直す
+pub(crate) fn read_bytes(p: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let mut left = 4;
+    loop {
+        match fs::read(p) {
+            Ok(b) => return Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if left == 0 => return Err(e),
+            Err(_) => {
+                left -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+    }
+}
+/// JSON のファイル：無ければ `Ok(None)`
+pub(crate) fn read_strict(p: &Path) -> Result<Option<Value>, Unread> {
+    match read_bytes(p).map_err(Unread::Busy)? {
+        None => Ok(None),
+        Some(b) => serde_json::from_slice(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)).map(Some).map_err(|_| Unread::Broken),
+    }
+}
+/// 見るだけの読み（書き直しには使わない）
 fn read_json(p: &Path) -> Option<Value> {
-    serde_json::from_str(&fs::read_to_string(p).ok()?).ok()
+    read_strict(p).ok().flatten()
+}
+/// 書き直すために読む、組（{…}）のファイル。機械が書くものだけに使う：壊れていたら消さずに名前を替えて脇へ残し、空から始める。
+/// いま読めないだけなら Err（呼ぶ側は書かない）
+fn read_map_to_write(p: &Path) -> anyhow::Result<Map<String, Value>> {
+    match read_strict(p) {
+        Ok(None) => Ok(Map::new()),
+        Ok(Some(Value::Object(o))) => Ok(o),
+        Err(e @ Unread::Busy(_)) => Err(anyhow::anyhow!("{e}")),
+        Ok(Some(_)) | Err(Unread::Broken) => {
+            set_aside(p)?;
+            Ok(Map::new())
+        }
+    }
+}
+/// 壊れたファイルを `<名前>.壊れた-<時刻>` に残す（拡張子が替わるので、どこからも読まれない）
+fn set_aside(p: &Path) -> std::io::Result<()> {
+    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    fs::rename(p, p.with_file_name(format!("{name}.壊れた-{}", chrono::Local::now().format("%Y%m%d-%H%M%S-%3f"))))?;
+    eprintln!("[novel-ime-core] 壊れたファイルを脇へ残した");
+    Ok(())
+}
+
+/// 学習・登録した語を「読んで、足して、全部を書く」あいだ持つロック（エンジンが2つ起きているとき、片方の1語が消えないように）。
+/// 半秒待っても取れなければ、持たずに進む（打つのを止めない）。落とすと外れる。入れ子にしない
+pub(crate) struct WriteLock(#[allow(dead_code)] Option<fs::File>);
+pub(crate) fn write_lock() -> WriteLock {
+    let _ = fs::create_dir_all(paths::learn_dir());
+    let Ok(f) = fs::OpenOptions::new().create(true).truncate(false).write(true).open(paths::learn_dir().join("書く.lock")) else { return WriteLock(None) };
+    for _ in 0..50 {
+        if f.try_lock().is_ok() {
+            return WriteLock(Some(f));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    WriteLock(None)
 }
 /// フォルダーの *.json（OS が返す順。Python の glob と同じ）
 fn jsons(dir: &Path) -> Vec<PathBuf> {
@@ -96,7 +172,7 @@ fn kana_quote_ok(q: &str) -> bool {
 /// 核向けの辞書の1行目（六徳 IME への改名のあとの名前も読む）
 pub fn dict_head(h: &str) -> bool {
     let h = h.trim_start_matches('\u{feff}').trim_end();
-    h.starts_with("#novel-ime-dictionary v1") || h.starts_with("#rittoku-dictionary v1")
+    ["#ime-dictionary v1", "#novel-ime-dictionary v1", "#rittoku-dictionary v1"].iter().any(|x| h.starts_with(x))
 }
 
 /// 統合が書き出す核向けの辞書（`.aiwriter/exports/ime/novel-ime.tsv`。計画 3.5）。1行目の印が無い・読めないときは None。
@@ -271,9 +347,13 @@ pub fn user_words(work: &str) -> Terms {
 pub fn toggle_word(work: &str, text: &str, reading: &str) -> anyhow::Result<bool> {
     let reading = hira(reading);
     anyhow::ensure!(!text.is_empty() && all_hira(&reading), "読みはかなで");
-    let mut d = match read_json(&words_path(work)) {
-        Some(Value::Object(m)) => m,
-        _ => Map::new(),
+    let _lock = write_lock();
+    // 作者が手で直すこともあるファイルなので、読めない・壊れているときは触らずに断る
+    let mut d = match read_strict(&words_path(work)) {
+        Ok(None) => Map::new(),
+        Ok(Some(Value::Object(m))) => m,
+        Ok(Some(_)) => anyhow::bail!("登録した単語のファイル（{}.json）の形が違うので、書かずに止めた", safe_name(work)),
+        Err(e) => anyhow::bail!("登録した単語のファイル（{}.json）が{e}ので、書かずに止めた", safe_name(work)),
     };
     // ほかの機械で登録した語（ファイルには無い）を外すときも、外したと記録する
     let shown = user_words(work).iter().any(|(w, r)| w == text && *r == reading);
@@ -289,14 +369,37 @@ pub fn toggle_word(work: &str, text: &str, reading: &str) -> anyhow::Result<bool
     Ok(added)
 }
 
-fn write_atomic(p: &Path, s: &str) -> anyhow::Result<()> {
+/// 仮のファイルへ書き、ディスクへ流し切ってから名前を替える（停電で空のファイルが残らないように）。
+/// 仮の名前は1回ごとに違う（エンジンが2つでも混ざらない）
+pub(crate) fn write_atomic(p: &Path, s: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(d) = p.parent() {
         fs::create_dir_all(d)?;
     }
-    let tmp = p.with_extension("json.tmp");
-    fs::write(&tmp, s)?;
-    fs::rename(&tmp, p)?;
-    Ok(())
+    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = p.with_file_name(format!("{name}.{}-{}.tmp", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let put = || -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(s.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        let mut left = 4;
+        loop {
+            match fs::rename(&tmp, p) {
+                Err(_) if left > 0 => {
+                    left -= 1;
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                r => return r,
+            }
+        }
+    };
+    let r = put();
+    if r.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(r?)
 }
 
 fn tsv_rows(p: &Path) -> Vec<Vec<String>> {
@@ -408,11 +511,38 @@ fn first_max(g: &Map<String, Value>) -> Option<(&String, f64)> {
     best
 }
 
+/// 記録の「語」の欄：[[読み, 書き方], …]
+fn pairs_of(v: &Value) -> Vec<(String, String)> {
+    v.as_array().map(|a| a.iter().filter_map(|p| Some((p[0].as_str()?.to_string(), p[1].as_str()?.to_string()))).collect()).unwrap_or_default()
+}
+
 impl Learn {
     pub fn load(work: &str) -> Self {
-        let path = paths::learn_dir().join(format!("{}.json", safe_name(work)));
+        Self::of(work, read_json(&Self::path_of(work)))
+    }
+    fn path_of(work: &str) -> PathBuf {
+        paths::learn_dir().join(format!("{}.json", safe_name(work)))
+    }
+    /// 足して書く前の読み直し。いま読めないときは Err（書かない）。壊れていたら脇へ残し、自分の足し書きの記録から組み直す
+    pub fn load_to_write(work: &str) -> anyhow::Result<Self> {
+        let path = Self::path_of(work);
+        let was = path.exists();
+        let o = read_map_to_write(&path)?;
+        let lost = was && !path.exists();
+        let mut l = Self::of(work, Some(Value::Object(o)));
+        if lost {
+            let al = uid_aliases();
+            for v in crate::record::own().iter().filter(|v| v["op"] == "選んだ" && same_work(&v["作品"], work, &al)) {
+                let ws = pairs_of(&v["語"]);
+                l.bump_own(v["読み"].as_str().unwrap_or(""), v["書き方"].as_str().unwrap_or(""), &ws);
+            }
+        }
+        Ok(l)
+    }
+    fn of(work: &str, file: Option<Value>) -> Self {
+        let path = Self::path_of(work);
         let (mut whole, mut words) = (Map::new(), Map::new());
-        if let Some(Value::Object(mut o)) = read_json(&path) {
+        if let Some(Value::Object(mut o)) = file {
             if let Some(Value::Object(w)) = o.remove("whole") {
                 whole = w;
             }
@@ -438,10 +568,7 @@ impl Learn {
         let al = uid_aliases();
         for v in crate::record::foreign() {
             if v["op"] == "選んだ" && same_work(&v["作品"], work, &al) {
-                let ws: Vec<(String, String)> = v["語"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|p| Some((p[0].as_str()?.to_string(), p[1].as_str()?.to_string()))).collect())
-                    .unwrap_or_default();
+                let ws = pairs_of(&v["語"]);
                 l.bump_view(v["読み"].as_str().unwrap_or(""), v["書き方"].as_str().unwrap_or(""), &ws);
             }
         }
@@ -452,6 +579,16 @@ impl Learn {
         o.insert("whole".into(), Value::Object(self.own_whole.clone()));
         o.insert("words".into(), Value::Object(self.own_words.clone()));
         write_atomic(&self.path, &serde_json::to_string(&Value::Object(o))?)
+    }
+    /// 自分の機械の1回分を足す（書く分と見る分の両方）
+    fn bump_own(&mut self, reading: &str, text: &str, ws: &[(String, String)]) {
+        Self::bump(&mut self.own_whole, reading, text);
+        let mut prev = String::new();
+        for (r, s) in ws {
+            Self::bump(&mut self.own_words, &format!("{prev}|{r}"), s);
+            prev = s.clone();
+        }
+        self.bump_view(reading, text, ws);
     }
     fn bump_view(&mut self, reading: &str, text: &str, ws: &[(String, String)]) {
         Self::bump(&mut self.whole, reading, text);
@@ -472,13 +609,7 @@ impl Learn {
     }
     pub fn add(&mut self, reading: &str, text: &str, words: &[crate::Word]) -> anyhow::Result<()> {
         let ws: Vec<(String, String)> = words.iter().map(|x| (x.r.clone(), x.s.clone())).collect();
-        Self::bump(&mut self.own_whole, reading, text);
-        let mut prev = String::new();
-        for (r, s) in &ws {
-            Self::bump(&mut self.own_words, &format!("{prev}|{r}"), s);
-            prev = s.clone();
-        }
-        self.bump_view(reading, text, &ws);
+        self.bump_own(reading, text, &ws);
         self.save()?;
         crate::record::append("選んだ", &self.work, reading, text, Some(&ws));
         Ok(())
@@ -609,7 +740,12 @@ pub fn shell_learning_len() -> u64 {
 /// 3つ目は、作品・アプリごとのファイル（`paths::shell_learnings_keyed`）から読んだ行の鍵（共通のファイルの行は None）
 pub fn shell_choices() -> Vec<(String, String, Option<String>)> {
     let mark = paths::learn_dir().join("殻の取り込み.json");
-    let old = read_json(&mark).unwrap_or(Value::Null);
+    // 印が読めないまま頭から読むと、同じ選びを2回足す。いま読めないなら次に回し、壊れていたら、いまの終わりから続ける
+    let (old, lost) = match read_strict(&mark) {
+        Ok(v) => (v.unwrap_or(Value::Null), false),
+        Err(Unread::Busy(_)) => return vec![],
+        Err(Unread::Broken) => (Value::Null, true),
+    };
     let main = paths::shell_learning();
     let mut others = Map::new();
     let mut main_at = old.get("bytes").and_then(Value::as_u64).unwrap_or(0);
@@ -620,7 +756,9 @@ pub fn shell_choices() -> Vec<(String, String, Option<String>)> {
         let from = if is_main { main_at } else { old.get("others").and_then(|o| o.get(&key)).and_then(Value::as_u64).unwrap_or(0) };
         let mut got = vec![];
         let end = read_choices(&p, from as usize, &mut got) as u64;
-        out.extend(got.into_iter().map(|(r, c)| (r, c, learn_key.clone())));
+        if !lost {
+            out.extend(got.into_iter().map(|(r, c)| (r, c, learn_key.clone())));
+        }
         if is_main {
             main_at = end;
         } else {
@@ -658,10 +796,8 @@ pub fn typo_refusals(reading: &str) -> i64 {
 }
 pub fn bump_typo_refusal(reading: &str) -> anyhow::Result<()> {
     let p = typo_refusal_path();
-    let mut o = match read_json(&p) {
-        Some(Value::Object(o)) => o,
-        _ => Map::new(),
-    };
+    let _lock = write_lock();
+    let mut o = read_map_to_write(&p)?;
     let n = o.get(reading).and_then(Value::as_i64).unwrap_or(0) + 1;
     o.insert(reading.to_string(), Value::from(n));
     write_atomic(&p, &serde_json::to_string(&Value::Object(o))?)
@@ -689,10 +825,12 @@ pub fn adopt_uid(name: &str, uid: &str) -> usize {
     if name.is_empty() || uid.is_empty() || name == uid {
         return 0;
     }
-    let mut al = uid_aliases();
-    if al.get(name).map(String::as_str) == Some(uid) {
+    if uid_aliases().get(name).map(String::as_str) == Some(uid) {
         return 0;
     }
+    let _lock = write_lock();
+    // いま読めないなら何もしない（次に作品が決まったときに、もう一度ここへ来る）
+    let Ok(mut al) = read_map_to_write(&paths::learn_dir().join("作品の番号.json")) else { return 0 };
     let mut moved = 0;
     let keep = paths::learn_dir().join("移す前");
     for (dir, tag) in [(paths::learn_dir(), "学習"), (paths::words_dir(), "単語"), (crate::textlearn::dir(), "文章")] {
@@ -706,9 +844,8 @@ pub fn adopt_uid(name: &str, uid: &str) -> usize {
             }
         }
     }
-    al.insert(name.to_string(), uid.to_string());
-    let m: Map<String, Value> = al.into_iter().map(|(k, v)| (k, Value::from(v))).collect();
-    let _ = write_atomic(&paths::learn_dir().join("作品の番号.json"), &Value::Object(m).to_string());
+    al.insert(name.to_string(), Value::from(uid));
+    let _ = write_atomic(&paths::learn_dir().join("作品の番号.json"), &Value::Object(al).to_string());
     moved
 }
 
@@ -717,6 +854,7 @@ mod tests {
     #[test]
     fn both_dictionary_heads_are_read() {
         assert!(super::dict_head("#novel-ime-dictionary v1"));
+        assert!(super::dict_head("#ime-dictionary v1"), "ほかのアプリの手引きに書く名前");
         assert!(super::dict_head("#rittoku-dictionary v1\r"));
         assert!(!super::dict_head("#other v1"));
     }
@@ -810,13 +948,13 @@ pub fn split_shell_learning(dry: bool) -> anyhow::Result<Value> {
     let dir = common.with_file_name("learning");
     fs::create_dir_all(&dir)?;
     let mark = paths::learn_dir().join("殻の取り込み.json");
-    let mut m = read_json(&mark).unwrap_or(serde_json::json!({}));
+    let mut m = read_strict(&mark).map_err(|e| anyhow::anyhow!("取り込みの印が{e}"))?.unwrap_or(serde_json::json!({}));
     if !m["others"].is_object() {
         m["others"] = serde_json::json!({});
     }
     for (k, ls) in &to {
         let p = dir.join(format!("{k}.jsonl"));
-        let mut body = fs::read_to_string(&p).unwrap_or_default();
+        let mut body = String::from_utf8(read_bytes(&p)?.unwrap_or_default())?;
         let was = body.len() as u64;
         // エンジンがまだ読んでいない行（前からあった分）は、読んでいない印のまま
         let read_before = m["others"].get(p.to_string_lossy().as_ref()).and_then(Value::as_u64).unwrap_or(0);

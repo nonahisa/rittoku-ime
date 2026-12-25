@@ -407,6 +407,23 @@ pub fn load(path: &Path) -> Vec<Entry> {
         .unwrap_or_default()
 }
 
+/// rittoku: `load` と同じだが、読めなかったときは訳を返す（「無い」は空）。書き直す前と、画面に出すときに使う：
+/// 読めないのを空として見せると、1語足して保存しただけで、前の単語が全部消える
+pub fn load_strict(path: &Path) -> std::io::Result<Vec<Entry>> {
+    let mut left = 4;
+    loop {
+        match std::fs::read_to_string(path) {
+            Ok(t) => return Ok(parse(&t).0),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if left == 0 || e.kind() == std::io::ErrorKind::InvalidData => return Err(e),
+            Err(_) => {
+                left -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+    }
+}
+
 /// Write `entries` to `path`.
 pub fn save(path: &Path, entries: &[Entry]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {

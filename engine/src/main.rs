@@ -188,6 +188,9 @@ fn main() -> Result<()> {
     }
     // IME の殻（setsuna の TSF の部品）から setsuna-engine の代わりに起こされたとき（--manifest が付く）
     if args.iter().any(|x| x == "--manifest" || x.starts_with("--manifest=")) {
+        if args.get(1).is_some_and(|x| x == "serve") {
+            novel_ime_core::paths::drop_inherited_trial();
+        }
         let ca = novel_ime_core::compat::Args::parse(&args[2..]);
         match args.get(1).map(String::as_str) {
             #[cfg(windows)]

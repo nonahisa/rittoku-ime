@@ -262,6 +262,11 @@ pub(super) struct ContextState {
     /// rittoku: エンジンが答えに添えた書く向き（原稿エディターの知らせ）。答えのたびに入れ直し、形の見立て（`vertical`）より先に使う。
     /// 縦書きの原稿エディターは、形でもアプリの答えでも横書きと見分けられない（窓の確かめ）
     pub(super) told_vertical: Option<bool>,
+    /// rittoku: エンジンの最後の答えに付いていた書く向き。`told_vertical` と違い、キーがアプリへ流れても消さない
+    /// （括弧の対の矢印に使う：改行のすぐあとの「 では、次の答えがまだ無い）
+    pub(super) last_told_vertical: Option<bool>,
+    /// rittoku: 最後に括弧の対を足したとき、字の形が縦書きだったか（`step_out_vertical`）
+    pub(super) pair_vertical: bool,
     /// rittoku: すぐ前の確定の知らせの番号（次の確定の `follows`。キーがアプリへ行く・欄が替わる・Escape で切れる）
     pub(super) last_notice: Option<u64>,
     /// rittoku: 知らせた確定の番号と、カーソルのすぐ前に残っているはずの字（Backspace で消したことを知らせるため。メモリーだけ）
@@ -336,6 +341,8 @@ impl BridgeConfig {
     pub(super) fn from_frontend(frontend: &crate::config::FrontendCfg) -> Self {
         // rittoku: 記号で文節を切るか（元の 3df15d4 と同じく、segments の切り替えに渡す）
         crate::segments::set_symbol_segments(frontend.symbol_segments);
+        // rittoku: 日付・時刻の候補を切ったら、エンジンの足す分も止める（頼みに添える）
+        crate::child_daemon::set_no_dates(!frontend.date_time_candidates);
         Self {
             symbol_width: frontend.symbol_width,
             char_rules: CharRules::from_frontend(frontend),

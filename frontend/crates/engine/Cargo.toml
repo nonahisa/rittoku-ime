@@ -3,7 +3,7 @@ name = "setsuna-engine"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-version = "0.3.2"
+version = "0.4.0"
 description = "Inference-only kana-kanji conversion engine: a CTC-NAT model (its weights for the engine's own implementation), loaded through a manifest, run as proposal -> CTC beam (or AR decoder) -> candidates, as a library or a stdio daemon."
 
 [lib]
@@ -23,6 +23,7 @@ anyhow.workspace = true
 clap = { workspace = true, features = ["derive"] }
 serde.workspace = true
 serde_json.workspace = true
+unicode-normalization = "0.1"
 
 # `serve`: the pipe shared with the IME's client (setsuna-core) and its server loop.
 [target.'cfg(windows)'.dependencies]

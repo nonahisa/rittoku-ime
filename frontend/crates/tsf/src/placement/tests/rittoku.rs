@@ -72,3 +72,17 @@ fn the_apps_word_for_vertical_writing_comes_before_the_shape() {
     assert_eq!(writing_direction_with(Some(false), shape(14, 29), 1), None);
     assert_eq!(writing_direction_with(Some(false), column(1000, 100, 3), 3), Some(true));
 }
+
+/// 括弧の対の矢印：1字・カーソルの形で、縦書きの原稿エディターと横書きの欄を見分ける
+#[test]
+fn one_char_or_a_caret_tells_the_writing_direction() {
+    for (w, h) in [(35, 16), (35, 19)] {
+        assert_eq!(direction_of_one(w, h), Some(true), "縦書き {w}x{h}");
+    }
+    for (w, h) in [(19, 35), (14, 29), (15, 30), (1, 35), (0, 20)] {
+        assert_eq!(direction_of_one(w, h), Some(false), "横書き {w}x{h}");
+    }
+    for (w, h) in [(0, 0), (0, 1), (0, 2), (1, 1), (20, 20), (18, 20), (-5, -5)] {
+        assert_eq!(direction_of_one(w, h), None, "分からない {w}x{h}");
+    }
+}

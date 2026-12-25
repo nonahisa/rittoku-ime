@@ -36,7 +36,8 @@ pub struct ActionEditSession {
     pub(crate) pair_caret: Rc<RefCell<Option<(ITfRange, ITfRange)>>>,
     /// オリジナルIME：括弧の対で足した閉じ括弧の数と、縦書きか（アプリが答えたとき）。Chromium は IME からの
     /// カーソルの置き直しを受けないので、呼び手が矢印のキーをこの数だけ送る（key_event_sink::send_pair_arrows）
-    pub(crate) pair_arrows: Rc<Cell<Option<(u32, Option<bool>)>>>,
+    /// 矢印の数・アプリの答えの向き・字の形の向き
+    pub(crate) pair_arrows: Rc<Cell<Option<(u32, Option<bool>, Option<bool>)>>>,
     /// rittoku: 再変換：打つ字をこの範囲（選んだ字）の上に始める
     pub(crate) start_range: Option<ITfRange>,
     /// rittoku: 再変換の元の字を戻す確定：括弧の対を足さず、そのまま書く
@@ -256,16 +257,7 @@ impl ActionEditSession {
     /// ManuallyDrop, released here once SetSelection took its own (left
     /// there, one range stayed behind at each preedit update).
     unsafe fn select(&self, ec: u32, caret: ITfRange) -> Result<()> {
-        let mut sel = [TF_SELECTION {
-            range: core::mem::ManuallyDrop::new(Some(caret)),
-            style: TF_SELECTIONSTYLE {
-                ase: TF_AE_END,
-                fInterimChar: FALSE,
-            },
-        }];
-        let result = unsafe { self.context.SetSelection(ec, &sel) };
-        unsafe { core::mem::ManuallyDrop::drop(&mut sel[0].range) };
-        result
+        unsafe { select_in(&self.context, ec, caret) }
     }
 
     /// Put the caret `chars` chars into the preedit `text` (the user moved
@@ -403,6 +395,24 @@ impl ActionEditSession {
                     } else if text.chars().any(|c| crate::pairs::closer_of(c).is_some()) {
                         setsuna_core::diagnostics::log(format!("pair: none line={head}"));
                     }
+                    // rittoku: 縦書きかは、書き替える前の、変換中の先頭の1字の形で見る
+                    // 使うのは矢印を送る Chromium だけなので、ほかのアプリでは測らない
+                    let shape = if closers.is_empty()
+                        || crate::tsf::key_event_sink::chromium_host(&self.context).is_none()
+                    {
+                        None
+                    } else {
+                        // 測れなくても、確定は止めない
+                        (|| -> Result<ITfRange> {
+                            let one = range.Clone()?;
+                            one.Collapse(ec, TF_ANCHOR_START)?;
+                            let mut moved = 0i32;
+                            one.ShiftEnd(ec, 1, &mut moved, core::ptr::null())?;
+                            Ok(one)
+                        })()
+                        .ok()
+                        .and_then(|one| shape_vertical(&self.context, ec, &one))
+                    };
                     let wide: Vec<u16> =
                         text.encode_utf16().chain(closers.encode_utf16()).collect();
                     range.SetText(ec, 0, &wide)?;
@@ -430,6 +440,7 @@ impl ActionEditSession {
                         self.pair_arrows.set(Some((
                             closers.chars().count() as u32,
                             vertical_at(&self.context, ec, &caret),
+                            shape,
                         )));
                     }
                     self.select(ec, caret)?;
@@ -439,19 +450,26 @@ impl ActionEditSession {
         self.end_composition(ec)?;
         // 変換の終わりでカーソルを字の終わりへ寄せるアプリがあるので、閉じ括弧を足したときは置き直す
         if let Some(caret) = caret_after {
-            let sel = TF_SELECTION {
-                range: core::mem::ManuallyDrop::new(Some(caret)),
-                style: TF_SELECTIONSTYLE {
-                    ase: TF_AE_END,
-                    fInterimChar: FALSE,
-                },
-            };
             unsafe {
-                let _ = self.context.SetSelection(ec, &[sel]);
+                let _ = self.select(ec, caret);
             }
         }
         Ok(())
     }
+}
+
+/// rittoku: `caret` へ選びを置き、渡した範囲を放す（TF_SELECTION の範囲は ManuallyDrop で、放さないと1回ごとに1つ残る）
+pub(crate) unsafe fn select_in(context: &ITfContext, ec: u32, caret: ITfRange) -> Result<()> {
+    let mut sel = [TF_SELECTION {
+        range: core::mem::ManuallyDrop::new(Some(caret)),
+        style: TF_SELECTIONSTYLE {
+            ase: TF_AE_END,
+            fInterimChar: FALSE,
+        },
+    }];
+    let result = unsafe { context.SetSelection(ec, &sel) };
+    unsafe { core::mem::ManuallyDrop::drop(&mut sel[0].range) };
+    result
 }
 
 /// オリジナルIME：括弧の対の Backspace（両方消す）と Enter（閉じ括弧の後ろへ出る）
@@ -492,14 +510,7 @@ pub(crate) fn apply_pair_key(
                         range.Collapse(ec, TF_ANCHOR_END)?;
                     }
                 }
-                let sel = TF_SELECTION {
-                    range: core::mem::ManuallyDrop::new(Some(range)),
-                    style: TF_SELECTIONSTYLE {
-                        ase: TF_AE_END,
-                        fInterimChar: FALSE,
-                    },
-                };
-                self.context.SetSelection(ec, &[sel])?;
+                select_in(&self.context, ec, range)?;
                 self.done.set(true);
                 Ok(())
             })

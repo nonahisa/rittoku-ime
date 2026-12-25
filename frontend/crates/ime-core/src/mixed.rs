@@ -773,7 +773,8 @@ impl MixedModel {
                     .map(|u| span.start + u.start)
                     // a laugh after Japanese (`ねw`, `だよww`), not the end
                     // of a word (`new`): no English word ends so after kana
-                    .filter(|&l| !trailing_laugh(&chars, span.start, l))
+                    // rittoku: 区切りの頭からが英単語（few）なら、笑いではない
+                    .filter(|&l| !trailing_laugh(&chars, span.start, l) || self.word_to_w(&chars, span.start, l))
                     .collect();
                 let two = self.params.letter_word_floor2 > 0.0;
                 for &l in &left {
@@ -791,6 +792,10 @@ impl MixedModel {
                                 self.params.letter_word_floor
                             };
                             if !self.known(&word).is_some_and(|f| f >= floor) {
+                                continue;
+                            }
+                            // rittoku: もっと長い英単語の中の2字（took の ok）は取り出さない
+                            if b - a == 2 && self.inside_a_longer_word(&chars, *span, a, b) {
                                 continue;
                             }
                             let mut mask = vec![None; chars.len()];
@@ -1322,7 +1327,9 @@ impl MixedModel {
                     && chars[unit.start].eq_ignore_ascii_case(&'w')
                     && trailing_laugh(chars, 0, unit.start)
                     && laugh_ends(chars, unit.start, last)
-                    && (kana_seen >= 2 || laugh_run(chars, unit.start) >= 2) =>
+                    && (kana_seen >= 2 || laugh_run(chars, unit.start) >= 2)
+                    // rittoku: 英単語の終わりの w（few・window）は笑いではない
+                    && !self.word_to_w(chars, 0, unit.start) =>
                 {
                     let first =
                         unit.start == 0 || !chars[unit.start - 1].eq_ignore_ascii_case(&'w');

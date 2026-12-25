@@ -40,6 +40,14 @@ pub fn reorder_req() -> u64 {
 /// オリジナルIME：いまのアプリの名前と窓の題名（キーを受けるたびに TSF の側が書き替える）
 pub(crate) static APP_HINT: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
 
+/// Rittoku IME：設定で「日付・時刻の変換候補」を切ってあるか（ブリッジが設定を読むたびに置く。頼みの `no_dates`）
+pub(crate) static NO_DATES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Rittoku IME：`NO_DATES` を置く
+pub fn set_no_dates(off: bool) {
+    NO_DATES.store(off, Ordering::SeqCst);
+}
+
 /// 六徳 IME：溜めておく確定の知らせの数（エンジンが答えないあいだに増えた分は、古いものから捨てる）
 pub(crate) const NOTICES: usize = 16;
 

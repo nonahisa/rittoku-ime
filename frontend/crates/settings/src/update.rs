@@ -290,17 +290,25 @@ fn state(root: &Path, st: &Value, status: Option<String>) -> Value {
     })
 }
 
+/// 失敗した・断ったときの答え（画面はその文を赤い太字にする）
+fn failed(mut v: Value, bad: bool) -> Value {
+    v["failed"] = json!(bad);
+    v
+}
+
 /// 確かめる（`force`：作者が押した。押していなければ1日に1回まで、置き場が決まっていて入れているときだけ）
 fn check(root: &Path, force: bool) -> Value {
     let mut st = load(root);
     let Some(repo) = repository(&st) else {
-        return state(root, &st, force.then(|| "配る置き場がまだ決まっていないので、確かめられません".into()));
+        return failed(state(root, &st, force.then(|| "配る置き場がまだ決まっていないので、確かめられません".into())), force);
     };
     if !force && (!enabled(&st) || now().saturating_sub(st["last_check"].as_u64().unwrap_or(0)) < DAY_SECS) {
         return state(root, &st, None);
     }
     st["last_check"] = json!(now());
-    let status = match fetch_card(&repo) {
+    let card = fetch_card(&repo);
+    let bad = card.is_err();
+    let status = match card {
         Ok(c) => {
             let msg = if is_newer(&c.version, &installed_version(root)) { None } else { Some("いまの版が最新です".to_string()) };
             st["found"] = card_json(&c);
@@ -310,7 +318,7 @@ fn check(root: &Path, force: bool) -> Value {
         Err(e) => force.then(|| format!("{e}。時間をおいて［更新確認］を押してください")),
     };
     let _ = store(root, &st);
-    state(root, &st, if force { status } else { None })
+    failed(state(root, &st, if force { status } else { None }), force && bad)
 }
 
 /// 取ってきて照らす。合えば道を返す
@@ -344,21 +352,46 @@ fn run_installer(path: &Path) -> Result<(), String> {
     std::process::Command::new(path).spawn().map(|_| ()).map_err(|e| format!("インストーラーを起こせませんでした（{e}）"))
 }
 
-/// 前の版へ戻す台本（インストーラーが入れた `前の版へ戻す.ps1`）を動かす
-fn roll_back(root: &Path) -> Result<(), String> {
-    let script = root.join("前の版へ戻す.ps1");
-    if !script.is_file() || !root.join("前の版").is_dir() {
+/// 部品の置き場（Program Files）へ移った版。これより前の版は、作者の置き場（%LOCALAPPDATA%）に部品を置いていて、いまのエンジンとモデルの形も違う
+const PARTS_MOVED: (u64, u64) = (0, 7);
+
+/// 戻す先の版と台本。`parts` は、いま動いている設定のアプリの隣（部品の置き場）。
+/// 0.7 より前の作者の置き場（`%LOCALAPPDATA%\rittoku-ime`）にも同じ名前の台本と `前の版` が残っていることがあるが、使わない：
+/// それで戻すと、設定がそのころのモデルを指し、かなしか打てなくなる（レビュー。0.11.7 までのこのボタンは、そちらを動かしていた）
+fn roll_back_target(parts: &Path) -> Result<(String, PathBuf), String> {
+    let (script, prev) = (parts.join("前の版へ戻す.ps1"), parts.join("前の版"));
+    if !script.is_file() || !prev.is_dir() {
         return Err("前の版が残っていません".into());
     }
-    if std::env::var_os("RITTOKU_UPDATE_NO_RUN").is_some() {
-        return Ok(());
+    let version = installed_version(&prev);
+    let mut n = version.split(['.', '-']).map(|x| x.parse::<u64>().ok());
+    match (n.next().flatten(), n.next().flatten()) {
+        (Some(a), Some(b)) if (a, b) >= PARTS_MOVED => Ok((version, script)),
+        _ => Err(format!("前の版（{version}）は古い形なので、ここからは戻せません")),
     }
-    std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(&script)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("前の版へ戻す台本を起こせませんでした（{e}）"))
+}
+
+/// 台本を管理者として起こす命令（部品の置き場は管理者だけが書ける。スタートメニューの「前の版へ戻す」と同じ形）
+fn roll_back_command(script: &Path) -> String {
+    let script = script.display().to_string().replace('\'', "''");
+    format!("Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"{script}\"'")
+}
+
+/// 前の版へ戻す台本（インストーラーが部品の置き場に入れた `前の版へ戻す.ps1`）を動かす。戻りは、戻す先の版
+fn roll_back() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("設定のアプリの場所が分かりません（{e}）"))?;
+    let (version, script) = roll_back_target(exe.parent().ok_or("設定のアプリの場所が分かりません")?)?;
+    if std::env::var_os("RITTOKU_UPDATE_NO_RUN").is_some() {
+        return Ok(version);
+    }
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &roll_back_command(&script)]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // 管理者の確認を出すだけの窓は見せない
+    }
+    cmd.spawn().map(|_| version).map_err(|e| format!("前の版へ戻す台本を起こせませんでした（{e}）"))
 }
 
 /// 画面からの頼み：`update_load`（開いたとき。1日たっていれば確かめる）・`update_check`（今すぐ）・`update_save`（入れる／切る）・
@@ -384,7 +417,7 @@ pub fn handle(root: Option<PathBuf>, action: &str, message: &Value, proxy: &tao:
             let mut st = load(&root);
             st["enabled"] = json!(message["enabled"].as_bool().unwrap_or(false));
             let ok = store(&root, &st).is_ok();
-            Some(state(&root, &st, Some(if !ok { "保存できませんでした".into() } else if enabled(&st) { "更新の確かめを入れました（1日に1回まで）".into() } else { "更新の確かめを切りました".into() })))
+            Some(failed(state(&root, &st, Some(if !ok { "保存できませんでした".into() } else if enabled(&st) { "更新の確かめを入れました（1日に1回まで）".into() } else { "更新の確かめを切りました".into() })), !ok))
         }
         "update_skip" => {
             let mut st = load(&root);
@@ -395,23 +428,23 @@ pub fn handle(root: Option<PathBuf>, action: &str, message: &Value, proxy: &tao:
         "update_install" => later(Box::new(move || {
             let st = load(&root);
             let found = st["found"].clone();
-            let status = if found.is_null() {
-                "入れる版がありません".to_string()
+            let (bad, status) = if found.is_null() {
+                (true, "入れる版がありません".to_string())
             } else {
                 match download(&root, &found).and_then(|p| run_installer(&p).map(|_| p)) {
-                    Ok(_) => format!("{} のインストーラーを開きました。画面の案内に沿って進めてください（学習と設定は控えを取ってから入れ替えます）", found["version"].as_str().unwrap_or("")),
-                    Err(e) => e,
+                    Ok(_) => (false, format!("{} のインストーラーを開きました。画面の案内に沿って進めてください（学習と設定は控えを取ってから入れ替えます）", found["version"].as_str().unwrap_or(""))),
+                    Err(e) => (true, e),
                 }
             };
-            state(&root, &st, Some(status))
+            failed(state(&root, &st, Some(status)), bad)
         })),
         "update_back" => {
             let st = load(&root);
-            let status = match roll_back(&root) {
-                Ok(()) => "前の版へ戻す台本を開きました。開き直したアプリから前の版になります".to_string(),
-                Err(e) => e,
+            let (bad, status) = match roll_back() {
+                Ok(v) => (false, format!("{v} へ戻します。「ユーザー アカウント制御」で［はい］を押すと始まり、開き直したアプリから {v} になります")),
+                Err(e) => (true, e),
             };
-            Some(state(&root, &st, Some(status)))
+            Some(failed(state(&root, &st, Some(status)), bad))
         }
         _ => None,
     }
@@ -436,6 +469,30 @@ pub fn headless(root: Option<PathBuf>, force: bool, install: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 「前の版に復元」は、部品の置き場の1つ前の版へだけ戻す。0.7 より前の版・無いときは断る
+    #[test]
+    fn rolls_back_only_to_a_version_that_still_works() {
+        let d = std::env::temp_dir().join(format!("rittoku-rollback-{}", std::process::id()));
+        let prev = d.join("前の版");
+        std::fs::create_dir_all(&prev).unwrap();
+        assert!(roll_back_target(&d).is_err(), "台本が無い");
+        std::fs::write(d.join("前の版へ戻す.ps1"), "").unwrap();
+        assert!(roll_back_target(&d).is_err(), "版が分からない");
+        for (v, ok) in [("0.5.2", false), ("0.6.9", false), ("0.7.0", true), ("0.9.0-beta.14", true), ("0.11.7", true), ("1.0.0", true)] {
+            std::fs::write(prev.join("版.txt"), format!("\u{feff}{v}\r\n")).unwrap();
+            let r = roll_back_target(&d);
+            assert_eq!(r.is_ok(), ok, "{v}: {r:?}");
+            if let Ok((version, script)) = r {
+                assert_eq!((version.as_str(), script), (v, d.join("前の版へ戻す.ps1")));
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(
+            roll_back_command(Path::new(r"C:\Program Files\a'b\戻す.ps1")),
+            r#"Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\a''b\戻す.ps1"'"#
+        );
+    }
 
     #[test]
     fn versions_compare_by_number_and_an_unknown_install_is_older() {
@@ -511,6 +568,7 @@ mod tests {
         // 置き場が決まっていない：押しても送らない
         let v = check(&root, true);
         assert!(v["status"].as_str().unwrap().contains("配る置き場"));
+        assert_eq!((v["failed"].clone(), check(&root, false)["failed"].clone()), (json!(true), json!(false)), "押して断られたときだけ赤い字に");
         assert!(v["last_check"].is_null());
         // 決まっていても、切ってあれば開いたときは送らない
         store(&root, &json!({"v": 1, "repository": "owner/repo", "enabled": false})).unwrap();

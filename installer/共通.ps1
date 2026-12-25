@@ -130,6 +130,9 @@ function Install-Parts([string]$From, [string]$Root, [string[]]$Parts) {
 $script:ModelKeys = @("model_manifest", "analyzer_manifest", "corrector_manifest")
 # 0.7.0 から（部品とモデルを %ProgramFiles%\rittoku-ime へ移した）、部品の道も設定に書く。
 # 「節.鍵」の形（節を書かないものは [engine]）。前の版へ戻すとき、ここに並ぶ鍵を元の値へ戻す
+# 英日混在の表と重みの置き場。中身を替えるときは名前も替える：前のフォルダーが残り、前の版へ戻すと設定の道と一緒に前の重みへ戻る
+# （0.12.0 で params.txt を替えた。同じ名前のままだと、戻した 0.11.7 が新しい重みを読み、few・show・took が崩れた）
+$script:MixedDir = "mixed-v2"
 $script:PathKeys = @("model_manifest", "analyzer_manifest", "corrector_manifest", "engine_exe", "ort_dylib", "frontend.mixed_model", "lexicon.file")
 function Split-Key([string]$Key) { if ($Key -match '^([a-z_]+)\.(.+)$') { $Matches[1], $Matches[2] } else { "engine", $Key } }
 
@@ -263,7 +266,7 @@ function Get-ListModelConfig([string]$List, [string]$Root) {
   if ($cfg."lexicon.file") {
     $v["engine_exe"] = Join-Path $Root "rittoku-ime-core.exe"
     # ort_dylib は 0.8.0-beta.2 から書かない（ONNX Runtime を配らない。エンジンは zenz があるときだけ探す）
-    $v["frontend.mixed_model"] = Join-Path $Root "models\mixed"
+    $v["frontend.mixed_model"] = Join-Path $Root "models\$script:MixedDir"
     $v["lexicon.file"] = Join-Path (Join-Path $Root "models") ($cfg."lexicon.file" -replace '/', '\')
   }
   $v

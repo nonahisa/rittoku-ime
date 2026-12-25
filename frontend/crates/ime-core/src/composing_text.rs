@@ -351,6 +351,9 @@ struct MixedCache {
 
 const MIXED_CACHE_CAP: usize = 8;
 
+/// rittoku: z の前がかなで読み切れてしまう英単語のうち、日本語の言いよどみと取り違えにくい語（`ends_in_lone_z`）
+const ENGLISH_Z: [&str; 3] = ["quiz", "topaz", "whiz"];
+
 /// Chars of the text before the caret the mixed model looks at.
 const MIXED_BEFORE: usize = 32;
 
@@ -1136,6 +1139,48 @@ impl ComposingText {
         self.raw = raw;
         self.cursor = self.raw.chars().count();
         self.recompute(false);
+    }
+
+    /// rittoku: 打っている終わりの1字が、ローマ字の打ちかけの z だけか（`z.` で「……」、`z-` で「――」）。
+    /// z の前の字が、かなとして読み切れるときだけ（jazz・blitz・GHz は読み切れない）。「お……」「か……」のような言いよどみは
+    /// oz・kaz と同じ綴りなので、英単語かどうかは混在の判定に任せず、取り違えにくい語（`ENGLISH_Z`）だけを名指しで外す
+    pub fn ends_in_lone_z(&self) -> bool {
+        if self.ascii_mode_active || self.cursor != self.raw.chars().count() {
+            return false;
+        }
+        let Some(head) = self.raw.strip_suffix('z') else {
+            return false;
+        };
+        let letters = head.trim_end_matches(|c: char| c.is_ascii_alphabetic()).len();
+        let run = &head[letters..];
+        if run.is_empty() {
+            return true;
+        }
+        if ENGLISH_Z.iter().any(|w| run.ends_with(&w[..w.len() - 1])) {
+            return false;
+        }
+        let reads = |s: &str| !s.contains(|c: char| c.is_ascii_uppercase()) && romaji_to_kana(s).is_some();
+        // 続けて打った英単語のあとの日本語（Googleで）は、混在の判定が日本語と見た終わりの区切りだけを見る
+        // （z まで入れて英単語と読むなら違う：Leibniz）
+        reads(run)
+            || !self.ends_in_english()
+                && self
+                .with_cased_mixed(head, false, |_, spans| {
+                    let last = spans.last().filter(|s| s.lang == Lang::Ja)?;
+                    let tail: String = head.chars().skip(last.start).collect();
+                    Some(reads(&tail))
+                })
+                .flatten()
+                .unwrap_or(false)
+    }
+
+    /// rittoku: 打ちかけの z を落として、記号の組を入れる（`ends_in_lone_z` のとき）
+    pub fn replace_lone_z(&mut self, symbols: &str) {
+        self.raw.pop();
+        self.typed_raw.pop();
+        self.cursor = self.raw.chars().count();
+        self.recompute(false);
+        self.input_punctuation(symbols, None);
     }
 
     /// rittoku: 再変換の読みを、打つ字として丸ごと入れる（ず・づ の補正を当てない。`reset` まで）

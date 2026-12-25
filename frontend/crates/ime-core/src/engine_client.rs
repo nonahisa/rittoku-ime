@@ -80,6 +80,10 @@ pub struct AnalyzeRequest {
     pub context: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reading: Option<String>,
+    /// rittoku: 再変換の読みを頼む。エンジンは、覚えた確定・ルビ・登録した語・作品辞書から読みを引けたら、字を丸ごと1語にして返す
+    /// （引けなければふつうの解析。この欄を知らないエンジンも、ふつうの解析を返す）
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reconvert: bool,
 }
 
 impl AnalyzeRequest {
