@@ -436,8 +436,8 @@ pub fn save(path: &Path, entries: &[Entry]) -> std::io::Result<()> {
 /// (two saves within the clock's tick of each other differ in length, or
 /// in nothing that matters).
 type Stamp = Option<(SystemTime, u64)>;
-type Cached = Option<(PathBuf, Stamp, Arc<UserDict>)>;
-static SHARED: Mutex<Cached> = Mutex::new(None);
+type Known = (PathBuf, Stamp, Arc<UserDict>);
+static SHARED: Mutex<Option<Known>> = Mutex::new(None);
 
 /// The user dictionary of the default config directory, read again when
 /// the file changed (the settings GUI saves it while the IME runs).
@@ -454,9 +454,24 @@ pub fn shared() -> Option<Arc<UserDict>> {
             return Some(d.clone());
         }
     }
-    let dict = Arc::new(UserDict::new(&load(&path)));
-    *cache = Some((path, stamp, dict.clone()));
+    let before = cache.take().filter(|(p, _, _)| *p == path);
+    let now = read_again(path, stamp, before);
+    let dict = now.2.clone();
+    *cache = Some(now);
     Some(dict)
+}
+
+/// rittoku: 元の 6aa742c7。ファイルが替わったので読み直す。読めないとき（ほかのプログラムがつかんでいるなど）は、空の辞書を覚えず、
+/// 前に読めた単語と前の印のままにする（印が違うので、次に使うときにまた読む）。待たない（打鍵の途中で呼ばれる）
+fn read_again(path: PathBuf, stamp: Stamp, before: Option<Known>) -> Known {
+    match std::fs::read_to_string(&path) {
+        Ok(t) => (path, stamp, Arc::new(UserDict::new(&parse(&t).0))),
+        // 無くなった：空にする
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            (path, None, Arc::new(UserDict::new(&[])))
+        }
+        Err(_) => before.unwrap_or_else(|| (path, None, Arc::new(UserDict::new(&[])))),
+    }
 }
 
 #[cfg(test)]

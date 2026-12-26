@@ -55,6 +55,7 @@ impl EngineBridge {
     /// client keeps the latest only.
     fn take_result(&mut self) -> Option<EngineResult> {
         let result = self.client.as_ref()?.take_latest()?;
+        self.unanswered = false;
         // rittoku: 書く向きの知らせは、並べる前に入れる（この答えの、記号の隣の数字から効かせる）
         self.ctx.told_vertical = result.vertical;
         self.ctx.last_told_vertical = result.vertical;
@@ -550,21 +551,36 @@ impl EngineBridge {
             return;
         }
         let deadline = Instant::now() + ENTER_WAIT;
-        while self.comp.list_reading != reading {
+        // rittoku: 元の 402cddc6・21d7d9d3。頼んだ変換が途中にあるときだけ待つ（「n」を Backspace で消したあとは、頼んでいないのに1秒待っていた）。
+        // 一度答えが来なかったエンジンは、次に答えが来るまで待たない（もう届いている答えだけは受け取る）
+        while self.comp.list_reading != reading && self.asked_for(&reading) {
             let Some(client) = self.client.as_ref() else {
                 return;
             };
             if !client.is_ready() || !client.is_alive() {
                 return;
             }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() || !client.wait_latest(left) {
+            let left = if self.unanswered {
+                Duration::ZERO
+            } else {
+                deadline.saturating_duration_since(Instant::now())
+            };
+            if !client.wait_latest(left) {
                 crate::diagnostics::log("enter: the conversion did not come in time");
+                self.unanswered = true;
                 return;
             }
             // what it shows is committed next: its actions go
             let _ = self.apply_engine_result();
         }
+    }
+
+    /// Whether the conversion of `reading` is on its way.
+    fn asked_for(&self, reading: &str) -> bool {
+        self.comp
+            .live_out
+            .as_ref()
+            .is_some_and(|(_, out)| out == reading)
     }
 
     /// オリジナルIME：手が止まった：読みが変わっていなければ、zenz の並べ直しを頼む（答えは apply_engine_result で入れ替える）
@@ -614,14 +630,13 @@ impl EngineBridge {
             return Vec::new();
         }
         let reading = self.composing.live_reading();
-        let out = |b: &Self| b.comp.live_out.as_ref().is_some_and(|(_, r)| *r == reading);
-        if !out(self) {
+        if !self.asked_for(&reading) {
             return Vec::new();
         }
         let deadline = Instant::now() + budget;
         let mut actions = Vec::new();
         // until it is in, or came and was not taken
-        while self.comp.list_reading != reading && out(self) {
+        while self.comp.list_reading != reading && self.asked_for(&reading) {
             let Some(client) = self.client.as_ref() else {
                 break;
             };

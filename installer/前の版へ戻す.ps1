@@ -17,7 +17,7 @@ if ($Trial) { Assert-TrialPlaces -Root $Root -Roaming $Roaming; Assert-TrialPlac
 
 $prev = Join-Path $Root "前の版"
 $parts = @(Get-InstalledParts -Root $prev)
-if (-not (Test-Path -LiteralPath $prev) -or -not $parts) { Say "前の版がありません：$prev"; exit 1 }
+if (-not (Test-Path -LiteralPath $prev) -or -not $parts) { Say "前のバージョンがありません：$prev"; exit 1 }
 $to = Get-InstalledVersion -Root $prev
 $now = Get-InstalledVersion -Root $Root
 
@@ -45,7 +45,7 @@ if (Test-Path -LiteralPath $prevCfgFile) {
 if (-not $Trial -and -not $NoStop) {
   Get-Process rittoku-ime-core -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Root*" -or $_.Path -like "$UserRoot*" } | ForEach-Object { try { $_.Kill(); $_.WaitForExit(5000) | Out-Null } catch {} }
 }
-Say "前の版へ戻します（$now → $to）"
+Say "前のバージョンに戻します（$now → $to）"
 # 台本（.ps1）は戻さず、いまの版のものを残す。前の版の台本は新しい作り（シムの core.txt など）を知らないので、
 # それで「もう一度戻す」と、版は戻っても core.txt が古い本体を指したままになった（通しの試しで見つけた）
 $changed = Install-Parts -From $prev -Root $Root -Parts @($parts | Where-Object { $_ -notlike "*.ps1" })
@@ -59,7 +59,7 @@ if (Test-Path -LiteralPath (Join-Path $prev "設定の控え\一覧.json")) {
   if ($nr -gt 0) { Say "設定（$nr 個）を、$now を入れる前のものへ戻しました（$now を入れたあとに変えた設定は、$to では元のままです）" }
 }
 if ($prevCfg) {
-  Write-ModelConfig -Roaming $Roaming -Values $prevCfg; Say "設定のモデルの道を前の版のものへ戻しました"
+  Write-ModelConfig -Roaming $Roaming -Values $prevCfg; Say "設定のモデルの場所を前のバージョンのものへ戻しました"
   # 管理者のアプリが読む一覧も、戻した道へ（最初の設定の値）
   $first = @($prevCfg.Values)[0]
   if ($first -and $first["engine_exe"]) { Write-InstalledToml -Root $Root -Cfg $first }

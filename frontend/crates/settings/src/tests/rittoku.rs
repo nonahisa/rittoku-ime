@@ -256,3 +256,20 @@ fn a_save_that_failed_is_shown_in_red() {
     assert!(bad["status"].as_str().unwrap().starts_with("保存できませんでした"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 画面に出る文に、開発の中だけの言い回しを混ぜない（D0051「全製品、次の版から順に」）。
+/// 言い換え：版 → バージョン、札 → 更新の情報、控え → バックアップ、置き場 → フォルダー・配布ページ
+#[test]
+fn the_screen_does_not_use_words_of_the_workshop() {
+    const WORDS: [&str; 12] = ["いまの版", "この版", "次の版", "前の版", "新しい版", "版が", "の札", "関所", "控え", "道具", "作業場", "置き場"];
+    let shown = |t: &str| !t.starts_with("//") && !t.starts_with("/*") && !t.starts_with('*') && !t.starts_with("<!--");
+    for (name, text) in [("index.html", INDEX), ("update.rs", include_str!("../update.rs").split("mod tests").next().unwrap())] {
+        for (i, l) in text.lines().enumerate().filter(|(_, l)| shown(l.trim())) {
+            // 部品の置き場にあるフォルダーとファイルの名前は、画面の文ではない
+            let l = l.split(" // ").next().unwrap().replace("前の版へ戻す.ps1", "").replace("\"前の版\"", "");
+            for w in WORDS {
+                assert!(!l.contains(w), "{name}:{} に「{w}」：{}", i + 1, l.trim());
+            }
+        }
+    }
+}

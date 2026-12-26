@@ -26,6 +26,8 @@ struct MockState {
     /// Readings answered as soon as they are dispatched, within the
     /// wait of Enter (`wait_latest`).
     answers: RefCell<HashMap<String, Vec<String>>>,
+    /// How many times a wait longer than none was made (`wait_latest`).
+    waits: std::cell::Cell<usize>,
 }
 
 /// In-memory `EngineClient` for phase-machine tests. Cloning shares the
@@ -108,7 +110,10 @@ impl EngineClient for MockClient {
             });
         }
     }
-    fn wait_latest(&self, _timeout: std::time::Duration) -> bool {
+    fn wait_latest(&self, timeout: std::time::Duration) -> bool {
+        if !timeout.is_zero() {
+            self.state.waits.set(self.state.waits.get() + 1);
+        }
         !self.state.answers.borrow().is_empty() && self.state.next.borrow().is_some()
     }
     fn dispatch_more(&self, req_id: u64, context: &str, reading: &str, continue_beam: u32) {

@@ -247,6 +247,8 @@ pub struct EngineBridge {
     reorder: Option<Reorder>,
     /// オリジナルIME：最後に送った並べ直しの頼みの番号（このブリッジの）
     reorder_sent: u64,
+    /// Enter が待っても答えが来なかった（次に答えが来るまで、Enter は待たない）
+    unanswered: bool,
     /// 六徳 IME：先読みの係（無ければ先読みなし）と、手が止まったら頼む先読み・最後に送った頼みの番号
     sakiyomi: Option<Box<dyn crate::sakiyomi::SakiyomiClient>>,
     saki: Option<Reorder>,
@@ -301,6 +303,7 @@ impl EngineBridge {
             predictor: None,
             reorder: None,
             reorder_sent: 0,
+            unanswered: false,
             sakiyomi: None,
             saki: None,
             saki_sent: 0,

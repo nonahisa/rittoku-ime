@@ -347,7 +347,7 @@ fn main() -> wry::Result<()> {
                                 let now = chrono::Local::now().naive_local();
                                 report::build(&p, hours, now, &report::make_id(now), &report::machine_names())
                             }
-                            None => Err("記録の置き場が分かりません".into()),
+                            None => Err("記録のフォルダーが分かりません".into()),
                         };
                         let _ = proxy.send_event(UserEvent::Report(r));
                     });

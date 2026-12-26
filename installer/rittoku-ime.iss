@@ -65,10 +65,14 @@ Source: "{#Payload}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 ; 言語の一覧（Win＋Space）の印。下の 3c が部品の置き場へ写す（部品ではないので、前の版へ戻しても残る）
 Source: "{#SourcePath}..\アイコン\rittoku-ime.ico"; DestDir: "{app}"; Flags: ignoreversion
 
+[InstallDelete]
+; 0.12.2 までの名前のショートカット。名前を替えたので、古いほうを消す
+Type: files; Name: "{userprograms}\Rittoku IME\前の版へ戻す.lnk"; Check: not IsTrial
+
 [Icons]
 Name: "{userprograms}\Rittoku IME\Rittoku IME 設定"; Filename: "{commonpf64}\rittoku-ime\rittoku-ime-settings.exe"; Check: not IsTrial
 ; 前の版へ戻すは Program Files に書くので、管理者として開く（［はい］が出る）
-Name: "{userprograms}\Rittoku IME\前の版へ戻す"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File ""{commonpf64}\rittoku-ime\前の版へ戻す.ps1""'"""; IconFilename: "{commonpf64}\rittoku-ime\rittoku-ime-settings.exe"; Check: not IsTrial
+Name: "{userprograms}\Rittoku IME\前のバージョンに戻す"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File ""{commonpf64}\rittoku-ime\前の版へ戻す.ps1""'"""; IconFilename: "{commonpf64}\rittoku-ime\rittoku-ime-settings.exe"; Check: not IsTrial
 
 [Code]
 // 試し：/RITTOKUTRIAL=<置き場> を付けて開くと、<置き場>\root と <置き場>\roaming へ入れる（台本に -Trial を付け、本物の置き場を断らせる）。
@@ -226,7 +230,7 @@ begin
     Exit;
   end;
   if Code <> 0 then begin
-    MsgBox('モデルと辞書を取れませんでした。前の版のまま動きます。つながりを確かめてから、インストーラーをもう一度開いてください。', mbError, MB_OK);
+    MsgBox('モデルと辞書を取れませんでした。前のバージョンのまま動きます。つながりを確かめてから、インストーラーをもう一度開いてください。', mbError, MB_OK);
     Exit;
   end;
   // 2. 部品と設定のモデルの道を入れ替える
@@ -238,9 +242,9 @@ begin
   end;
   // 4：部品は替わったが、打つ側の本体が前のまま（0.11.0 が黙って半分だけ入った）。成功と言わずに伝える
   if Code = 4 then
-    MsgBox('新しい本体を確かめられなかったので、文字を打つ部分は前のバージョンのままです。スタートメニューの「前の版へ戻す」で、全部を前のバージョンにそろえてください。', mbError, MB_OK);
+    MsgBox('新しい本体を確かめられなかったので、文字を打つ部分は前のバージョンのままです。スタートメニューの「前のバージョンに戻す」で、全部を前のバージョンにそろえてください。', mbError, MB_OK);
   if (Code <> 0) and (Code <> 2) and (Code <> 4) then begin
-    MsgBox('部品を入れ替えられませんでした（' + IntToStr(Code) + '）。前の版のまま動きます。', mbError, MB_OK);
+    MsgBox('部品を入れ替えられませんでした（' + IntToStr(Code) + '）。前のバージョンのまま動きます。', mbError, MB_OK);
     Exit;
   end;
   // 3. IME の登録（初めて入れるとき、または登録が別の DLL を指しているときだけ）
@@ -318,7 +322,7 @@ begin
   Dll := RegisteredDll;
   // 登録がこの置き場の DLL を指していなければ、外す登録は無い
   if (Dll = '') or (Pos(Lowercase(Root + '\'), Lowercase(Dll)) <> 1) then Exit;
-  if MsgBox('IME の登録を外します。学習・設定・控えは残ります。', mbConfirmation, MB_OKCANCEL) <> IDOK then begin
+  if MsgBox('IME の登録を外します。学習・設定・バックアップは残ります。', mbConfirmation, MB_OKCANCEL) <> IDOK then begin
     Result := False;
     Exit;
   end;

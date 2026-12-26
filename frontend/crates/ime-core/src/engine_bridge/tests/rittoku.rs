@@ -1618,3 +1618,53 @@ fn stepping_out_uses_the_last_vertical_pair_shape() {
     bridge.ctx.last_told_vertical = Some(true);
     assert_eq!(bridge.step_out_vertical(Some(false), None), Some(true));
 }
+
+/// 「n」を打って Backspace で消したあとの Enter は、頼んでいない変換を待たない（元の 402cddc6。1秒止まっていた）
+#[test]
+fn enter_waits_for_no_conversion_that_was_not_asked_for() {
+    let (mut bridge, mock) = bridge_with_mock();
+    type_str(&mut bridge, "kasano");
+    mock.set_result("かさの", &["傘の", "笠の"]);
+    bridge.apply_async_result();
+    type_str(&mut bridge, "n");
+    mock.set_result("かさのん", &["傘のん"]);
+    bridge.apply_async_result();
+    bridge.handle_backspace();
+    assert_eq!(bridge.handle_enter().actions, vec![Action::Commit { text: "傘の".into() }]);
+    assert_eq!(mock.state.waits.get(), 0);
+    // 頼んだ変換が途中のときは、今までどおり待つ
+    type_str(&mut bridge, "kasano");
+    bridge.handle_enter();
+    assert_eq!(mock.state.waits.get(), 1);
+}
+
+/// 答えないエンジンを待つのは1回だけ。答えが来たら、また待つ（元の 21d7d9d3）
+#[test]
+fn an_engine_that_left_one_enter_waiting_is_not_waited_for_until_it_answers() {
+    let (mut bridge, mock) = bridge_with_mock();
+    for _ in 0..3 {
+        type_str(&mut bridge, "kasano");
+        assert_eq!(bridge.handle_enter().actions, vec![Action::Commit { text: "かさの".into() }]);
+    }
+    assert_eq!(mock.state.waits.get(), 1);
+    type_str(&mut bridge, "kasano");
+    mock.set_result("かさの", &["傘の", "笠の"]);
+    bridge.apply_async_result();
+    bridge.handle_enter();
+    type_str(&mut bridge, "kasano");
+    bridge.handle_enter();
+    assert_eq!(mock.state.waits.get(), 2);
+}
+
+/// 待たなくなっていても、もう届いている答えは受け取って、変換した形で確定する
+#[test]
+fn an_answer_already_in_is_taken_though_the_engine_is_not_waited_for() {
+    let (mut bridge, mock) = bridge_with_mock();
+    type_str(&mut bridge, "kasano");
+    bridge.handle_enter();
+    assert_eq!(mock.state.waits.get(), 1);
+    mock.state.answers.borrow_mut().insert("かさの".into(), vec!["傘の".into()]);
+    type_str(&mut bridge, "kasano");
+    assert_eq!(bridge.handle_enter().actions, vec![Action::Commit { text: "傘の".into() }]);
+    assert_eq!(mock.state.waits.get(), 1);
+}

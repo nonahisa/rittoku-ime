@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// 道具の説明の終わりに必ず付ける断り
-const NOTE: &str = "【渡るもの】この道具の答えは、呼んだ AI へ渡ります。クラウドの AI なら、その AI の会社へ渡ります。学習には直前の語（本文のかけら、1〜3語）が入っていて、それもその AI の会社へ渡ります。チャットやブラウザなど、作品の外で打った語の学習も渡ります。打った字の記録と本文そのもの、鍵や URL・パスワードのような字は渡しません。【変えること】辞書は読むだけです。辞書を変えるのは、作者が設定のアプリで1件ずつ認めた案だけです（当てる前に控えを置きます）。";
+const NOTE: &str = "【渡るもの】この機能の答えは、呼んだ AI へ渡ります。クラウドの AI なら、その AI の会社へ渡ります。学習には直前の語（本文のかけら、1〜3語）が入っていて、それもその AI の会社へ渡ります。チャットやブラウザなど、作品の外で打った語の学習も渡ります。打った字の記録と本文そのもの、鍵や URL・パスワードのような字は渡しません。【変えること】辞書は読むだけです。辞書を変えるのは、作者が設定のアプリで1件ずつ認めた案だけです（当てる前に控えを置きます）。";
 const LIST_MAX: usize = 500;
 /// 作品の決まらないとき（共通）の並びを指す名前
 const COMMON: &str = "共通";
@@ -403,7 +403,7 @@ fn measure(args: &Value, core: &mut crate::convert::Core) -> Result<Value, Strin
             // 替わったかを確かめる：どれか1つでも仮の置き場の下でなければ、当てずにやめる（本物へ書かない）
             for (what, got) in [("登録した語", paths::words_dir()), ("学習", paths::learn_dir()), ("チューニング", tune_dir()), ("隠した候補", hidden_path())] {
                 if !got.starts_with(&sim) {
-                    return Err(format!("測る置き場へ替えられなかった（{what}：{}）。当てずにやめました", got.display()));
+                    return Err(format!("測るためのフォルダーへ切り替えられなかった（{what}：{}）。当てずにやめました", got.display()));
                 }
             }
             let mut skipped = 0;
@@ -709,7 +709,7 @@ fn check_change(c: &Value) -> Result<Value, String> {
                 return Err("work（作品。作品を決めない並びは「共通」）がない".into());
             }
             need(&text, &reading)?;
-            read_priority().map_err(|e| format!("優先の置き場：{e}"))?;
+            read_priority().map_err(|e| format!("優先の設定のファイル：{e}"))?;
             // 「共通」は resolve_work で空（作品の決まらないときの鍵）になっている
             Ok(json!({"op": op, "work": work, "text": text, "reading": reading}))
         }
@@ -941,7 +941,7 @@ pub fn apply(id: &str) -> Result<Value, String> {
         Ok(())
     })();
     if let Err(e) = r {
-        let back = undo(&effects).map(|n| format!("変えた {n} 件を戻しました")).unwrap_or_else(|e2| format!("戻すのにも失敗：{e2}。控え {} を見てください", dir.display()));
+        let back = undo(&effects).map(|n| format!("変えた {n} 件を戻しました")).unwrap_or_else(|e2| format!("戻すのにも失敗：{e2}。バックアップ {} を見てください", dir.display()));
         return Err(format!("当てられませんでした：{e}（{back}）"));
     }
     all[i]["status"] = json!("当てた");
@@ -991,11 +991,11 @@ pub fn reject(id: &str) -> Result<Value, String> {
 /// 当てたあとに作者が登録した語・隠した候補・別の案の分は残す）。取り消す前にも、いまの控えを置く。登録した語は記録にも出来事を書く
 pub fn restore(name: &str) -> Result<Value, String> {
     if name.contains(['/', '\\']) || name.contains("..") {
-        return Err("控えの名前が違う".into());
+        return Err("バックアップの名前が違う".into());
     }
     let dir = backups_dir().join(name);
-    let m = read_file_json(&dir.join("控え.json"))?.ok_or(format!("控えが無い：{name}"))?;
-    let id = m["id"].as_str().ok_or("控えに案の id が無い")?.to_string();
+    let m = read_file_json(&dir.join("控え.json"))?.ok_or(format!("バックアップが無い：{name}"))?;
+    let id = m["id"].as_str().ok_or("バックアップに案の id が無い")?.to_string();
     let mut all = read_proposals()?;
     let i = all.iter().position(|p| p["id"] == id).ok_or(format!("案が無い：{id}"))?;
     if all[i]["status"] != "当てた" {
@@ -1054,7 +1054,7 @@ fn call(name: &str, args: &Value, client: &str) -> Result<Value, String> {
         "dict_order" => order(args),
         "dict_proposals" => proposals(args),
         "dict_learn_trends" => learn_trends(args),
-        _ => Err(format!("知らない道具：{name}")),
+        _ => Err(format!("知らない機能：{name}")),
     }
 }
 

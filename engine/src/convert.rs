@@ -655,8 +655,14 @@ impl Core {
                 }
             }
         }
+        // かな2字の読みの学習は、読みの全体が同じときだけ先頭へ。ほかの言葉の中では2番目へ（下の `weak`。
+        // 「した→下」が「でした→で下」「りました→リマ下」のように、別の言葉の中まで1位で差し替わっていた）
+        let mut weak: Terms = vec![];
         if q.learn && !cands.is_empty() {
-            let mut lw = self.learner(&q.work).words_dict();
+            // 句読点やかぎ括弧が付いただけの読み（「おれ。」）も、読みの全体と見る
+            let bare = reading.trim_matches(|c: char| "、。，．！？!?「」『』（）()…・".contains(c));
+            let (short, mut lw): (Terms, Terms) = self.learner(&q.work).words_dict().into_iter().partition(|(_, r)| clen(r) <= 2 && r != bare);
+            weak = short;
             for (w, r) in self.learner(&q.work).ruby_dict() {
                 if !lw.iter().any(|(a, _)| *a == w) {
                     lw.push((w, r));
@@ -731,6 +737,19 @@ impl Core {
                 // 出どころを「よく使う語」に（エンジンが位置を決めた印が付き、フロントエンドの辞書の並べ直しで動かない）
                 let from_text = text_terms.iter().any(|(w, _)| v.contains(w.as_str())) && !self.work_frequent(&q.work).iter().any(|(w, _)| v.contains(w.as_str()));
                 src.insert(v, if from_text { "文章から覚えた" } else { "よく使う語" }.into());
+            }
+        }
+        // かな2字の読みの学習：1位は動かさず2番目へ（よく使う語より先。作者が選んだ書き方なので）。1位がもうその書き方なら足さない
+        if !weak.is_empty() && any_in(reading, &weak) && !order.is_empty() {
+            let top = self.analyze_many(&cut(&order, 0, 1));
+            weak.retain(|t| !top.iter().any(|ws| has_term(ws, std::slice::from_ref(t))));
+            // 1位（作品辞書などを当てたあとの形）に当てたものを先に。当たらなければ、モデルの上の3つから
+            let below = self.analyze_many(&cut(&cands, 0, 3));
+            let found = top.iter().chain(&below).flat_map(|ws| substitute(ws, reading, &weak)).find(|v| order.first() != Some(v));
+            if let Some(v) = found {
+                order.retain(|c| *c != v);
+                order.insert(1, v.clone());
+                src.insert(v, "学習".into());
             }
         }
         // 中点だけの読み（「・・・」など）は、三点リーダーを先に、打ったままを次に出し、Aster の崩れた形は出さない

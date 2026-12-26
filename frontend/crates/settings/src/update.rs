@@ -43,11 +43,11 @@ fn hex_bytes(s: &str) -> Option<Vec<u8>> {
 
 /// 札のバイトそのものへの署名（`update.json.sig` の中身）を、公開鍵で照らす
 pub fn verify_card(card: &[u8], sig_text: &str, public_key_hex: &str) -> Result<(), String> {
-    let sig = hex_bytes(sig_text).filter(|s| s.len() == 64).ok_or("更新の札の署名の形が読めません。入れずに止めました")?;
+    let sig = hex_bytes(sig_text).filter(|s| s.len() == 64).ok_or("更新の情報の署名の形が読めません。入れずに止めました")?;
     let key = hex_bytes(public_key_hex).filter(|k| k.len() == 32).ok_or("署名を照らす鍵が読めません")?;
     ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
         .verify(card, &sig)
-        .map_err(|_| "更新の札の署名が合いません。入れずに止めました".to_string())
+        .map_err(|_| "更新の情報の署名が合いません。入れずに止めました".to_string())
 }
 
 fn now() -> u64 {
@@ -127,13 +127,13 @@ pub struct Card {
 /// 札を読む。製品の名前・版・この機械の分のインストーラー（名前・URL・SHA-256・大きさ）が揃っていなければ理由を返す
 pub fn parse_card(v: &Value) -> Result<Card, String> {
     if v["product"].as_str() != Some(PRODUCT) {
-        return Err("更新の札が Rittoku IME のものではありません".into());
+        return Err("更新の情報が Rittoku IME のものではありません".into());
     }
-    let version = v["version"].as_str().filter(|s| parse_version(s).is_some()).ok_or("更新の札の版が読めません")?;
+    let version = v["version"].as_str().filter(|s| parse_version(s).is_some()).ok_or("更新の情報のバージョンが読めません")?;
     let a = v["assets"]
         .as_array()
         .and_then(|a| a.iter().find(|a| a["platform"].as_str() == Some(PLATFORM)))
-        .ok_or("更新の札に Windows のインストーラーがありません")?;
+        .ok_or("更新の情報に Windows のインストーラーがありません")?;
     let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
     let sha = s("sha256").to_ascii_lowercase();
     let name = s("name");
@@ -144,10 +144,10 @@ pub fn parse_card(v: &Value) -> Result<Card, String> {
         || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         || !name.to_ascii_lowercase().ends_with(".exe")
     {
-        return Err("更新の札のインストーラーの名前が読めません".into());
+        return Err("更新の情報のインストーラーの名前が読めません".into());
     }
     if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) || !s("url").starts_with("https://") && !test_api() {
-        return Err("更新の札のインストーラーの置き場か SHA-256 が読めません".into());
+        return Err("更新の情報のインストーラーの場所か SHA-256 が読めません".into());
     }
     Ok(Card {
         version: version.to_string(),
@@ -235,14 +235,14 @@ fn fetch_card(repo: &str) -> Result<Card, String> {
     // ベータは prerelease なので `/releases/latest` には出ない。一覧（新しい順の頭）から、下書きを除いて版の数でいちばん新しいもの
     let (status, body) = get(&format!("{}/repos/{repo}/releases?per_page=20", api_base()))?;
     if status == 404 {
-        return Err("配る置き場がまだありません".into());
+        return Err("配布ページがまだありません".into());
     }
     if status != 200 {
-        return Err(format!("配る置き場が答えませんでした（{status}）"));
+        return Err(format!("配布ページが答えませんでした（{status}）"));
     }
     let list: Value = serde_json::from_slice(&body).map_err(|_| "Release の形が読めません".to_string())?;
-    let rel = pick_release(&list).ok_or("配る置き場に Release がまだありません")?;
-    let want = note_sha256(rel["body"].as_str().unwrap_or("")).ok_or("Release ノートの末尾に更新の札の SHA-256 がありません")?;
+    let rel = pick_release(&list).ok_or("配布ページに Release がまだありません")?;
+    let want = note_sha256(rel["body"].as_str().unwrap_or("")).ok_or("Release ノートの末尾に更新の情報の SHA-256 がありません")?;
     let asset_url = |name: &str| {
         rel["assets"]
             .as_array()
@@ -250,21 +250,21 @@ fn fetch_card(repo: &str) -> Result<Card, String> {
             .and_then(|a| a["browser_download_url"].as_str())
             .map(str::to_string)
     };
-    let card_url = asset_url("update.json").ok_or("Release に更新の札（update.json）がありません")?;
-    let sig_url = asset_url("update.json.sig").ok_or("Release に更新の札の署名（update.json.sig）がありません。入れずに止めました")?;
+    let card_url = asset_url("update.json").ok_or("Release に更新の情報（update.json）がありません")?;
+    let sig_url = asset_url("update.json.sig").ok_or("Release に更新の情報の署名（update.json.sig）がありません。入れずに止めました")?;
     let (status, card) = get(&card_url)?;
     if status != 200 {
-        return Err(format!("更新の札を取れませんでした（{status}）"));
+        return Err(format!("更新の情報を取れませんでした（{status}）"));
     }
     if sha256_hex(&card) != want {
-        return Err("更新の札の SHA-256 が Release ノートと合いません。入れずに止めました".into());
+        return Err("更新の情報の SHA-256 が Release ノートと合いません。入れずに止めました".into());
     }
     let (status, sig) = get(&sig_url)?;
     if status != 200 {
-        return Err(format!("更新の札の署名を取れませんでした（{status}）"));
+        return Err(format!("更新の情報の署名を取れませんでした（{status}）"));
     }
     verify_card(&card, &String::from_utf8_lossy(&sig), UPDATE_PUBLIC_KEY)?;
-    let v: Value = serde_json::from_slice(&card).map_err(|_| "更新の札の形が読めません".to_string())?;
+    let v: Value = serde_json::from_slice(&card).map_err(|_| "更新の情報の形が読めません".to_string())?;
     parse_card(&v)
 }
 
@@ -300,7 +300,7 @@ fn failed(mut v: Value, bad: bool) -> Value {
 fn check(root: &Path, force: bool) -> Value {
     let mut st = load(root);
     let Some(repo) = repository(&st) else {
-        return failed(state(root, &st, force.then(|| "配る置き場がまだ決まっていないので、確かめられません".into())), force);
+        return failed(state(root, &st, force.then(|| "配布ページがまだ決まっていないので、確かめられません".into())), force);
     };
     if !force && (!enabled(&st) || now().saturating_sub(st["last_check"].as_u64().unwrap_or(0)) < DAY_SECS) {
         return state(root, &st, None);
@@ -310,7 +310,7 @@ fn check(root: &Path, force: bool) -> Value {
     let bad = card.is_err();
     let status = match card {
         Ok(c) => {
-            let msg = if is_newer(&c.version, &installed_version(root)) { None } else { Some("いまの版が最新です".to_string()) };
+            let msg = if is_newer(&c.version, &installed_version(root)) { None } else { Some("いまのバージョンが最新です".to_string()) };
             st["found"] = card_json(&c);
             msg
         }
@@ -326,7 +326,7 @@ fn download(root: &Path, found: &Value) -> Result<PathBuf, String> {
     let v = json!({"product": PRODUCT, "version": found["version"], "assets": [{"platform": PLATFORM, "name": found["name"], "url": found["url"], "sha256": found["sha256"], "bytes": found["bytes"]}]});
     let c = parse_card(&v)?;
     let dir = root.join("更新").join(&c.version);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("置き場を作れませんでした（{e}）"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("保存先のフォルダーを作れませんでした（{e}）"))?;
     let dst = dir.join(&c.asset.name);
     if std::fs::read(&dst).is_ok_and(|b| sha256_hex(&b) == c.asset.sha256) {
         return Ok(dst);
@@ -337,7 +337,7 @@ fn download(root: &Path, found: &Value) -> Result<PathBuf, String> {
     }
     let body = resp.into_body().with_config().limit(1 << 30).read_to_vec().map_err(|e| format!("インストーラーを読めませんでした（{e}）"))?;
     if sha256_hex(&body) != c.asset.sha256 || (c.asset.bytes != 0 && body.len() as u64 != c.asset.bytes) {
-        return Err("インストーラーの SHA-256 が札と合いません。入れずに止めました".into());
+        return Err("インストーラーの SHA-256 が更新の情報と合いません。入れずに止めました".into());
     }
     let part = dst.with_extension("part");
     std::fs::write(&part, &body).and_then(|_| std::fs::rename(&part, &dst)).map_err(|e| format!("インストーラーを置けませんでした（{e}）"))?;
@@ -361,13 +361,13 @@ const PARTS_MOVED: (u64, u64) = (0, 7);
 fn roll_back_target(parts: &Path) -> Result<(String, PathBuf), String> {
     let (script, prev) = (parts.join("前の版へ戻す.ps1"), parts.join("前の版"));
     if !script.is_file() || !prev.is_dir() {
-        return Err("前の版が残っていません".into());
+        return Err("前のバージョンが残っていません".into());
     }
     let version = installed_version(&prev);
     let mut n = version.split(['.', '-']).map(|x| x.parse::<u64>().ok());
     match (n.next().flatten(), n.next().flatten()) {
         (Some(a), Some(b)) if (a, b) >= PARTS_MOVED => Ok((version, script)),
-        _ => Err(format!("前の版（{version}）は古い形なので、ここからは戻せません")),
+        _ => Err(format!("前のバージョン（{version}）は古い形なので、ここからは戻せません")),
     }
 }
 
@@ -391,7 +391,7 @@ fn roll_back() -> Result<String, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // 管理者の確認を出すだけの窓は見せない
     }
-    cmd.spawn().map(|_| version).map_err(|e| format!("前の版へ戻す台本を起こせませんでした（{e}）"))
+    cmd.spawn().map(|_| version).map_err(|e| format!("前のバージョンに戻す処理を始められませんでした（{e}）"))
 }
 
 /// 画面からの頼み：`update_load`（開いたとき。1日たっていれば確かめる）・`update_check`（今すぐ）・`update_save`（入れる／切る）・
@@ -423,16 +423,16 @@ pub fn handle(root: Option<PathBuf>, action: &str, message: &Value, proxy: &tao:
             let mut st = load(&root);
             st["skip"] = st["found"]["version"].clone();
             let _ = store(&root, &st);
-            Some(state(&root, &st, Some("この版は飛ばします。次の版が出たら知らせます".into())))
+            Some(state(&root, &st, Some("このバージョンは飛ばします。次のバージョンが出たら知らせます".into())))
         }
         "update_install" => later(Box::new(move || {
             let st = load(&root);
             let found = st["found"].clone();
             let (bad, status) = if found.is_null() {
-                (true, "入れる版がありません".to_string())
+                (true, "入れるバージョンがありません".to_string())
             } else {
                 match download(&root, &found).and_then(|p| run_installer(&p).map(|_| p)) {
-                    Ok(_) => (false, format!("{} のインストーラーを開きました。画面の案内に沿って進めてください（学習と設定は控えを取ってから入れ替えます）", found["version"].as_str().unwrap_or(""))),
+                    Ok(_) => (false, format!("{} のインストーラーを開きました。画面の案内に沿って進めてください（学習と設定はバックアップを取ってから入れ替えます）", found["version"].as_str().unwrap_or(""))),
                     Err(e) => (true, e),
                 }
             };
@@ -567,7 +567,7 @@ mod tests {
         assert!(check(&root, false)["last_check"].is_null());
         // 置き場が決まっていない：押しても送らない
         let v = check(&root, true);
-        assert!(v["status"].as_str().unwrap().contains("配る置き場"));
+        assert!(v["status"].as_str().unwrap().contains("配布ページ"));
         assert_eq!((v["failed"].clone(), check(&root, false)["failed"].clone()), (json!(true), json!(false)), "押して断られたときだけ赤い字に");
         assert!(v["last_check"].is_null());
         // 決まっていても、切ってあれば開いたときは送らない

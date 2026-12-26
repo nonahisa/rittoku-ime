@@ -124,7 +124,7 @@ pub fn handle(dirs: &[PathBuf], action: &str, message: &Value, proxy: &tao::even
                 if on { "辞書チューニングを入れました。つないだ AI が辞書を読めるようになります。" } else { "辞書チューニングを切りました。" },
             ))
         }
-        "tune_apply" => Some(run(vec!["dict-apply".into(), arg("id")], "認めた案を当てました（当てる前の控えを置きました）。次に打つときから効きます。")),
+        "tune_apply" => Some(run(vec!["dict-apply".into(), arg("id")], "認めた案を当てました（当てる前の状態をバックアップしました）。次に打つときから効きます。")),
         "tune_reject" => Some(run(vec!["dict-reject".into(), arg("id")], "案を断りました。")),
         "tune_restore" => Some(run(vec!["dict-restore".into(), arg("name")], "案を取り消しました（その案が変えた分だけ。あとで足した語は残ります）。")),
         _ => None,

@@ -991,18 +991,18 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
     <div class="control">
       <button id="update_install" class="primary">導入</button>
       <button id="update_later">あとで</button>
-      <button id="update_skip">この版をスキップ</button>
+      <button id="update_skip">このバージョンをスキップ</button>
     </div>
   </div>
   <div class="row">
     <div class="text"><div class="title" id="update_installed"></div></div>
     <div class="control">
       <button id="update_check">更新確認</button>
-      <button id="update_back">前の版に復元</button>
+      <button id="update_back">前のバージョンに復元</button>
     </div>
   </div>
   <div class="row">
-    <div class="text"><div class="title">新しい版を確かめる（1日に1回まで）</div></div>
+    <div class="text"><div class="title">新しいバージョンを確かめる（1日に1回まで）</div></div>
     <div class="control" id="update_switch"></div>
   </div>
 </div>
@@ -2371,7 +2371,7 @@ window.setsuna = {
       $("update_head").hidden = !show;
       $("update_card").hidden = !show;
       if (show) {
-        $("update_installed").textContent = "いまの版 " + (msg.installed ?? "");
+        $("update_installed").textContent = "いまのバージョン " + (msg.installed ?? "");
         // rittoku: いちばん上の版の行にも Rittoku IME の版を（元の版の数 0.3.0 だけだと、入れ替わったか分からない。2026-11-21 作者「設定画面は0.33.0のままですね」）
         // 2026-12-09：開いたときの state で exe の隣の 版.txt が読めていれば、そちらを取る（読めなかったときだけ、ここで埋める）
         if (!rittokuVersion || rittokuVersion === "前の入れ方") rittokuVersion = msg.installed ?? "";
@@ -2381,7 +2381,7 @@ window.setsuna = {
         const f = msg.found;
         $("update_found").hidden = !f;
         if (f) {
-          $("update_found_title").textContent = "新しい版 " + f.version + (f.date ? "（" + f.date + "）" : "");
+          $("update_found_title").textContent = "新しいバージョン " + f.version + (f.date ? "（" + f.date + "）" : "");
           $("update_found_summary").replaceChildren(...(f.summary ?? []).map((t) => { const d = document.createElement("div"); d.textContent = t; return d; }));
         }
       }
