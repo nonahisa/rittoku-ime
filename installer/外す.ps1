@@ -35,7 +35,7 @@ foreach ($p in Get-InstalledParts -Root $Root | Where-Object { Test-UnderRoot $_
 Get-ChildItem -LiteralPath $Root -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $script:CorePattern -or $_.Name -eq "core.txt" -or $_.Name -in @("onnxruntime.dll", "onnxruntime.old-使わない.dll") } | ForEach-Object {
   try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch { $left += $_.Name }
 }
-foreach ($d in "前の版", "入れる途中", "更新", "data") {
+foreach ($d in "前の版", "前の版.写しかけ", "入れる途中", "更新", "data", "data.写しかけ") {
   $f = Join-Path $Root $d
   if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Recurse -Force }
 }

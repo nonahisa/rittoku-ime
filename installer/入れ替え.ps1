@@ -18,6 +18,7 @@
 # 管理者として動くアプリの IME が読む installed.toml も -Root に書く。
 # 試し：-Trial を付けると、-Root・-UserRoot・-Roaming に本物の置き場（%ProgramFiles%\rittoku-ime・%LOCALAPPDATA%\rittoku-ime・%APPDATA%）を受けつけず、登録とエンジンを止める段を飛ばす。
 # 終わりの値：0 済み／1 中身が足りない・止めた／2 登録が要る（作者に頼む）／3 アプリの写しの中で動いている／4 部品は替えたが、新しい本体が起きず、打つ側は前の本体のまま
+# ／5 部品を替えたあとで止まった（設定か版の書き込みまで済んでいない。前のままでも、新しい版でもない）
 param(
   [Parameter(Mandatory = $true)] [string]$From,
   [Parameter(Mandatory = $true)] [string]$Version,
@@ -34,6 +35,23 @@ $ErrorActionPreference = "Stop"
 if ($Trial) { Assert-TrialPlaces -Root $Root -Roaming $Roaming; Assert-TrialPlaces -Root $UserRoot -Roaming $Roaming }
 else { Assert-RealShell }
 
+# 途中で止まったら、始める前の写しから全部を元へ戻して 1（前のまま）。戻すのにも失敗したら 5（前の版のままではない）
+# 新しい本体が起きなくて元へ戻したときは 4
+$state = $null; $work = $null; $resuming = $false; $why = 1
+trap {
+  Say "入れ替えの途中で止まりました：$($_.Exception.Message)"
+  if ($resuming) { exit 5 }  # 前の回の途中から直せなかった
+  if (-not $state) { if ($work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }; exit 1 }
+  try { Restore-State -Root $Root -UserRoot $UserRoot -Roaming $Roaming -From $state; Remove-State $state; Say "始める前の形へ戻しました"; exit $why }
+  catch { Say "元へ戻すのにも失敗しました：$($_.Exception.Message)"; exit 5 }
+}
+New-Item -ItemType Directory -Force $Root, $UserRoot | Out-Null
+$script:StopNothing = $Trial -or $NoStop
+$alone = Enter-Alone -Root $Root
+if (-not $alone) { Say "ほかの入れ替えか「戻す」が動いています"; exit 6 }
+$resuming = $true
+$null = Resume-State -Root $Root -UserRoot $UserRoot -Roaming $Roaming -PathsOnly
+$resuming = $false
 $parts = Get-Parts -From $From
 if (-not $parts) { Say "入れる部品がありません：$From"; exit 1 }
 foreach ($p in "rittoku_ime_tsf.dll", "rittoku-ime-core.exe", "rittoku-ime-settings.exe") {
@@ -46,7 +64,6 @@ if ($cfgNew) {
   $miss = @($cfgNew.Keys | Where-Object { $_ -in $script:ModelKeys -or $_ -eq "lexicon.file" } | ForEach-Object { $cfgNew[$_] } | Where-Object { -not (Test-Path -LiteralPath $_) })
   if ($miss) { Say "この版のモデルがまだありません（先に 部品を取る.ps1）：$($miss -join '・')"; exit 1 }
 }
-New-Item -ItemType Directory -Force $Root, $UserRoot | Out-Null
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 # 部品がまだ -Root に無く、前の置き場（-UserRoot）に入っていたら、そこから移す（初めて Program Files へ入れるとき）
 $moving = -not (Test-Path -LiteralPath (Join-Path $Root "版.txt")) -and (Test-Path -LiteralPath (Join-Path $UserRoot "版.txt"))
@@ -57,11 +74,18 @@ Say "1/5 作者のデータの控えを取ります"
 $bak = Save-UserData -Root $UserRoot -Roaming $Roaming -Name "$stamp-$before"
 Say "    $bak"
 
+$work = Join-Path $Root "入れる途中\始める前-$stamp"
+Save-State -Root $Root -UserRoot $UserRoot -Roaming $Roaming -To $work -Kind "入れ替え" -Version $Version -NewParts $parts
+$state = $work
+
 $hasPrev = Test-Path -LiteralPath (Join-Path $Root "前の版\版.txt")
 # 半分だけ入った上に入れるときも、前の版を上書きしない（上書きすると、戻す先まで半分の物になる。作者の PC で 0.11.0 の上に 0.11.1 を入れて起きた）
 $half = $hasPrev -and -not $moving -and (Test-HalfInstalled -Root $Root)
-$keepPrev = $hasPrev -and ($before -eq $Version -or $half)
-if ($half) {
+$whole = Test-WholeInstall -Root $from0
+$keepPrev = -not $whole -or ($hasPrev -and ($before -eq $Version -or $half))
+if (-not $whole) {
+  Say "2/5 前のバージョンの部品がそろっていないので、前の版は残しません"
+} elseif ($half) {
   Say "2/5 いまの $before は打つ側の本体が前のままなので、前の版（$((Get-Content -LiteralPath (Join-Path $Root '前の版\版.txt') -Raw).Trim())）はそのまま残します"
 } elseif ($keepPrev) {
   # 同じ版の入れ直しでは、前の版を上書きしない（上書きすると、前の版が同じ版になり、戻す先が無くなる。ノートPCで 0.7.6 を2回入れて起きた）
@@ -85,10 +109,7 @@ if (-not $keepPrev -and (Test-Path -LiteralPath $prevDir)) {
   Say "    前の版へ戻すときのために、いまの設定（$nc 個）を残しました"
 }
 
-if (-not $Trial -and -not $NoStop) {
-  # エンジンは次に打ったときに新しい exe で起きる。止めないと、古いエンジンが答え続ける
-  Get-Process rittoku-ime-core -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Root*" -or $_.Path -like "$UserRoot*" } | ForEach-Object { try { $_.Kill(); $_.WaitForExit(5000) | Out-Null } catch {} }
-}
+Stop-Engine -Root $Root -UserRoot $UserRoot
 
 Say "3/5 部品を入れ替えます"
 $changed = Install-Parts -From $From -Root $Root -Parts $parts
@@ -122,8 +143,11 @@ if (Test-Path -LiteralPath $mixed) {
 $dataFrom = Join-Path $From "data"
 if (Test-Path -LiteralPath $dataFrom) {
   $dataTo = Join-Path $Root "data"
+  $dataNew = "$dataTo.写しかけ"
+  if (Test-Path -LiteralPath $dataNew) { Remove-Item -LiteralPath $dataNew -Recurse -Force }
+  Copy-Item -LiteralPath $dataFrom $dataNew -Recurse
   if (Test-Path -LiteralPath $dataTo) { Remove-Item -LiteralPath $dataTo -Recurse -Force }
-  Copy-Item -LiteralPath $dataFrom $dataTo -Recurse
+  Rename-Item -LiteralPath $dataNew -NewName "data"
   Say "    データ：$(@(Get-ChildItem -LiteralPath $dataTo -Recurse -File).Count) ファイル"
 }
 
@@ -143,17 +167,24 @@ if (Test-Path -LiteralPath $shim) {
   # 本体を中身の名前で置き、core.txt を向ける（シムが登録されていれば、先に確かめる。試しでは登録が無いので確かめない）
   $core = Update-Core -Root $Root -NoCheck:$Trial
   if ($core) { Say "    本体：$core（開いているアプリも、次にフォーカスが移ったときにこの本体になります）" }
-  else { Say "    新しい本体が起きなかったので、core.txt は前の本体のまま（$(Get-CoreName -Root $Root)）"; $coreStayed = $true }
+  else { $why = 4; throw "新しい本体が起きなかった" }
+}
+
+# 書いているあいだに起きた、替える前のエンジンも止める
+Stop-Engine -Root $Root -UserRoot $UserRoot
+Remove-State $work
+$state = $null
+# 入れ替えはもう済んでいる。片づけでつまずいても、止まったとは言わない
+if (Test-Path -LiteralPath $shim) { try {
   # 中身の名前の本体は、いまのものと前の版のものを残し、ほかは消す（アプリが持っていて消せないものは次に回す）
   $keep = @($core, (Get-CoreName -Root $Root), (Get-Content -LiteralPath (Join-Path $Root "前の版\core.txt") -Raw -ErrorAction SilentlyContinue)) | Where-Object { $_ } | ForEach-Object { $_.Trim() }
   Get-ChildItem -LiteralPath $Root -File | Where-Object { $_.Name -match $script:CorePattern -and $_.Name -notin $keep } |
     ForEach-Object { try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch {} }
-}
-
+} catch { Say "    使わない本体を片づけられませんでした（次に回します）" } }
 Say "5/5 IME の登録を確かめます"
 # シムがあれば、登録はシムを指す（0.6.0 から）。無ければ本体の DLL
 $dll = if (Test-Path -LiteralPath $shim) { $shim } else { Join-Path $Root "rittoku_ime_tsf.dll" }
 if ($Trial -or $NoRegister) { Say "    試しなので、登録は確かめません"; exit 0 }
-if (Test-Registered -Dll $dll) { Say "    登録は $(Split-Path -Leaf $dll) を指しています"; if ($coreStayed) { exit 4 }; exit 0 }
+if (Test-Registered -Dll $dll) { Say "    登録は $(Split-Path -Leaf $dll) を指しています"; exit 0 }
 Say "    IME の登録を $(Split-Path -Leaf $dll) へ替えます。管理者の確認が出たら［はい］を押してください（regsvr32）"
 exit 2

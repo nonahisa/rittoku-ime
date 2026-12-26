@@ -27,6 +27,8 @@
 
 [Setup]
 AppId={{6B0B3C52-7F2E-4C21-9C2E-5E3D7A1F0B61}
+; インストーラーは同時に1つだけ
+SetupMutex=RittokuIMESetup,Global\RittokuIMESetup
 AppName=Rittoku IME
 AppVersion={#RVer}
 AppVerName=Rittoku IME {#RVer}
@@ -71,10 +73,17 @@ Type: files; Name: "{userprograms}\Rittoku IME\前の版へ戻す.lnk"; Check: n
 
 [Icons]
 Name: "{userprograms}\Rittoku IME\Rittoku IME 設定"; Filename: "{commonpf64}\rittoku-ime\rittoku-ime-settings.exe"; Check: not IsTrial
-; 前の版へ戻すは Program Files に書くので、管理者として開く（［はい］が出る）
-Name: "{userprograms}\Rittoku IME\前のバージョンに戻す"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File ""{commonpf64}\rittoku-ime\前の版へ戻す.ps1""'"""; IconFilename: "{commonpf64}\rittoku-ime\rittoku-ime-settings.exe"; Check: not IsTrial
+; 前の版へ戻すは Program Files に書くので、管理者として開く（［はい］が出る）。
+; -Command の中の " は \" と書く。0.12.3 までは " のままで、道の空白で切れ、何も出ずに終わっていた（点検）
+Name: "{userprograms}\Rittoku IME\前のバージョンに戻す"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \""{commonpf64}\rittoku-ime\前の版へ戻す.ps1\""'"""; IconFilename: "{commonpf64}\rittoku-ime\rittoku-ime-settings.exe"; Check: not IsTrial
 
 [Code]
+var
+  // 初めて入れるときだけ出す、既定の入力にするかの問い
+  DefaultPage: TInputOptionWizardPage;
+  // 入れ替えができなかった訳（空ならできた）。終わりの画面が「完了しました」と言わないように
+  Failure: String;
+
 // 試し：/RITTOKUTRIAL=<置き場> を付けて開くと、<置き場>\root と <置き場>\roaming へ入れる（台本に -Trial を付け、本物の置き場を断らせる）。
 // IME の登録・スタートメニュー・「アプリと機能」への書き込みはしない。登録が要るかどうかは <置き場>\インストーラーの記録.txt に書く。
 // モデルと辞書は <置き場>\一覧.json があればそれから、/RITTOKUBASEURL=<頭> があればそこから取る
@@ -153,7 +162,7 @@ end;
 // 入力の一覧に足した印（初めの1回だけ足すため。控えの下なので部品として扱われない）
 function ListMark: String;
 begin
-  Result := ExpandConstant('{localappdata}\rittoku-ime\控え\入力の一覧に足した.txt');
+  Result := RootDir('') + '\控え\入力の一覧に足した.txt';
 end;
 
 // フロントエンドの学習を振り分けた印（初めの1回だけ）
@@ -166,6 +175,76 @@ end;
 function ProfileKey: String;
 begin
   Result := 'SOFTWARE\Microsoft\CTF\TIP\{C3F4DFA2-6E28-4AA0-9DAA-407B575EF52D}\LanguageProfile\0x00000411\{ACEB29C0-964E-4FF1-8BDC-B507AAB78873}';
+end;
+
+// 入力の一覧にまだ足していない（初めて入れる・外したあとに入れ直す）。前から使っている人には訊かず、既定にも触れない
+function AskDefault: Boolean;
+begin
+  Result := not FileExists(ListMark);
+end;
+
+// ［既定にする］を選んだか。画面を出さずに入れたときは訊いていないので、いつも空
+function DefaultArg: String;
+begin
+  if not WizardSilent and AskDefault and (DefaultPage.SelectedValueIndex = 0) then
+    Result := ' -Default'
+  else
+    Result := '';
+end;
+
+procedure InitializeWizard;
+begin
+  DefaultPage := CreateInputOptionPage(wpWelcome, '既定の入力', 'Rittoku IME を既定の入力にしますか？',
+    '既定にすると、Windows を起動し直したあとも Rittoku IME で始まります。あとから Windows の「設定」で変えられます。', True, False);
+  DefaultPage.Add('既定にする');
+  DefaultPage.Add('既定にしない（使うときに、Windows キーと Space で切り替える）');
+  DefaultPage.SelectedValueIndex := 0;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := (PageID = DefaultPage.ID) and not AskDefault;
+end;
+
+// できなかったことを伝え、終わりの画面と終わりの値にも残す。
+// 窓は SuppressibleMsgBox で出す（MsgBox は /SUPPRESSMSGBOXES を付けても出て、押すまで止まる）
+procedure Fail(const Text: String);
+begin
+  Failure := Text;
+  SuppressibleMsgBox(Text, mbError, MB_OK, IDOK);
+end;
+
+// 前の回が途中で落ちたままか（入れ替え.ps1 の Save-State の印が残っている）。そのときは「前のまま動きます」と言わない
+function StillText: String;
+var
+  F: TFindRec;
+  D: String;
+begin
+  // 初めて入れるときは、前のバージョンが無い
+  if FileExists(MachineDir('') + '\版.txt') or FileExists(RootDir('') + '\版.txt') then Result := '前のバージョンのまま動きます。' else Result := '';
+  D := MachineDir('') + '\入れる途中\';
+  if FindFirst(D + '始める前-*', F) then
+    try
+      repeat
+        if FileExists(D + F.Name + '\そろった.txt') then
+          Result := '前の入れ替えが途中で止まったままです。学習と単語はそのままです。';
+      until not FindNext(F);
+    finally
+      FindClose(F);
+    end;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpFinished) and (Failure <> '') then begin
+    WizardForm.FinishedHeadingLabel.Caption := 'Rittoku IME を入れられませんでした';
+    WizardForm.FinishedLabel.Caption := Failure;
+  end;
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  if Failure <> '' then Result := 20 else Result := 0;
 end;
 
 // <Dir> の下の、名前が数字で始まるフォルダーのうち <Keep> でないものを消す（消せなかった数と名前は試しの記録へ。止めない）
@@ -226,40 +305,59 @@ begin
   Code := RunPs(ExpandConstant('{app}\部品を取る.ps1'), Args, Show);
   TrialNote('モデルと辞書：' + IntToStr(Code));
   if Code = 3 then begin
-    MsgBox('Store 版のアプリの中から開かれたため、入れられませんでした。インストーラーをエクスプローラーから開き直してください。', mbError, MB_OK);
+    Fail('Store 版のアプリの中から開かれたため、入れられませんでした。インストーラーをエクスプローラーから開き直してください。');
     Exit;
   end;
   if Code <> 0 then begin
-    MsgBox('モデルと辞書を取れませんでした。前のバージョンのまま動きます。つながりを確かめてから、インストーラーをもう一度開いてください。', mbError, MB_OK);
+    Fail('モデルと辞書を取れませんでした。' + StillText + 'つながりを確かめてから、インストーラーをもう一度開いてください。');
     Exit;
   end;
   // 2. 部品と設定のモデルの道を入れ替える
   Code := RunPs(ExpandConstant('{app}\入れ替え.ps1'), '-From "' + ExpandConstant('{app}') + '" -Version "{#RVer}"' + TrialArgs, SW_HIDE);
   TrialNote('入れ替え：' + IntToStr(Code));
   if Code = 3 then begin
-    MsgBox('Store 版のアプリの中から開かれたため、入れられませんでした。インストーラーをエクスプローラーから開き直してください。', mbError, MB_OK);
+    Fail('Store 版のアプリの中から開かれたため、入れられませんでした。インストーラーをエクスプローラーから開き直してください。');
     Exit;
   end;
-  // 4：部品は替わったが、打つ側の本体が前のまま（0.11.0 が黙って半分だけ入った）。成功と言わずに伝える
-  if Code = 4 then
-    MsgBox('新しい本体を確かめられなかったので、文字を打つ部分は前のバージョンのままです。スタートメニューの「前のバージョンに戻す」で、全部を前のバージョンにそろえてください。', mbError, MB_OK);
-  if (Code <> 0) and (Code <> 2) and (Code <> 4) then begin
-    MsgBox('部品を入れ替えられませんでした（' + IntToStr(Code) + '）。前のバージョンのまま動きます。', mbError, MB_OK);
+  // 5：部品を替えたあとで止まった。前のままではないので、そう言わない
+  if Code = 5 then begin
+    Fail('入れ替えの途中で止まりました。学習と単語はそのままです。ほかのアプリを閉じてから、インストーラーをもう一度開いて、入れ直してください。');
     Exit;
+  end;
+  // 4：新しい本体が起きなかったので、全部を始める前へ戻した（前は部品だけ新しいまま終わっていた）
+  if Code = 4 then begin
+    Fail('新しいバージョンの、文字を打つ部分が動くことを確かめられませんでした。前のバージョンに戻したので、そのまま使えます。');
+    Exit;
+  end;
+  if Code = 6 then begin
+    Fail('ほかの入れ替えか「前のバージョンに戻す」が動いています。終わってから、インストーラーをもう一度開いてください。');
+    Exit;
+  end;
+  if (Code <> 0) and (Code <> 2) then begin
+    Fail('部品を入れ替えられませんでした（' + IntToStr(Code) + '）。' + StillText);
+    Exit;
+  end;
+  // バックアップに写せなかった物があれば伝える（入れ替え.ps1 が書く。無ければ何も言わない）
+  if FileExists(RootDir('') + '\控え\写せなかった物.txt') then begin
+    TrialNote('バックアップに写せなかった物がある');
+    SuppressibleMsgBox('学習や設定のうち、使用中でバックアップに写せなかったものがあります（元のファイルはそのままです）。一覧：' + RootDir('') + '\控え\写せなかった物.txt', mbInformation, MB_OK, IDOK);
   end;
   // 3. IME の登録（初めて入れるとき、または登録が別の DLL を指しているときだけ）
   if (Code = 2) and IsTrial then
     TrialNote('登録が要る（試しなので登録しない）')
   else if Code = 2 then begin
     // インストーラーはもう管理者として動いているので、ここで確認は出ない
-    if not RunElevated(ExpandConstant('{sys}\regsvr32.exe'), '/s "' + Dll + '"') then
-      MsgBox('IME を登録できませんでした。インストーラーをもう一度開くと、登録からやり直します。', mbError, MB_OK)
+    // regsvr32 が起きただけでは、登録できたとは言えない。登録が指す DLL を読み直して見る
+    if not RunElevated(ExpandConstant('{sys}\regsvr32.exe'), '/s "' + Dll + '"') or (CompareText(RegisteredDll, Dll) <> 0) then
+      Fail('IME を登録できませんでした。インストーラーをもう一度開くと、登録からやり直します。')
     else if ExtractFileName(Dll) = 'rittoku_ime_tsf_shim.dll' then begin
       // 登録したシムを通して、core.txt の本体が起きるかを確かめる。起きなければ、本体の DLL を直に登録する形へ戻す
       if not LoadStringFromFile(Root + '\core.txt', CoreName) then CoreName := '';
       if (CoreName = '') or not Exec(Root + '\setsuna-tsf-check.exe', Trim(CoreName), Root, SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then begin
-        MsgBox('新しい仕組み（シム）で IME が起きませんでした。前と同じ形（本体の DLL を直に登録）にします。', mbError, MB_OK);
+        SuppressibleMsgBox('新しい仕組み（シム）で IME が起きませんでした。前と同じ形（本体の DLL を直に登録）にします。', mbError, MB_OK, IDOK);
         RunElevated(ExpandConstant('{sys}\regsvr32.exe'), '/s "' + Root + '\rittoku_ime_tsf.dll"');
+        if CompareText(RegisteredDll, Root + '\rittoku_ime_tsf.dll') <> 0 then
+          Fail('IME を登録できませんでした。インストーラーをもう一度開くと、登録からやり直します。');
       end;
     end;
   end;
@@ -283,16 +381,19 @@ begin
   // 3b. 利用者ごとに入れた前の版（0.6 まで）の「アプリと機能」の行を消す（管理者で入れた行と二つ並ばないように。前の版の部品は前の版として残る）
   if not IsTrial then
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{6B0B3C52-7F2E-4C21-9C2E-5E3D7A1F0B61}_is1');
-  // 4. 作者の入力の一覧に足して既定にする（登録だけでは一覧に入らず、再起動のあと Microsoft IME で始まっていた）。
+  // 4. 入力の一覧に足し、［既定にする］を選んだときだけ既定にする（一覧は 既定の問いは）。
+  //    画面を出さずに入れたとき（/SILENT）は訊いていないので、既定にはしない。
   //    初めの1回だけ（作者があとで一覧から外したら、更新のたびに戻さない）。前の一覧は <Root>\控え に書く。管理者は要らない
   if IsTrial then
-    TrialNote('入力の一覧：' + IntToStr(RunPs(ExpandConstant('{app}\入力の一覧.ps1'), TrialArgsForList, SW_HIDE)))
+    TrialNote('入力の一覧：' + IntToStr(RunPs(ExpandConstant('{app}\入力の一覧.ps1'), TrialArgsForList + DefaultArg, SW_HIDE)) + DefaultArg)
   else if (RegisteredDll <> '') and not FileExists(ListMark) then begin
-    Code := RunPs(Root + '\入力の一覧.ps1', '', SW_HIDE);
-    if Code = 0 then
-      SaveStringToFile(ListMark,GetDateTimeString('yyyy-mm-dd hh:nn:ss', '-', ':') + #13#10, False)
-    else
-      MsgBox('Rittoku IME を入力の一覧に足せませんでした（' + IntToStr(Code) + '）。Windows の「設定」の「時刻と言語」から足せます。', mbError, MB_OK);
+    Code := RunPs(Root + '\入力の一覧.ps1', DefaultArg, SW_HIDE);
+    if (Code = 0) or (Code = 2) then begin
+      SaveStringToFile(ListMark,GetDateTimeString('yyyy-mm-dd hh:nn:ss', '-', ':') + #13#10, False);
+      if Code = 2 then
+        SuppressibleMsgBox('Rittoku IME を既定の入力にできませんでした。Windows の「設定」→「時刻と言語」→「入力」→「キーボードの詳細設定」から選べます。', mbError, MB_OK, IDOK);
+    end else
+      SuppressibleMsgBox('Rittoku IME を入力の一覧に足せませんでした（' + IntToStr(Code) + '）。Windows の「設定」の「時刻と言語」から足せます。', mbError, MB_OK, IDOK);
   end;
   // 5. フロントエンドの共通の学習を、エンジンの学習と突き合わせて作品・アプリごとへ振り分ける（初めの1回だけ。
   //    エンジンが learning.jsonl.before-split-<時刻> の控えを置いてから書く。試しでは数えるだけ）
@@ -316,6 +417,7 @@ end;
 function InitializeUninstall: Boolean;
 var
   Root, Dll: String;
+  Code: Integer;
 begin
   Result := True;
   Root := ExpandConstant('{commonpf64}\rittoku-ime');
@@ -329,14 +431,17 @@ begin
   // 作者の入力の一覧から先に外す（登録を外したあとに一覧に残ると、一覧が無い IME を指す）。足したのがこのインストーラーのときだけ。
   // 前の一覧は <Root>\控え に書く。外せなくても登録は外す（一覧からは Windows の「設定」で外せる）
   if FileExists(ListMark) then begin
-    if RunPs(Root + '\入力の一覧.ps1', '-Remove', SW_HIDE) = 0 then
-      DeleteFile(ListMark)
-    else
-      MsgBox('Rittoku IME を入力の一覧から外せませんでした。Windows の「設定」の「時刻と言語」から外してください。', mbError, MB_OK);
+    Code := RunPs(Root + '\入力の一覧.ps1', '-Remove', SW_HIDE);
+    // 一覧から外れていれば印は消す（残すと、入れ直しても一覧に足されない）。2：既定だけ残った
+    if (Code = 0) or (Code = 2) then DeleteFile(ListMark);
+    if Code = 2 then
+      SuppressibleMsgBox('Rittoku IME が既定の入力に残っています。Windows の「設定」→「時刻と言語」→「入力」→「キーボードの詳細設定」から変えてください。', mbError, MB_OK, IDOK)
+    else if Code <> 0 then
+      SuppressibleMsgBox('Rittoku IME を入力の一覧から外せませんでした。Windows の「設定」の「時刻と言語」から外してください。', mbError, MB_OK, IDOK);
   end;
   RunElevated(ExpandConstant('{sys}\regsvr32.exe'), '/u /s "' + Dll + '"');
   if RegisteredDll <> '' then begin
-    MsgBox('IME の登録を外せなかったので、外すのをやめました（部品はそのまま残っています）。もう一度「アプリと機能」から外してください。', mbError, MB_OK);
+    SuppressibleMsgBox('IME の登録を外せなかったので、外すのをやめました（部品はそのまま残っています）。もう一度「アプリと機能」から外してください。', mbError, MB_OK, IDOK);
     Result := False;
   end;
 end;
@@ -347,5 +452,6 @@ var
 begin
   if CurUninstallStep <> usUninstall then Exit;
   Root := ExpandConstant('{commonpf64}\rittoku-ime');
-  RunPs(Root + '\外す.ps1', '', SW_HIDE);
+  if RunPs(Root + '\外す.ps1', '', SW_HIDE) <> 0 then
+    SuppressibleMsgBox('部品の一部を消せませんでした。残った部品は ' + Root + ' にあります。学習・設定・バックアップは残っています。', mbError, MB_OK, IDOK);
 end;
