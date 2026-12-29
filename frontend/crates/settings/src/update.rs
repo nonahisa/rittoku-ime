@@ -8,7 +8,7 @@
 //!   （(b)：ベータの最初の版から署名する。秘密の側は作者の PC だけ）
 //! - 確かめるのは、設定のアプリを開いたとき（前の確かめから1日たっていれば）と、作者が［更新確認］を押したときだけ。
 //!   送るのは GitHub への GET だけ（作品・学習・設定・機械の名前は送らない）。設定で切れる
-//! - 入れ替えは作者が［導入］を押したときだけ。インストーラーを取ってきて SHA-256 と大きさを照らし、合えば動かす
+//! - 入れ替えは作者が［今すぐインストール］を押したときだけ。インストーラーを取ってきて SHA-256 と大きさを照らし、合えば動かす
 //! - 落ちたら（つながらない・形が違う）決めつけずに、次の確かめまで黙る。作者が押したときだけ、理由を1行と次の一手を出す
 //!
 //! 置き場：エンジンの置き場（`ime_dirs()` の先。試しは `RITTOKU_STATE_DIR`）の `更新.json`（設定と、前の確かめ・飛ばす版）と
@@ -16,6 +16,7 @@
 //! 試し：`RITTOKU_UPDATE_API` で GitHub の API の頭を替えられる（手元の http://127.0.0.1:…）
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -171,20 +172,56 @@ fn settings_path(root: &Path) -> PathBuf {
     root.join("更新.json")
 }
 
+/// 設定のファイルの中身。`Ok(None)` は壊れている
+fn read(root: &Path) -> Result<Option<Value>, String> {
+    let p = settings_path(root);
+    let mut left = 4;
+    loop {
+        match std::fs::read(&p) {
+            Ok(b) => return Ok(serde_json::from_slice::<Value>(b.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(&b)).ok().filter(Value::is_object)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(json!({"v": 1}))),
+            Err(e) if left == 0 => return Err(format!("更新の設定のファイルを読めないので、触らずに止めました（{e}）: {}", p.display())),
+            Err(_) => {
+                left -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+    }
+}
+/// 壊れていたときの設定：切ってあったかもしれないので、切から始める
+fn rebuilt() -> Value {
+    json!({"v": 1, "enabled": false})
+}
+const REBUILT: &str = "更新の設定のファイルが壊れていたので、作り直しました。更新の確認は切ってあります";
+/// 見るだけの読み（いま読めなければ既定）
 fn load(root: &Path) -> Value {
-    std::fs::read_to_string(settings_path(root))
-        .ok()
-        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({"v": 1}))
+    match read(root) {
+        Ok(st) => st.unwrap_or_else(rebuilt),
+        Err(_) => json!({"v": 1}),
+    }
 }
 
+/// 書き直すための読み。いま読めないのを既定とみなして書くと、［更新確認］の入り切りや、スキップの記録が消えるので断る。
+/// 壊れているものは、いつまで待っても読めない：脇へ写して、呼ぶ側が上から書く（断り続けると、更新の知らせが止まったままになる。レビュー）
+fn load_to_write(root: &Path) -> Result<Value, String> {
+    if let Some(st) = read(root)? {
+        return Ok(st);
+    }
+    let p = settings_path(root);
+    let aside = p.with_file_name(format!("更新.json.壊れた-{}", now()));
+    std::fs::copy(&p, aside).map_err(|e| format!("更新の設定のファイルが壊れていて、作り直せません（{e}）: {}", p.display()))?;
+    Ok(rebuilt())
+}
 fn store(root: &Path, v: &Value) -> std::io::Result<()> {
     std::fs::create_dir_all(root)?;
-    let p = settings_path(root);
-    let tmp = p.with_extension("tmp");
-    std::fs::write(&tmp, v.to_string())?;
-    std::fs::rename(&tmp, &p)
+    setsuna_core::shared_file::replace(&settings_path(root), v.to_string().as_bytes())
+}
+/// いまの設定を読み直し、`change` の欄だけを替えて書く。戻りは替えたあとの設定
+fn change(root: &Path, change: impl FnOnce(&mut Value)) -> Result<Value, String> {
+    let mut st = load_to_write(root)?;
+    change(&mut st);
+    store(root, &st).map_err(|e| format!("保存できませんでした（{e}）"))?;
+    Ok(st)
 }
 
 fn installed_version(root: &Path) -> String {
@@ -286,8 +323,24 @@ fn state(root: &Path, st: &Value, status: Option<String>) -> Value {
         "installed": installed,
         "last_check": st["last_check"].as_u64(),
         "found": if newer { found } else { Value::Null },
+        "installing": INSTALLING.load(Ordering::SeqCst),
         "status": status,
     })
+}
+
+/// インストーラーを取ってきているあいだ true。画面はこのあいだボタンを押せなくし、こちらでも2つ目を断る
+static INSTALLING: AtomicBool = AtomicBool::new(false);
+/// 落とすと（途中で落ちても）false に戻す
+struct Installing;
+impl Installing {
+    fn start() -> Option<Self> {
+        (!INSTALLING.swap(true, Ordering::SeqCst)).then_some(Self)
+    }
+}
+impl Drop for Installing {
+    fn drop(&mut self) {
+        INSTALLING.store(false, Ordering::SeqCst);
+    }
 }
 
 /// 失敗した・断ったときの答え（画面はその文を赤い太字にする）
@@ -298,14 +351,24 @@ fn failed(mut v: Value, bad: bool) -> Value {
 
 /// 確かめる（`force`：作者が押した。押していなければ1日に1回まで、置き場が決まっていて入れているときだけ）
 fn check(root: &Path, force: bool) -> Value {
-    let mut st = load(root);
+    if matches!(read(root), Ok(None)) {
+        // 作り直した設定を書いてから、何が起きたかを伝える（書かないと、次に開いたときは「無い」＝入に見える）
+        return match change(root, |_| ()) {
+            Ok(st) => failed(state(root, &st, Some(REBUILT.into())), true),
+            Err(e) => failed(state(root, &load(root), Some(e)), true),
+        };
+    }
+    let mut st = match load_to_write(root) {
+        Ok(st) => st,
+        // 読めないあいだは、確かめに行かない（切ってあるかもしれない）
+        Err(e) => return failed(state(root, &load(root), force.then_some(e)), force),
+    };
     let Some(repo) = repository(&st) else {
         return failed(state(root, &st, force.then(|| "配布ページがまだ決まっていないので、確かめられません".into())), force);
     };
     if !force && (!enabled(&st) || now().saturating_sub(st["last_check"].as_u64().unwrap_or(0)) < DAY_SECS) {
         return state(root, &st, None);
     }
-    st["last_check"] = json!(now());
     let card = fetch_card(&repo);
     let bad = card.is_err();
     let status = match card {
@@ -317,7 +380,16 @@ fn check(root: &Path, force: bool) -> Value {
         // 決めつけない：次の確かめまで黙る。押したときだけ理由を1行
         Err(e) => force.then(|| format!("{e}。時間をおいて［更新確認］を押してください")),
     };
-    let _ = store(root, &st);
+    // 取りに行っているあいだに［更新の確かめ］が切られていたら、それを書き戻さない：読み直して、確かめた分だけを替える
+    let found = st["found"].clone();
+    if let Ok(now_st) = change(root, |s| {
+        s["last_check"] = json!(now());
+        if !found.is_null() {
+            s["found"] = found;
+        }
+    }) {
+        st = now_st;
+    }
     failed(state(root, &st, if force { status } else { None }), force && bad)
 }
 
@@ -414,30 +486,37 @@ pub fn handle(root: Option<PathBuf>, action: &str, message: &Value, proxy: &tao:
         "update_load" => later(Box::new(move || check(&root, false))),
         "update_check" => later(Box::new(move || check(&root, true))),
         "update_save" => {
-            let mut st = load(&root);
-            st["enabled"] = json!(message["enabled"].as_bool().unwrap_or(false));
-            let ok = store(&root, &st).is_ok();
-            Some(failed(state(&root, &st, Some(if !ok { "保存できませんでした".into() } else if enabled(&st) { "更新の確かめを入れました（1日に1回まで）".into() } else { "更新の確かめを切りました".into() })), !ok))
+            let on = message["enabled"].as_bool().unwrap_or(false);
+            Some(match change(&root, |s| s["enabled"] = json!(on)) {
+                Ok(st) => state(&root, &st, Some(if on { "更新の確かめを入れました（1日に1回まで）".into() } else { "更新の確かめを切りました".into() })),
+                Err(e) => failed(state(&root, &load(&root), Some(e)), true),
+            })
         }
         "update_skip" => {
-            let mut st = load(&root);
-            st["skip"] = st["found"]["version"].clone();
-            let _ = store(&root, &st);
-            Some(state(&root, &st, Some("このバージョンは飛ばします。次のバージョンが出たら知らせます".into())))
+            Some(match change(&root, |s| s["skip"] = s["found"]["version"].clone()) {
+                Ok(st) => state(&root, &st, Some("このバージョンは飛ばします。次のバージョンが出たら知らせます".into())),
+                Err(e) => failed(state(&root, &load(&root), Some(e)), true),
+            })
         }
-        "update_install" => later(Box::new(move || {
-            let st = load(&root);
-            let found = st["found"].clone();
-            let (bad, status) = if found.is_null() {
-                (true, "入れるバージョンがありません".to_string())
-            } else {
-                match download(&root, &found).and_then(|p| run_installer(&p).map(|_| p)) {
-                    Ok(_) => (false, format!("{} のインストーラーを開きました。画面の案内に沿って進めてください（学習と設定はバックアップを取ってから入れ替えます）", found["version"].as_str().unwrap_or(""))),
-                    Err(e) => (true, e),
-                }
+        "update_install" => {
+            let Some(busy) = Installing::start() else {
+                return Some(state(&root, &load(&root), Some("インストーラーを取ってきています。しばらくお待ちください".into())));
             };
-            failed(state(&root, &st, Some(status)), bad)
-        })),
+            later(Box::new(move || {
+                let st = load(&root);
+                let found = st["found"].clone();
+                let (bad, status) = if found.is_null() {
+                    (true, "入れるバージョンがありません".to_string())
+                } else {
+                    match download(&root, &found).and_then(|p| run_installer(&p).map(|_| p)) {
+                        Ok(_) => (false, format!("{} のインストーラーを開きました。画面の案内に沿って進めてください（学習と設定はバックアップを取ってから入れ替えます）", found["version"].as_str().unwrap_or(""))),
+                        Err(e) => (true, e),
+                    }
+                };
+                drop(busy);
+                failed(state(&root, &st, Some(status)), bad)
+            }))
+        }
         "update_back" => {
             let st = load(&root);
             let (bad, status) = match roll_back() {
@@ -470,6 +549,19 @@ pub fn headless(root: Option<PathBuf>, force: bool, install: bool) -> Value {
 mod tests {
     use super::*;
 
+    /// インストーラーを取ってきているあいだは2つ目を始めず、終わったら（途中で落ちても）また始められる
+    #[test]
+    fn only_one_installer_is_fetched_at_a_time() {
+        let first = Installing::start();
+        assert!(first.is_some() && Installing::start().is_none());
+        drop(first);
+        let _ = std::panic::catch_unwind(|| {
+            let _busy = Installing::start().unwrap();
+            panic!("取ってくる途中で落ちた");
+        });
+        assert!(Installing::start().is_some());
+    }
+
     /// 「前の版に復元」は、部品の置き場の1つ前の版へだけ戻す。0.7 より前の版・無いときは断る
     #[test]
     fn rolls_back_only_to_a_version_that_still_works() {
@@ -492,6 +584,23 @@ mod tests {
             roll_back_command(Path::new(r"C:\Program Files\a'b\戻す.ps1")),
             r#"Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\a''b\戻す.ps1"'"#
         );
+    }
+
+    #[test]
+    fn a_broken_settings_file_is_put_aside_and_told_once() {
+        let d = std::env::temp_dir().join(format!("rittoku-update-broken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(settings_path(&d), "{壊れた").unwrap();
+        assert_eq!(load(&d)["enabled"], false, "見るだけなら、触らない");
+        assert!(settings_path(&d).is_file());
+        let v = check(&d, false);
+        assert_eq!((v["status"].as_str(), v["enabled"].as_bool()), (Some(REBUILT), Some(false)));
+        assert!(check(&d, false)["status"].is_null(), "伝えるのは1回");
+        assert_eq!(load(&d)["enabled"], false);
+        let kept = std::fs::read_dir(&d).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("壊れた")).count();
+        assert_eq!(kept, 1);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

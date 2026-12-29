@@ -34,6 +34,29 @@ fn z_symbols(key: &str) -> Option<&'static str> {
 }
 
 impl EngineBridge {
+    /// 変換を始める所の前の字（閉じカッコの種類を決めるため。文脈より長く読んだものを、フロントエンドが渡す）。読めなければ空
+    pub fn set_brackets(&mut self, before: Option<&str>) {
+        self.ctx.brackets = if self.ctx.private_field { String::new() } else { before.unwrap_or_default().to_string() };
+    }
+    /// `key`（キーの字）が、日本語の閉じカッコとして入るときの字（英数のモード・パスワード欄・その字を使うローマ字の表のときは None）
+    pub fn closing_key(&self, key: &str) -> Option<char> {
+        let mut it = key.chars();
+        let (Some(c), None) = (it.next(), it.next()) else { return None };
+        let ascii = if c == '」' { Some(']') } else { crate::char_forms::to_half_ascii(c) };
+        let table = crate::romaji_table::active().is_some_and(|t| ascii.is_some_and(|a| t.uses(a)));
+        let off = self.ctx.private_field || self.ctx.passing || self.input_mode.is_alnum() || self.is_reconversion_menu() || table;
+        (crate::brackets::is_closer(c) && !off && !matches!(self.phase, Phase::Alphabet { .. })).then_some(c)
+    }
+    /// 閉じカッコのキー（」）が入れる字：まだ閉じていない、いちばん内側の開きカッコの相手。無ければ 」
+    pub(crate) fn matching_closer(&self) -> char {
+        let typed = match &self.phase {
+            Phase::Composing { .. } if self.composing.cursor_at_end() => self.live_preedit(),
+            Phase::Composing { .. } => self.composing.before_cursor(),
+            _ => String::new(),
+        };
+        crate::brackets::closer_for(&format!("{}{typed}", self.ctx.brackets)).unwrap_or('」')
+    }
+
     /// 打ちかけの z のあとの「.」「-」：z を落として「……」「――」を入れる。ふつうのローマ字の表のときだけ
     /// （AZIK などは z のあとに自分の割り当てを持つ）。当たらなければ None（今までの道へ）
     pub(crate) fn type_z_symbols(&mut self, key: &str) -> Option<KeyOutcome> {

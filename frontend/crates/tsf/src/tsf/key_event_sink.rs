@@ -27,6 +27,7 @@ impl ITfKeyEventSink_Impl for SetsunaTextService_Impl {
         wparam: WPARAM,
         _lparam: LPARAM,
     ) -> Result<BOOL> {
+        note_key_received();
         let vk = wparam.0 as u32;
         setsuna_core::diagnostics::log(format!("OnTestKeyDown vk={}", key_for_log(vk)));
         self.guarded("OnTestKeyDown", pic, Ok(FALSE), || {
@@ -58,6 +59,7 @@ impl ITfKeyEventSink_Impl for SetsunaTextService_Impl {
     }
 
     fn OnKeyDown(&self, pic: Option<&ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
+        note_key_received();
         let vk = wparam.0 as u32;
         // 0.3.0 から：字を打つキーは「char」とだけ書く（key_for_log）。Rittoku IME：時刻（at_ms）は残す
         setsuna_core::diagnostics::log(format!(
@@ -291,9 +293,9 @@ impl SetsunaTextService_Impl {
         // オリジナルIME：括弧の対。間が空の「|」での Backspace は両方消して IME が受け、
         // 閉じ括弧の手前の Enter は閉じ括弧の後ろへ出て、Enter はアプリへ流す
         if let Some(context) = pic {
-            let (idle, client_id) = {
+            let (idle, client_id, stepped) = {
                 let inner = self.inner.borrow();
-                (!inner.engine.is_active(), inner.client_id)
+                (!inner.engine.is_active(), inner.client_id, just_stepped(inner.stepped_at, std::time::Instant::now()))
             };
             // オリジナルIME：文書の最後の行で ↓（縦書きは ←）を押したら改行を足す（空行2行で止める）
             if let (true, Some(arrow), Some(text)) = (idle, tail_arrow(&kind), tail_newline_text()) {
@@ -304,7 +306,7 @@ impl SetsunaTextService_Impl {
                     return Ok(TRUE);
                 }
             }
-            if idle && matches!(kind, KeyKind::Backspace | KeyKind::Enter) && !(matches!(kind, KeyKind::Enter) && shift) {
+            if idle && !stepped && matches!(kind, KeyKind::Backspace | KeyKind::Enter) && !(matches!(kind, KeyKind::Enter) && shift) {
                 let enter = matches!(kind, KeyKind::Enter);
                 if let Some(key) = pair_key_at(context, client_id, enter) {
                     // rittoku: Chromium では IME からカーソルを動かしてもレンダラーへ伝わらないので、→（縦書きなら ↓）と Enter を自分で送る
@@ -313,7 +315,7 @@ impl SetsunaTextService_Impl {
                             let vertical = crate::tsf::edit_session::caret_vertical(context, client_id);
                             let shape = crate::tsf::edit_session::caret_shape_vertical(context, client_id);
                             let vertical = self.inner.borrow().engine.step_out_vertical(vertical, shape);
-                            if send_step_out(self, how, root, vertical) {
+                            if send_step_out(self, how, root, vertical, true) {
                                 return Ok(TRUE);
                             }
                             // 送れなかったときは、その場で改行（アプリへ流す）
@@ -326,6 +328,11 @@ impl SetsunaTextService_Impl {
                     }
                 }
             }
+        }
+
+        // rittoku: 閉じカッコは開きカッコの種類に合わせ、もうあればその後ろへ出る
+        if pic.is_some_and(|context| closing_key(self, context, &kind)) {
+            return Ok(TRUE);
         }
 
         let mut mode_changed = None;
@@ -460,7 +467,8 @@ impl SetsunaTextService_Impl {
             if !inner.engine.would_consume(&kind) {
                 // オリジナルIME：括弧の対の Backspace・Enter（変換していないとき）
                 let pair = matches!(kind, KeyKind::Backspace | KeyKind::Enter)
-                    && !inner.engine.is_active();
+                    && !inner.engine.is_active()
+                    && !just_stepped(inner.stepped_at, std::time::Instant::now());
                 let enter = matches!(kind, KeyKind::Enter);
                 // オリジナルIME：文書の最後の行で次の行へ進むキー（↓・縦書きの ←）
                 let tail = tail_arrow(&kind).filter(|_| !inner.engine.is_active());

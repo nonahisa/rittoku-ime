@@ -68,6 +68,8 @@ pub struct Core {
     terms: HashMap<String, Terms>,
     speech: HashMap<String, Terms>,
     learns: HashMap<String, Learn>,
+    /// 最後に見た「作品・アプリの学習を消去」の印（`record::cleared_stamp`。まだ一度も読めていなければ None）
+    cleared_seen: Option<u64>,
     /// まだ学習のファイルへ書けていない確定（読み, 字, 作品）。次の確定のときに書く
     unsaved: Vec<(String, String, String)>,
     homo: Vec<Vec<(String, String)>>,
@@ -466,7 +468,7 @@ fn any_in(reading: &str, t: &Terms) -> bool {
 
 impl Core {
     pub fn new(base: Base, zenz: Option<Zenz>) -> Self {
-        Self { base, zenz, shown_corrected: None, terms: HashMap::new(), speech: HashMap::new(), learns: HashMap::new(), unsaved: vec![], homo: data::homophones(), kata_en: data::kata_en(), zenz_top: 10, last_req: None, shell_seen: 0, foreign_seen: 0, recent: Recent::default(), zenz_used: false, ctx_from: "", ctx_len: 0, picker: Default::default(), srcs: HashMap::new(), pick_why: "", last_work: String::new(), pick_vertical: None, last_pinned: vec![], last_scores: None, typo_shown: None, head_empty: true, typo_seen: HashMap::new(), last_ans: None, reused: false }
+        Self { base, zenz, shown_corrected: None, terms: HashMap::new(), speech: HashMap::new(), learns: HashMap::new(), cleared_seen: None, unsaved: vec![], homo: data::homophones(), kata_en: data::kata_en(), zenz_top: 10, last_req: None, shell_seen: 0, foreign_seen: 0, recent: Recent::default(), zenz_used: false, ctx_from: "", ctx_len: 0, picker: Default::default(), srcs: HashMap::new(), pick_why: "", last_work: String::new(), pick_vertical: None, last_pinned: vec![], last_scores: None, typo_shown: None, head_empty: true, typo_seen: HashMap::new(), last_ans: None, reused: false }
     }
     /// 作品の手がかり（統合の作品辞書・フォルダー）を、IME の頼みと同じように持たせる（辞書チューニングの③④が本文を変換するとき）
     pub fn set_src(&mut self, key: &str, w: crate::pick::WorkRef) {
@@ -528,7 +530,21 @@ impl Core {
             })
             .clone()
     }
+    /// 設定のアプリで作品・アプリの学習が消されていたら、持っている分も捨てる（まだ書けていない確定も、消す前の物なので書かない）
+    fn see_cleared(&mut self) {
+        let Some(stamp) = crate::record::cleared_stamp() else { return };
+        if self.cleared_seen != Some(stamp) {
+            // 初めて読めただけなら、消されたのではない
+            if self.cleared_seen.is_some() {
+                self.unsaved.clear();
+            }
+            self.cleared_seen = Some(stamp);
+            self.learns.clear();
+            self.last_ans = None;
+        }
+    }
     fn learner(&mut self, work: &str) -> &mut Learn {
+        self.see_cleared();
         // ほかの機械の学習を受け取っていたら、読み直す（核を起こし直さなくてよい）
         let fs = crate::record::foreign_stamp();
         if fs != self.foreign_seen {
@@ -1147,6 +1163,7 @@ impl Core {
         let arrived = Instant::now();
         self.zenz_used = false;
         self.reused = false;
+        self.see_cleared();
         // 殻で選び直した記録が増えていたら、前の答えを使い回さない（使い回すと取り込む前に答え、選び直した候補が次の同じ読みで上がらない。
         // 試しで確かめた）
         if data::shell_learning_len() != self.shell_seen {
@@ -1226,10 +1243,11 @@ impl Core {
         let len = data::shell_learning_len();
         if len != self.shell_seen {
             self.shell_seen = len;
+            let seen = self.cleared_seen;
             for (r, c, k) in data::shell_choices() {
                 // 作品・アプリごとのファイルの行はその鍵へ、共通のファイルの行（前のフロントエンド）はいま打っている所へ
                 let key = k.as_deref().map(|k| self.key_of_file(k)).unwrap_or_else(|| work_key.clone());
-                if let Err(e) = self.commit(&r, &c, &key) {
+                if let Err(e) = self.commit_since(&r, &c, &key, seen) {
                     eprintln!("[novel-ime-core] 殻の選び直しを覚えられない：{e:#}");
                 }
                 // 終わったばかりの変換で選び直したものなら、「もしかして」を断ったかの見立ても直す
@@ -1337,14 +1355,27 @@ impl Core {
     }
 
     pub fn commit(&mut self, reading: &str, text: &str, work: &str) -> Result<()> {
+        self.commit_since(reading, text, work, None)
+    }
+    /// `seen`：この選びを読んだときの、学習を消した印。そのあとで消されていたら、消す前の選びなので足さない
+    fn commit_since(&mut self, reading: &str, text: &str, work: &str, seen: Option<u64>) -> Result<()> {
+        // 消されたかは、ロックを取ってから見る（待っているあいだに消されることがある）
+        let _lock = data::write_lock();
+        self.see_cleared();
+        if seen.is_some() && seen != self.cleared_seen {
+            return Ok(());
+        }
         // 学習のファイルがいま読めない・書けないときは、足さずに待たせて、次の確定のときに一緒に書く（空から書き直さない）
         self.unsaved.push((reading.to_string(), text.to_string(), work.to_string()));
         let mut failed = None;
-        let _lock = data::write_lock();
         for (r, t, w) in std::mem::take(&mut self.unsaved) {
             let an = self.base.analyze(&t);
             // 試しの画面の核と IME の核が同じファイルに書くので、足す前に読み直す（片方の分を消さない）
-            let done = Learn::load_to_write(&w).and_then(|mut l| l.add(&r, &t, &an).map(|_| l));
+            let done = Learn::load_to_write(&w).and_then(|mut l| {
+                // `see_cleared` で印が読めなかったあとに、消された印が読めた：待たせてあった消す前の分を書かない（次の確定で見分ける）
+                anyhow::ensure!(l.cleared == self.cleared_seen, "学習が消されたかを、まだ見分けていない");
+                l.add(&r, &t, &an).map(|_| l)
+            });
             match done {
                 Ok(l) => {
                     self.learns.insert(w, l);

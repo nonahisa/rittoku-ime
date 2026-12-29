@@ -43,10 +43,17 @@ impl EngineBridge {
         let Some(cand) = cand else {
             return consumed(Vec::new());
         };
-        let forgot = self
-            .learning
-            .as_mut()
-            .is_some_and(|l| l.forget(&reading, &cand).unwrap_or(false));
+        // rittoku: 取り消せなかったのを「学習していない」とみなすと、代わりに候補を隠してしまう（点検）
+        let forgot = match self.learning.as_mut().map(|l| l.forget(&reading, &cand)) {
+            Some(Err(e)) => {
+                tracing::warn!("forget failed: {e}");
+                return consumed(vec![Action::Status {
+                    text: "学習を取り消せませんでした".to_string(),
+                }]);
+            }
+            Some(Ok(forgot)) => forgot,
+            None => false,
+        };
         // a list's last candidate and the kana stay, learned or not
         let stays =
             count <= 1 || cand == reading || cand == crate::kana_candidates::to_katakana(&reading);
@@ -65,7 +72,12 @@ impl EngineBridge {
         } else {
             match self.hidden.as_mut().map(|h| h.hide(&reading, &cand)) {
                 Some(Ok(())) => "候補を非表示にしました",
-                _ => return consumed(Vec::new()),
+                // rittoku: 黙って何も起きないのを、伝える
+                _ => {
+                    return consumed(vec![Action::Status {
+                        text: "候補を非表示にできませんでした".to_string(),
+                    }])
+                }
             }
         };
         let status = Action::Status {
@@ -140,7 +152,12 @@ impl EngineBridge {
         };
         if let Err(e) = done {
             tracing::warn!("pin failed: {e}");
-            return consumed(Vec::new());
+            // rittoku: 黙って何も起きないのを、伝える
+            return consumed(vec![status(if was {
+                "固定を解除できませんでした"
+            } else {
+                "固定できませんでした"
+            })]);
         }
         let mut actions = match &mut self.phase {
             Phase::Converting { seg: Some(s), .. } => {
@@ -208,14 +225,17 @@ impl EngineBridge {
             .find(|p| p.surface == surface)
             .map(|p| p.reading.clone())
             .unwrap_or_default();
-        let forgot = self.predictor.as_ref().is_some_and(|p| {
-            p.borrow_mut()
-                .forget(&reading, &surface)
-                .unwrap_or_else(|e| {
-                    tracing::warn!("prediction forget failed: {e}");
-                    false
-                })
-        });
+        let forgot = match self.predictor.as_ref().map(|p| p.borrow_mut().forget(&reading, &surface)) {
+            // rittoku: 黙って何も起きないのを、伝える
+            Some(Err(e)) => {
+                tracing::warn!("prediction forget failed: {e}");
+                return consumed(vec![Action::Status {
+                    text: "予測を消せませんでした".to_string(),
+                }]);
+            }
+            Some(Ok(forgot)) => forgot,
+            None => false,
+        };
         if !forgot {
             return consumed(Vec::new());
         }
@@ -1854,6 +1874,22 @@ impl EngineBridge {
         };
         if matches!(self.phase, Phase::Empty | Phase::Alphabet { .. }) {
             self.invalidate_engine_results();
+        }
+        // rittoku: 閉じカッコは、開きカッコの種類に合わせる
+        let closer = if kana == "」" && !self.input_mode.is_alnum() { self.matching_closer() } else { '」' };
+        let mut buf = [0u8; 4];
+        let kana = if closer == '」' { kana } else { &*closer.encode_utf8(&mut buf) };
+        if closer != '」' && self.composing.is_mixed() && !matches!(self.phase, Phase::Alphabet { .. }) {
+            if matches!(self.phase, Phase::Empty) {
+                self.composing.reset();
+            }
+            self.composing.input_symbol(closer, ascii_char);
+            let mut actions = prefix;
+            let candidates = self.dispatch_live();
+            let text = self.live_preedit();
+            self.phase = Phase::Composing { candidates };
+            actions.push(Action::UpdatePreedit { text });
+            return consumed(actions);
         }
         // Mixed input: the symbol goes in as typed and shows per span
         // (`example.com`, 。 after Japanese).

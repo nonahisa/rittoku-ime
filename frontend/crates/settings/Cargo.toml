@@ -52,6 +52,11 @@ windows = { version = "0.58", features = [
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    # Rittoku IME：Store 版のアプリの外に起こし直す（エクスプローラーに頼む）
+    "Win32_System_Com",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

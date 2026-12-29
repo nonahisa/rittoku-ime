@@ -36,8 +36,8 @@ pub struct ActionEditSession {
     pub(crate) pair_caret: Rc<RefCell<Option<(ITfRange, ITfRange)>>>,
     /// オリジナルIME：括弧の対で足した閉じ括弧の数と、縦書きか（アプリが答えたとき）。Chromium は IME からの
     /// カーソルの置き直しを受けないので、呼び手が矢印のキーをこの数だけ送る（key_event_sink::send_pair_arrows）
-    /// 矢印の数・アプリの答えの向き・字の形の向き
-    pub(crate) pair_arrows: Rc<Cell<Option<(u32, Option<bool>, Option<bool>)>>>,
+    /// 矢印の数（正なら手前へ戻る、負なら後ろへ進む）・アプリの答えの向き・字の形の向き
+    pub(crate) pair_arrows: Rc<Cell<Option<(i32, Option<bool>, Option<bool>)>>>,
     /// rittoku: 再変換：打つ字をこの範囲（選んだ字）の上に始める
     pub(crate) start_range: Option<ITfRange>,
     /// rittoku: 再変換の元の字を戻す確定：括弧の対を足さず、そのまま書く
@@ -359,6 +359,7 @@ impl ActionEditSession {
         // the no-composition case was crashing the host: some implementations
         // return S_OK with `ppRange = NULL`, which windows-rs wraps as an
         // ITfRange that calls Release on a null COM pointer at drop.
+        let had_composition = self.composition.borrow().is_some();
         self.ensure_composition(ec)?;
 
         // オリジナルIME：括弧の対（crate::pairs）。閉じ括弧は確定と同じ1回の SetText で書き、
@@ -380,6 +381,50 @@ impl ActionEditSession {
                     } else {
                         crate::pairs::closers_for(text, after.as_deref(), line_before.as_deref())
                     };
+                    // rittoku: 終わりの閉じカッコが、すぐ後ろにもうあるときは書かずに、その後ろへカーソルを動かす。
+                    // Chromium ではカーソルを動かすのに矢印のキーを送るので、送れないとき・次の字がもう変換に入るとき・
+                    // 書く向きが分からないとき・変換していないのに書く字が無くなるときは、今までどおり書く
+                    let over = if self.restore || !text.ends_with(setsuna_core::brackets::is_closer) {
+                        0
+                    } else {
+                        // 行の頭まで読めなければ、足りるかが分からないので書く
+                        let before = brackets_before(ec, &range);
+                        let line = before.as_ref().and_then(|(b, whole)| setsuna_core::brackets::line_of(b, *whole));
+                        setsuna_core::brackets::step_over(line, text, after.as_deref())
+                    };
+                    let chromium = if over > 0 || !closers.is_empty() { crate::tsf::key_event_sink::chromium_host(&self.context) } else { None };
+                    // rittoku: 縦書きかは、書き替える前の、変換中の先頭の1字の形で見る（矢印を送る Chromium だけ）。測れなくても、確定は止めない。
+                    // 1字が真四角に近くて決まらないとき（ふつうの欄の全角の字）は、先頭の2字の並びで見る
+                    let shape = chromium.and_then(|_| {
+                        let head = |chars: i32| -> Result<ITfRange> {
+                            let head = range.Clone()?;
+                            head.Collapse(ec, TF_ANCHOR_START)?;
+                            let mut moved = 0i32;
+                            head.ShiftEnd(ec, chars, &mut moved, core::ptr::null())?;
+                            Ok(head)
+                        };
+                        let one = head(1).ok().and_then(|one| shape_vertical(&self.context, ec, &one));
+                        let stepping = over > 0 && text.encode_utf16().count() >= 2;
+                        crate::placement::direction_of_head(one, stepping, || {
+                            head(2).ok().and_then(|two| pair_shape_vertical(&self.context, ec, &two))
+                        })
+                    });
+                    let over = match chromium {
+                        Some((_, root))
+                            if over > 0
+                                && (self.actions.iter().any(|a| matches!(a, Action::UpdatePreedit { text } if !text.is_empty()))
+                                || !crate::tsf::key_event_sink::keys_reach(root)
+                                || (shape.is_none() && vertical_at(&self.context, ec, &range) != Some(true))
+                                || (!had_composition && over >= text.chars().count())) =>
+                        {
+                            0
+                        }
+                        _ => over,
+                    };
+                    let text = &text[..text.char_indices().rev().nth(over.wrapping_sub(1)).map_or(text.len(), |(i, _)| i)];
+                    if over > 0 {
+                        setsuna_core::diagnostics::log(format!("pair: stepped over={over}"));
+                    }
                     // 行の頭かどうか（字は書かない）。開き括弧を確定したのに足さなかったときも残す
                     let head = match line_before.as_deref() {
                         None => "unseen",
@@ -395,30 +440,24 @@ impl ActionEditSession {
                     } else if text.chars().any(|c| crate::pairs::closer_of(c).is_some()) {
                         setsuna_core::diagnostics::log(format!("pair: none line={head}"));
                     }
-                    // rittoku: 縦書きかは、書き替える前の、変換中の先頭の1字の形で見る
-                    // 使うのは矢印を送る Chromium だけなので、ほかのアプリでは測らない
-                    let shape = if closers.is_empty()
-                        || crate::tsf::key_event_sink::chromium_host(&self.context).is_none()
-                    {
-                        None
-                    } else {
-                        // 測れなくても、確定は止めない
-                        (|| -> Result<ITfRange> {
-                            let one = range.Clone()?;
-                            one.Collapse(ec, TF_ANCHOR_START)?;
-                            let mut moved = 0i32;
-                            one.ShiftEnd(ec, 1, &mut moved, core::ptr::null())?;
-                            Ok(one)
-                        })()
-                        .ok()
-                        .and_then(|one| shape_vertical(&self.context, ec, &one))
-                    };
                     let wide: Vec<u16> =
                         text.encode_utf16().chain(closers.encode_utf16()).collect();
                     range.SetText(ec, 0, &wide)?;
 
                     let caret = range.Clone()?;
-                    if closers.is_empty() {
+                    if over > 0 {
+                        caret.Collapse(ec, TF_ANCHOR_END)?;
+                        let end = caret.Clone()?;
+                        // Chromium は、カーソルが確定した字より後ろにあると、そこまでの字をもう一度入れることがある。動かすのは矢印に任せる
+                        if chromium.is_none() {
+                            let mut moved = 0i32;
+                            caret.ShiftEnd(ec, over as i32, &mut moved, core::ptr::null())?;
+                            caret.Collapse(ec, TF_ANCHOR_END)?;
+                        }
+                        caret_after = Some(caret.Clone()?);
+                        *self.pair_caret.borrow_mut() = Some((caret.Clone()?, end));
+                        self.pair_arrows.set(Some((-(over as i32), vertical_at(&self.context, ec, &caret), shape)));
+                    } else if closers.is_empty() {
                         caret.Collapse(ec, TF_ANCHOR_END)?;
                     } else {
                         caret.Collapse(ec, TF_ANCHOR_START)?;
@@ -438,7 +477,7 @@ impl ActionEditSession {
                         after.Collapse(ec, TF_ANCHOR_END)?;
                         *self.pair_caret.borrow_mut() = Some((caret.Clone()?, after));
                         self.pair_arrows.set(Some((
-                            closers.chars().count() as u32,
+                            closers.chars().count() as i32,
                             vertical_at(&self.context, ec, &caret),
                             shape,
                         )));

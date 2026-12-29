@@ -410,11 +410,17 @@ pub fn load(path: &Path) -> Vec<Entry> {
 /// rittoku: `load` と同じだが、読めなかったときは訳を返す（「無い」は空）。書き直す前と、画面に出すときに使う：
 /// 読めないのを空として見せると、1語足して保存しただけで、前の単語が全部消える
 pub fn load_strict(path: &Path) -> std::io::Result<Vec<Entry>> {
+    load_whole(path).map(|(entries, _)| entries)
+}
+
+/// rittoku: `load_strict` と、語として読めない行（手で書いた注釈・形の違う行）。保存のときに `save_with` へ渡して残す。
+/// 前は、次の保存で黙って消えていた（点検）
+pub fn load_whole(path: &Path) -> std::io::Result<(Vec<Entry>, Vec<String>)> {
     let mut left = 4;
     loop {
         match std::fs::read_to_string(path) {
-            Ok(t) => return Ok(parse(&t).0),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Ok(t) => return Ok((parse(&t).0, other_lines(&t))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
             Err(e) if left == 0 || e.kind() == std::io::ErrorKind::InvalidData => return Err(e),
             Err(_) => {
                 left -= 1;
@@ -424,12 +430,32 @@ pub fn load_strict(path: &Path) -> std::io::Result<Vec<Entry>> {
     }
 }
 
+fn other_lines(text: &str) -> Vec<String> {
+    text.trim_start_matches('\u{FEFF}')
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.trim().is_empty() && !l.starts_with("# Setsuna IME user dictionary:"))
+        .filter(|l| parse(l).0.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Write `entries` to `path`.
 pub fn save(path: &Path, entries: &[Entry]) -> std::io::Result<()> {
+    save_with(path, entries, &[])
+}
+
+/// rittoku: `save` と同じだが、語として読めなかった行（`load_whole`）を終わりに残す
+pub fn save_with(path: &Path, entries: &[Entry], others: &[String]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    crate::private_file::write(path, to_text(entries).as_bytes())
+    let mut text = to_text(entries);
+    for l in others {
+        text.push_str(l);
+        text.push('\n');
+    }
+    crate::private_file::write(path, text.as_bytes())
 }
 
 /// What tells one version of the file from another: its time and length

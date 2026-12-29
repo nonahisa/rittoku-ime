@@ -86,3 +86,26 @@ fn one_char_or_a_caret_tells_the_writing_direction() {
         assert_eq!(direction_of_one(w, h), None, "分からない {w}x{h}");
     }
 }
+
+/// 閉じカッコの後ろへ出る矢印：1字では決まらない真四角の字を、並んだ2字の形で見分ける（31×29 は Chrome の欄で測った値）
+#[test]
+fn two_chars_tell_the_direction_a_square_one_cannot() {
+    assert_eq!(direction_of_one(31, 29), None);
+    for (w, h) in [(62, 29), (60, 29), (46, 29), (600, 58)] {
+        assert_eq!(direction_of_two(w, h), Some(false), "横書き {w}x{h}");
+    }
+    // 縦に長いのは、縦書きか、横書きの折り返し（31×73）か見分けられない
+    for (w, h) in [(0, 0), (0, 29), (31, 29), (40, 29), (62, 58), (-5, 20), (31, 73), (29, 62), (62, 400)] {
+        assert_eq!(direction_of_two(w, h), None, "分からない {w}x{h}");
+    }
+}
+
+/// 2字を測るのは、1字で決まらず、閉じカッコの後ろへ出るときだけ
+#[test]
+fn two_chars_are_measured_only_when_one_cannot_tell_and_the_caret_steps_out() {
+    let chrome = || direction_of_two(62, 29);
+    assert_eq!(direction_of_head(direction_of_one(31, 29), true, chrome), Some(false), "Chrome の欄で、変換中の閉じカッコ");
+    assert_eq!(direction_of_head(direction_of_one(31, 29), false, || unreachable!()), None, "足した閉じカッコの手前へ戻る");
+    assert_eq!(direction_of_head(direction_of_one(37, 23), true, || unreachable!()), Some(true), "縦書きの原稿エディター");
+    assert_eq!(direction_of_head(direction_of_one(23, 37), true, || unreachable!()), Some(false), "横書きの原稿エディター");
+}

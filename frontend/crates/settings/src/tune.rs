@@ -109,6 +109,11 @@ pub fn handle(dirs: &[PathBuf], action: &str, message: &Value, proxy: &tao::even
                 failed.set(true);
                 format!("できませんでした：{}", v["error"].as_str().unwrap_or(""))
             }
+            // 取り消しは、あとで同じ所が変わっていると1件も戻らないことがある
+            Ok(v) if args[0] == "dict-restore" && v["changed"] == 0 => {
+                failed.set(true);
+                "取り消せるものがありませんでした（あとで変わったか、もう戻っています）。".to_string()
+            }
             Ok(_) => ok.to_string(),
             Err(e) => {
                 failed.set(true);
@@ -128,6 +133,15 @@ pub fn handle(dirs: &[PathBuf], action: &str, message: &Value, proxy: &tao::even
         "tune_reject" => Some(run(vec!["dict-reject".into(), arg("id")], "案を断りました。")),
         "tune_restore" => Some(run(vec!["dict-restore".into(), arg("name")], "案を取り消しました（その案が変えた分だけ。あとで足した語は残ります）。")),
         _ => None,
+    };
+    // 案の一覧を読めないのを「案なし」に見せない
+    let unread = run_json(&exe, &["dict-proposals".into()], None).map_or_else(Some, |v| v["error"].as_str().map(str::to_string));
+    let status = match (status, unread) {
+        (None, Some(e)) => {
+            failed.set(true);
+            Some(format!("案の一覧を読めませんでした：{e}"))
+        }
+        (s, _) => s,
     };
     let mut st = state(&exe, status);
     st["failed"] = json!(failed.get());

@@ -117,6 +117,8 @@ pub(crate) struct Inner {
     pub(crate) backspace_tested: bool,
     /// rittoku: 括弧の対で、」の外へ出るために Chromium へ自分で送った Enter
     pub(crate) own_enter: Option<crate::tsf::key_event_sink::OwnEnter>,
+    /// rittoku: 閉じカッコの後ろへ出る矢印を、最後にアプリへ通した時刻（`key_event_sink::just_stepped`）
+    pub(crate) stepped_at: Option<std::time::Instant>,
     /// Floating candidate window. None until ActivateEx creates one.
     pub(crate) candidate_window: Option<Rc<RefCell<GdiCandidateUi>>>,
     /// Configurable symbol outputs keyed by names such as `slash` or
@@ -229,6 +231,7 @@ impl SetsunaTextService {
                 pair_caret: None,
                 own_arrows: None,
                 own_enter: None,
+                stepped_at: None,
                 own_arrow_eaten: None,
                 backspace_tested: false,
                 candidate_window: None,

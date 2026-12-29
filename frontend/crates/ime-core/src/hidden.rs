@@ -30,7 +30,9 @@ pub struct Hidden {
 impl Hidden {
     /// The hidden candidates of the default config directory.
     pub fn open() -> Option<Self> {
-        crate::config::Config::hidden_path().map(Self::at)
+        let path = crate::config::Config::hidden_path()?;
+        crate::shared_file::make_ready(&path); // rittoku
+        Some(Self::at(path))
     }
 
     /// The hidden candidates stored at `path` (which need not exist yet).

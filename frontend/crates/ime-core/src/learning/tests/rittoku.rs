@@ -56,6 +56,24 @@ fn a_store_apps_copy_is_merged_once_without_counting_twice() {
     assert_eq!(l.rerank("きしゃがくる", cands)[0], "記者が来る");
 }
 
+/// 合わせる途中で失敗した写しは、名前を戻して、次に拾う
+#[test]
+fn a_copy_that_could_not_be_merged_is_found_again() {
+    let t = TempFile::new("absorb-again");
+    let dir = t.0.parent().unwrap();
+    std::fs::create_dir_all(dir.join("pkg")).unwrap();
+    let copy = dir.join("pkg").join("learning.jsonl");
+    std::fs::write(&copy, line("きしゃがくる", "記者が来る", "汽車が来る")).unwrap();
+    // 本物の側がフォルダーになっていて、書けない
+    let blocked = dir.join("blocked.jsonl");
+    std::fs::create_dir_all(&blocked).unwrap();
+    assert!(Learning::at(blocked, &cfg()).absorb(&copy, &cfg()).is_err());
+    assert!(copy.exists(), "名前が戻っている");
+    let mut l = Learning::at(t.0.clone(), &cfg());
+    assert_eq!(l.absorb(&copy, &cfg()).unwrap(), Some(1));
+    assert_eq!(l.absorb(&copy, &cfg()).unwrap(), None);
+}
+
 #[test]
 fn outside_a_store_app_the_log_is_made_and_the_copies_merged() {
     let t = TempFile::new("take");

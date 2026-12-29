@@ -21,7 +21,9 @@ pub struct Pinned {
 
 impl Pinned {
     pub fn open() -> Option<Self> {
-        crate::config::Config::pinned_path().map(Self::at)
+        let path = crate::config::Config::pinned_path()?;
+        crate::shared_file::make_ready(&path); // rittoku
+        Some(Self::at(path))
     }
 
     pub fn at(path: PathBuf) -> Self {

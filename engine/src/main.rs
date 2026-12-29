@@ -177,7 +177,11 @@ fn main() -> Result<()> {
             let exe = std::env::current_exe()?;
             let mut la: Vec<&std::ffi::OsStr> = vec![std::ffi::OsStr::new("--launch-program-outside"), std::ffi::OsStr::new(prog)];
             la.extend(args[3..].iter().map(std::ffi::OsStr::new));
-            novel_ime_core::winproc::spawn_breakaway(&exe, &la, exe.parent())?;
+            // 起こし役がプログラムを起こせなければ、起こせたとは言わない（設定のアプリは、この値を見て中で開くかを決める）
+            if let Some(code) = novel_ime_core::winproc::spawn_breakaway_wait(&exe, &la, exe.parent(), 10_000)?.filter(|c| *c != 0) {
+                println!("{}", json!({"outside": false, "via": "breakaway", "code": code}));
+                std::process::exit(1);
+            }
             println!("{}", json!({"outside": true, "via": "breakaway"}));
         } else {
             let rest: Vec<&std::ffi::OsStr> = args[3..].iter().map(std::ffi::OsStr::new).collect();
@@ -369,11 +373,12 @@ fn main() -> Result<()> {
             let again = args.iter().any(|a| a == "--again");
             let max = args.iter().position(|a| a == "--max").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(6000);
             let file = args.iter().position(|a| a == "--file").and_then(|i| args.get(i + 1)).cloned();
-            let (text, sent, rest, long) = if args.iter().any(|a| a == "--all") {
-                let (t, s, l) = novel_ime_core::record::export_all();
-                (t, s, 0, l)
+            let (text, sent, rest, long, mark) = if args.iter().any(|a| a == "--all") {
+                let (t, s, l) = novel_ime_core::record::export_all()?;
+                (t, s, 0, l, None)
             } else {
-                novel_ime_core::record::export(max, again)
+                let (t, s, r, l, m) = novel_ime_core::record::export(max, again)?;
+                (t, s, r, l, Some(m))
             };
             match file {
                 Some(f) => {
@@ -381,7 +386,13 @@ fn main() -> Result<()> {
                     std::fs::write(&tmp, text.as_bytes())?;
                     std::fs::rename(&tmp, &f)?;
                 }
-                None => print!("{text}"),
+                None => {
+                    print!("{text}");
+                    std::io::stdout().flush()?;
+                }
+            }
+            if let Some(m) = &mark {
+                novel_ime_core::record::mark_sent(m)?;
             }
             eprintln!("{}", json!({"lines": sent, "rest": rest, "long_skipped": long}));
         }
@@ -475,6 +486,17 @@ fn main() -> Result<()> {
             println!("{r}");
             if r["ok"] != json!(true) {
                 std::process::exit(1);
+            }
+        }
+        // 作品・アプリごとの学習を消す（設定のアプリの［作品・アプリの学習を消去］。D0086）。消さずに `学習\消す前\<時刻>` へ移す。
+        //   clear-learning --dry：数えるだけ。出すのは数と移した先だけ
+        Some("clear-learning") => {
+            let (files, choices) = data::learned_count()?;
+            if args.iter().any(|a| a == "--dry") {
+                println!("{}", json!({"files": files, "choices": choices}));
+            } else {
+                let (moved, to, left) = data::clear_learned()?;
+                println!("{}", json!({"cleared": true, "files": moved, "left": left, "choices": choices, "backup": to.map(|p| p.display().to_string())}));
             }
         }
         // フロントエンドの共通の学習を、エンジンの学習と突き合わせて作品・アプリごとへ振り分ける。

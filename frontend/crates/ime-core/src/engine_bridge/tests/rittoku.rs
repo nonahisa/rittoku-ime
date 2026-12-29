@@ -1461,6 +1461,59 @@ fn real_mixed_bridge() -> EngineBridge {
     bridge
 }
 
+/// 閉じカッコのキーは、まだ閉じていないいちばん内側の開きカッコに合わせる
+#[test]
+fn the_closing_key_matches_the_open_bracket() {
+    for mixed in [false, true] {
+        let entered = |app: Option<&str>, typed: &str| {
+            let mut bridge = if mixed { real_mixed_bridge() } else { bridge_with_mock().0 };
+            bridge.set_app_context(app);
+            for c in typed.chars() {
+                match c {
+                    '[' => bridge.handle_punctuation("「"),
+                    ']' => bridge.handle_punctuation("」"),
+                    '(' => bridge.handle_punctuation("（"),
+                    c => bridge.handle_char(c),
+                };
+            }
+            bridge.handle_enter().actions.iter().filter_map(|a| match a { Action::Commit { text } => Some(text.clone()), _ => None }).collect::<String>()
+        };
+        let cases: &[(Option<&str>, &str, &str)] = &[
+            (Some("彼は『"), "]", "』"),
+            (Some("彼は『"), "kasa]", "かさ』"),
+            (Some("彼は『"), "kan]", "かん』"),
+            (Some("彼は『"), "kasa]no", "かさ』の"),
+            (Some("（注"), "]", "）"),
+            (Some("【題"), "kasa]", "かさ】"),
+            (Some("「今日は『"), "kasa]]", "かさ』」"),
+            (Some("「今日は『題』"), "]", "」"),
+            // 変換中の字の中の開きカッコ
+            (Some("今日は"), "(kasa]", "（かさ）"),
+            (Some("『"), "[kasa]]", "「かさ」』"),
+            // 前に開きカッコが無い・アプリが前の字を見せない
+            (Some("今日は"), "kasa]", "かさ」"),
+            (Some(""), "]", "」"),
+            (None, "kasa]", "かさ」"),
+        ];
+        for (app, typed, want) in cases {
+            assert_eq!(entered(*app, typed), *want, "mixed={mixed} {app:?} {typed}");
+        }
+    }
+    // 英語のあとでも、英字は英字のまま
+    let mut bridge = real_mixed_bridge();
+    bridge.set_app_context(Some("名前は『"));
+    "GitHub".chars().for_each(|c| { if c.is_ascii_uppercase() { bridge.handle_shifted_alpha(c); } else { bridge.handle_char(c); } });
+    let out = bridge.handle_punctuation("」");
+    assert_eq!(out.actions, [preedit_action("GitHub』")]);
+    // 前に確定した『 を、アプリが見せなくなったら使わない
+    let mut bridge = bridge_with_mock().0;
+    bridge.set_app_context(Some("彼は『"));
+    type_str(&mut bridge, "kasa");
+    bridge.handle_enter();
+    bridge.set_app_context(None);
+    assert_eq!(bridge.handle_punctuation("」").actions, [preedit_action("」")]);
+}
+
 /// z のあとの「.」で「……」、「-」で「――」（作者が操作手順を減らす案から選んだ）
 #[test]
 fn z_and_a_symbol_type_an_ellipsis_or_a_dash() {

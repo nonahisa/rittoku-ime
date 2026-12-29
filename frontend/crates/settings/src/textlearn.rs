@@ -50,7 +50,7 @@ fn work_args(target: &str) -> Vec<String> {
 
 pub(crate) fn run_json(exe: &Path, args: &[String], stdin: Option<&str>) -> Result<Value, String> {
     let mut c = command(exe);
-    c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = c.spawn().map_err(|e| format!("エンジンを起こせません: {e}"))?;
     if let Some(mut si) = child.stdin.take() {
         if let Some(t) = stdin {
@@ -58,7 +58,16 @@ pub(crate) fn run_json(exe: &Path, args: &[String], stdin: Option<&str>) -> Resu
         }
     }
     let out = child.wait_with_output().map_err(|e| format!("エンジンが答えません: {e}"))?;
-    serde_json::from_slice(&out.stdout).map_err(|_| "エンジンが古いようです（文章から覚える口がありません）".to_string())
+    serde_json::from_slice(&out.stdout).map_err(|_| why_failed(&out.stderr))
+}
+
+/// エンジンが答えを出さずに終わったわけ（標準エラーの終わりの行）。前は、書けない・壊れているのも全部「エンジンが古いようです」だった
+fn why_failed(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    match text.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
+        Some(l) => format!("エンジンが止まりました: {}", l.chars().take(200).collect::<String>()),
+        None => "エンジンが答えませんでした（エンジンが古いかもしれません）".to_string(),
+    }
 }
 
 fn sources(exe: &Path, target: &str) -> Value {
@@ -70,6 +79,10 @@ fn sources(exe: &Path, target: &str) -> Value {
 /// 文章を1つずつエンジンへ渡して覚えさせ、面への答え（一覧と状態）を作る
 fn learn_items(exe: &Path, target: &str, items: &[(String, String)]) -> Value {
     let (mut ok, mut chars, mut err) = (0usize, 0u64, None);
+    // 同じ名前の文章は、前の分と入れ替わる。黙って替えずに、いくつ替えたかを伝える
+    let before = sources(exe, target);
+    let same = items.iter().filter(|(n, _)| before.as_array().is_some_and(|b| b.iter().any(|s| s["name"] == n.as_str()))).count();
+    let swapped = if same > 0 { format!("。同じ名前の {same} 件は、前の分と入れ替えました") } else { String::new() };
     for (name, text) in items {
         let mut a = vec!["learn-text".to_string()];
         a.extend(work_args(target));
@@ -87,9 +100,37 @@ fn learn_items(exe: &Path, target: &str, items: &[(String, String)]) -> Value {
     let status = match err {
         Some(e) if ok == 0 => e,
         Some(e) => format!("{ok} 件を覚えました（{chars} 字）。覚えられなかったものがあります: {e}"),
-        None => format!("{ok} 件を覚えました（{chars} 字）。次に打つときから効きます。"),
+        None => format!("{ok} 件を覚えました（{chars} 字）{swapped}。次に打つときから効きます。"),
     };
     json!({"type": "text", "available": true, "sources": sources(exe, target), "status": status, "failed": failed, "done": true})
+}
+
+/// 作品・アプリごとの学習の数（面の「作品・アプリごとの学習」の行）。口の無い古いエンジンなら available: false（行を出さない）
+fn chosen(exe: &Path) -> Value {
+    match run_json(exe, &["clear-learning".into(), "--dry".into()], None) {
+        Ok(v) if v["choices"].is_u64() => json!({"type": "chosen", "available": true, "count": v["choices"], "files": v["files"]}),
+        _ => json!({"type": "chosen", "available": false}),
+    }
+}
+
+/// 作品・アプリごとの学習を消す（エンジンがバックアップへ移す。登録した単語と、文章から覚えた分は残る。 D0086）
+fn clear_chosen(exe: &Path) -> Value {
+    let (failed, status) = match run_json(exe, &["clear-learning".into()], None) {
+        // 消しているあいだに書き戻された分が残った
+        Ok(v) if v["cleared"] == true && v["left"].as_u64().unwrap_or(0) > 0 => {
+            (true, "作品・アプリごとの学習の一部を消去できませんでした。もう一度［作品・アプリの学習を消去］を押してください。".to_string())
+        }
+        Ok(v) if v["cleared"] == true => (false, match v["backup"].as_str() {
+            Some(to) => format!("作品・アプリごとの学習を消去しました。学習履歴は残っています。バックアップ: {to}"),
+            None => "作品・アプリごとの学習を消去しました。学習履歴は残っています。".to_string(),
+        }),
+        Ok(_) => (true, "作品・アプリごとの学習を消去できませんでした。".to_string()),
+        Err(e) => (true, format!("作品・アプリごとの学習を消去できませんでした。{e}")),
+    };
+    let mut r = chosen(exe);
+    r["status"] = json!(status);
+    r["failed"] = json!(failed);
+    r
 }
 
 /// `text_load`・`text_forget` はその場で、`text_learn` は別のスレッドで答える（None を返し、終わったら proxy へ）
@@ -99,6 +140,8 @@ pub fn handle(dirs: &[PathBuf], action: &str, message: &Value, proxy: &EventLoop
     };
     let target = message["target"].as_str().unwrap_or_default().to_string();
     match action {
+        "text_chosen_load" => Some(chosen(&exe)),
+        "text_chosen_clear" => Some(clear_chosen(&exe)),
         "text_learn" => {
             let items: Vec<(String, String)> = message["items"]
                 .as_array()
@@ -131,6 +174,12 @@ pub fn handle(dirs: &[PathBuf], action: &str, message: &Value, proxy: &EventLoop
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_engines_own_reason_is_told() {
+        assert_eq!(why_failed("読んでいます\nError: 書けない\n\n".as_bytes()), "エンジンが止まりました: Error: 書けない");
+        assert!(why_failed(b"").contains("古い"));
+    }
 
     /// エンジンが動かないときの答えには、失敗の印が付く（画面が赤い太字にする）
     #[test]
@@ -168,6 +217,34 @@ mod tests {
         assert_eq!(run_json(&exe, &a, None).unwrap()["forgot"], true);
         assert_eq!(sources(&exe, "試しの作品").as_array().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 本物のエンジンで、作品・アプリごとの学習を数える・消す
+    #[test]
+    #[ignore]
+    fn the_choices_are_counted_and_cleared_through_the_real_engine() {
+        let exe = PathBuf::from(std::env::var_os("NOVEL_IME_CORE").expect("NOVEL_IME_CORE"));
+        let tmp = std::env::temp_dir().join(format!("setsuna-chosen-{}", std::process::id()));
+        let learn = tmp.join("学習");
+        std::fs::create_dir_all(&learn).unwrap();
+        std::env::set_var("NOVEL_IME_LEARN", &learn);
+        std::env::set_var("NOVEL_IME_SHELL_LEARN", tmp.join("learning.jsonl"));
+        std::fs::write(learn.join("app-a.exe.json"), r#"{"whole":{"かさ":{"笠":2}},"words":{}}"#).unwrap();
+        assert_eq!(chosen(&exe), json!({"type": "chosen", "available": true, "count": 1, "files": 1}));
+        let r = clear_chosen(&exe);
+        assert_eq!((&r["count"], &r["failed"]), (&json!(0), &json!(false)), "{r}");
+        assert!(r["status"].as_str().unwrap().contains("消す前"), "{r}");
+        assert!(!learn.join("app-a.exe.json").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn an_engine_that_cannot_clear_says_so() {
+        let exe = Path::new("無いエンジン.exe");
+        assert_eq!(chosen(exe)["available"], json!(false));
+        let r = clear_chosen(exe);
+        assert_eq!(r["failed"], json!(true));
+        assert!(r["status"].as_str().unwrap().contains("消去できませんでした"), "{r}");
     }
 
     /// 六徳 IME への改名：エンジンの exe は、新しい置き場・古い置き場のどちらに、新しい名前・古い名前のどちらであっても見つける

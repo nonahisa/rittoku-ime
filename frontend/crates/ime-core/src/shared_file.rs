@@ -57,6 +57,39 @@ fn in_package() -> bool {
     false
 }
 
+/// rittoku: このプロセスが %LOCALAPPDATA% に書いた物が、Store 版のアプリの写し（`Packages\<アプリ>\LocalCache\Local`）へ入るか。
+/// `packaged` だけでは足りない：Store 版のアプリが起こした、パッケージの外の exe は、パッケージの名前を持たないのに書き込みは写しへ入る
+/// （Claude アプリの子で確かめた）。空のフォルダーを1つ作って、写しの側に出るかを見る
+pub fn redirected() -> bool {
+    static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *R.get_or_init(|| packaged() || (cfg!(windows) && std::env::var_os("LOCALAPPDATA").is_some_and(|d| writes_go_to_a_copy(Path::new(&d)))))
+}
+
+fn writes_go_to_a_copy(local: &Path) -> bool {
+    let name = format!("rittoku-probe-{}", std::process::id());
+    let probe = local.join(&name);
+    if std::fs::create_dir(&probe).is_err() {
+        return false;
+    }
+    let copied = std::fs::read_dir(local.join("Packages"))
+        .is_ok_and(|apps| apps.flatten().any(|a| a.path().join("LocalCache").join("Local").join(&name).is_dir()));
+    let _ = std::fs::remove_dir(&probe);
+    copied
+}
+
+/// rittoku: Store 版のアプリの中では、無いファイルを作れない（写しになる）。隠した候補・固定した候補は、一度も使っていないと
+/// ファイルが無く、その中での1回目が必ず失敗する。外のアプリで打ったときに、空のファイルを先に作っておく（点検）
+pub fn make_ready(path: &Path) {
+    if cfg!(windows) && !packaged() && !crate::config::process_is_elevated() && !path.exists() && path.parent().is_some_and(Path::is_dir) {
+        let _ = append(path, b"");
+    }
+}
+
+/// rittoku: `bytes` を `path` に丸ごと書く（別のファイルに書いてディスクへ流し切ってから置き換える。設定のアプリの小さな設定に使う）
+pub fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    crate::private_file::write(path, bytes)
+}
+
 /// Append `line` (with its newline) to `path`: made when missing, except in
 /// a package, where a missing file is `NotFound` and nothing is made.
 pub fn append(path: &Path, line: &[u8]) -> std::io::Result<()> {
@@ -101,6 +134,19 @@ pub fn package_copies(real: &Path, local: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_that_lands_in_an_apps_copy_is_seen() {
+        let t = Tmp::new("redirect");
+        let app = t.0.join("Packages").join("App_x").join("LocalCache").join("Local");
+        std::fs::create_dir_all(&app).unwrap();
+        assert!(!writes_go_to_a_copy(&t.0));
+        // 写しへ入る形：作ったフォルダーが、写しの側にも見える
+        std::fs::create_dir(app.join(format!("rittoku-probe-{}", std::process::id()))).unwrap();
+        assert!(writes_go_to_a_copy(&t.0));
+        assert!(!t.0.join(format!("rittoku-probe-{}", std::process::id())).exists(), "試しのフォルダーは残さない");
+        assert!(!writes_go_to_a_copy(&t.0.join("無い")));
+    }
 
     struct Tmp(PathBuf);
     impl Tmp {

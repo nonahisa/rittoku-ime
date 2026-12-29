@@ -94,3 +94,23 @@ pub fn direction_of_one(w: i32, h: i32) -> Option<bool> {
         None
     }
 }
+
+/// rittoku：並んだ2字の形から書く向き。横に長いときだけ横書きと決める。
+/// 縦に長くても縦書きとは決めない：狭い欄で2字目が次の行の頭へ折り返すと、横書きでも縦に長くなり（31×73 など）、↓ で違う行へ飛ぶ。
+/// Chrome のふつうの欄は、全角の1字を 31×29 と返し、1字では決まらない（0.12.6 の窓の確かめ）。1.5 倍に届かなければ決めない
+pub fn direction_of_two(w: i32, h: i32) -> Option<bool> {
+    let (w, h) = (w.max(0) as i64, h.max(0) as i64);
+    if w.min(h) < 8 {
+        None
+    } else if w * 2 >= h * 3 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// rittoku：変換中の字の書く向き。先頭の1字（`one`）で決まればそれを使い、決まらないときは、閉じカッコの後ろへ出るとき（`stepping`）だけ
+/// 先頭の2字（`two`）を測る。足した閉じカッコの手前へ戻る矢印は、今までどおり1字だけで見る
+pub fn direction_of_head(one: Option<bool>, stepping: bool, two: impl FnOnce() -> Option<bool>) -> Option<bool> {
+    if one.is_some() || !stepping { one } else { two() }
+}

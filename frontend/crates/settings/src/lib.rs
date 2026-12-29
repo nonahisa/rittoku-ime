@@ -117,31 +117,41 @@ fn dictionary(files: &Files, elevated: bool, action: &str, message: &Value) -> V
             .collect()
     };
     // rittoku: 読めない単語の一覧を空として見せない・上書きしない（`unreadable` の間、画面は一覧を保存に出さない）
-    if action != "dict_import" {
-        if let Err(e) = user_dict::load_strict(&path) {
-            return json!({"type": "dict", "unreadable": true, "failed": true,
-                "status": format!("登録した単語のファイルを読めないので、触らずに止めました（{e}）: {}", path.display())});
-        }
-    }
+    // 読むのはこの1回だけ（もう一度読んで失敗すると空に見え、次の保存で全部消える。点検）
+    let (kept, others) = match action {
+        "dict_import" => Default::default(),
+        _ => match user_dict::load_whole(&path) {
+            Ok(v) => v,
+            Err(e) => {
+                return json!({"type": "dict", "unreadable": true, "failed": true,
+                    "status": format!("登録した単語のファイルを読めないので、触らずに止めました（{e}）: {}", path.display())});
+            }
+        },
+    };
     match action {
+        // rittoku: 保存できなかったときは一覧を返さない（返すと、画面で足した・取り込んだ単語が消える）
         "dict_save" if elevated => json!({
             "type": "dict",
-            "entries": as_json(&user_dict::load(&path)),
             "status": "管理者として実行中は辞書を保存できません。",
             "failed": true,
         }),
         "dict_save" if !message["entries"].is_array() => json!({
             "type": "dict",
-            "entries": as_json(&user_dict::load(&path)),
+            "entries": as_json(&kept),
             "status": "辞書を保存できませんでした: 単語の一覧がありません。",
             "failed": true,
         }),
         "dict_save" => {
             let mut entries = Vec::new();
-            let mut bad = 0;
+            // rittoku: 直し損ねた行（読みに漢字など）があれば、保存せずに、どれかを伝える（除いて保存すると、その単語が辞書から消える）
+            let mut bad: Vec<String> = Vec::new();
             for v in message["entries"].as_array().into_iter().flatten() {
                 let s = |k: &str| v[k].as_str().unwrap_or_default().trim().to_string();
                 let (word, pos) = (s("word"), s("pos"));
+                // 足したまま何も書いていない行
+                if word.is_empty() && s("reading").is_empty() && s("comment").is_empty() {
+                    continue;
+                }
                 let reading = match user_dict::normalize_reading(&s("reading")) {
                     Some(r) => r,
                     None if s("reading").is_empty()
@@ -150,12 +160,12 @@ fn dictionary(files: &Files, elevated: bool, action: &str, message: &Value) -> V
                         String::new()
                     }
                     None => {
-                        bad += 1;
+                        bad.push(if word.is_empty() { s("reading") } else { word });
                         continue;
                     }
                 };
                 if word.is_empty() {
-                    bad += 1;
+                    bad.push(s("reading"));
                     continue;
                 }
                 let pos = if pos.is_empty() {
@@ -170,20 +180,16 @@ fn dictionary(files: &Files, elevated: bool, action: &str, message: &Value) -> V
                     comment: s("comment"),
                 });
             }
-            let saved = user_dict::save(&path, &entries);
-            let failed = saved.is_err();
-            let status = match saved {
-                Ok(()) if bad > 0 => format!(
-                    "{} 件の単語を保存しました（読みまたは単語が不正な {bad} 件は除外しました）。",
-                    entries.len()
-                ),
-                Ok(()) => format!(
-                    "{} 件の単語を保存しました。変換にすぐ反映されます。",
-                    entries.len()
-                ),
-                Err(e) => format!("辞書の保存に失敗しました: {e}"),
-            };
-            json!({"type": "dict", "entries": as_json(&user_dict::load(&path)), "status": status, "failed": failed})
+            if let Some(first) = bad.first() {
+                let more = if bad.len() > 1 { format!("など {} 件", bad.len()) } else { String::new() };
+                return json!({"type": "dict", "bad": first, "failed": true,
+                    "status": format!("保存していません。「{first}」{more}の読みか単語が正しくありません（読みはひらがなで書きます）。")});
+            }
+            match user_dict::save_with(&path, &entries, &others) {
+                Ok(()) => json!({"type": "dict", "entries": as_json(&entries), "failed": false,
+                    "status": format!("{} 件の単語を保存しました。変換にすぐ反映されます。", entries.len())}),
+                Err(e) => json!({"type": "dict", "failed": true, "status": format!("辞書の保存に失敗しました: {e}")}),
+            }
         }
         "dict_import" => {
             let text = message["text"].as_str().unwrap_or_default();
@@ -198,7 +204,7 @@ fn dictionary(files: &Files, elevated: bool, action: &str, message: &Value) -> V
                 )
             } else {
                 format!(
-                    "{} 件の単語を読み込みました（{} 行はスキップ: {}）。",
+                    "{} 件の単語を読み込みました（{} 行はスキップ: {}）。［辞書保存］を押すと反映されます。",
                     entries.len(),
                     skipped.len(),
                     skipped
@@ -212,7 +218,7 @@ fn dictionary(files: &Files, elevated: bool, action: &str, message: &Value) -> V
             json!({"type": "dict", "imported": as_json(&entries), "status": status})
         }
         _ => {
-            json!({"type": "dict", "entries": as_json(&user_dict::load(&path)), "path": path.display().to_string()})
+            json!({"type": "dict", "entries": as_json(&kept), "path": path.display().to_string()})
         }
     }
 }
@@ -236,6 +242,36 @@ fn symbol_keys() -> Value {
         .collect()
 }
 
+/// rittoku: 保存を断る開き方か。管理者として（元の 0.4.0）か、Store 版のアプリの中（書いた物がそのアプリの写しにだけ入り、ほかのアプリに効かない）
+pub fn read_only() -> bool {
+    setsuna_core::config::process_is_elevated() || setsuna_core::shared_file::redirected()
+}
+
+/// rittoku: 画面で変えた所（`opened` から `page`）だけを、いまのファイル（`now`）に当てる。開いているあいだに「こまんど」や入れ替えで
+/// 替わった分は残る（前は、開いたときの設定を丸ごと書き戻していた。点検）
+fn merge_changes(opened: &Value, page: &Value, now: &Value) -> Value {
+    let (Value::Object(o), Value::Object(p), Value::Object(n)) = (opened, page, now) else {
+        return page.clone();
+    };
+    let mut out = n.clone();
+    for k in o.keys().chain(p.keys().filter(|k| !o.contains_key(*k))) {
+        match (o.get(k), p.get(k)) {
+            (was, is) if was == is => {}
+            (_, None) => {
+                out.remove(k);
+            }
+            (was, Some(is)) => {
+                let v = match (was, n.get(k)) {
+                    (Some(was), Some(now)) => merge_changes(was, is, now),
+                    _ => is.clone(),
+                };
+                out.insert(k.clone(), v);
+            }
+        }
+    }
+    Value::Object(out)
+}
+
 struct Settings {
     path: Option<PathBuf>,
     cfg: Config,
@@ -248,13 +284,14 @@ struct Settings {
 
 impl Settings {
     fn load() -> Self {
-        Self::load_from(Files::user(), setsuna_core::config::process_is_elevated())
+        Self::load_from(Files::user(), read_only())
     }
 
     fn load_from(files: Files, elevated: bool) -> Self {
         let path = files.config.clone();
         let (cfg, load_error) = match &path {
-            Some(p) if p.exists() => match Config::load_from_path(p) {
+            // rittoku: 「見られない」を「無い」とみなさない（みなすと、既定が出て、次の保存で設定が全部既定になる）
+            Some(p) if p.try_exists().unwrap_or(true) => match Config::load_from_path(p) {
                 Ok(c) => (c, None),
                 Err(e) => (Config::default(), Some(format!("{e:#}"))),
             },
@@ -455,18 +492,44 @@ impl Settings {
         let Some(path) = self.path.clone() else {
             return Err("設定ファイルの保存先が見つかりません。".into());
         };
-        let mut cfg: Config = serde_json::from_value(config.clone())
-            .map_err(|e| format!("設定の保存に失敗しました: {e}"))?;
+        let why = |e: &dyn std::fmt::Display| format!("設定の保存に失敗しました: {e}");
+        let page: Config = serde_json::from_value(config.clone()).map_err(|e| why(&e))?;
+        // rittoku: 書く直前のファイルを読み直し、画面で変えた所だけを当てる
+        let now = if path.try_exists().map_err(|e| why(&e))? {
+            Config::load_from_path(&path).map_err(|e| why(&format!("{e:#}")))?
+        } else {
+            self.cfg.clone()
+        };
+        let value = |c: &Config| serde_json::to_value(c).map_err(|e| why(&e));
+        let mut cfg: Config = serde_json::from_value(merge_changes(&value(&self.cfg)?, &value(&page)?, &value(&now)?))
+            .map_err(|e| why(&e))?;
         // the programs the IME runs are not the page's to name: they stay
         // as the file has them, whatever a page (or a script in it) sends
-        cfg.engine.engine_exe = self.cfg.engine.engine_exe.clone();
-        cfg.rewriter.exe = self.cfg.rewriter.exe.clone();
+        cfg.engine.engine_exe = now.engine.engine_exe;
+        cfg.rewriter.exe = now.rewriter.exe;
         // AppContainers may read the new file before it takes the old one's
         // place, so that none finds it unreadable in between
         cfg.save_to_path_then(&path, setsuna_core::config::grant_app_containers)
             .map_err(|e| format!("設定の保存に失敗しました: {e:#}"))?;
         self.cfg = cfg;
-        Ok("設定を保存しました。次の入力から反映されます。".into())
+        // rittoku: 読めない外部辞書は、候補が出ないだけで何も分からなかった。保存のときに読んでみて、わけを伝える
+        let bad: Vec<String> = self
+            .cfg
+            .frontend
+            .external_dictionaries
+            .iter()
+            .filter(|d| d.enabled && !d.path.trim().is_empty())
+            .filter_map(|d| {
+                let e = setsuna_core::external_dict::read(d.path.trim()).err()?;
+                let name = if d.name.is_empty() { d.path.trim() } else { d.name.as_str() };
+                Some(format!("「{name}」（{e}）"))
+            })
+            .collect();
+        Ok(if bad.is_empty() {
+            "設定を保存しました。次の入力から反映されます。".into()
+        } else {
+            format!("設定を保存しました。読めない外部辞書があります: {}", bad.join("、"))
+        })
     }
 
     /// The learning and the prediction history both: what was committed
@@ -496,7 +559,8 @@ impl Settings {
             }
         }
         Ok(if cleared {
-            "学習履歴（予測変換の履歴を含む）を消去しました。".into()
+            // rittoku: エンジンが作品・アプリごとに覚えた分は、下の［作品・アプリの学習を消去］で消す（D0086）
+            "学習履歴と予測の履歴を消去しました。作品・アプリごとの学習は残っています。".into()
         } else {
             "消去対象の学習履歴はありません。".into()
         })
@@ -667,7 +731,7 @@ mod tests {
             reply["status"],
             "管理者として実行中は辞書を保存できません。"
         );
-        assert_eq!(reply["entries"][0]["word"], "今日");
+        assert!(reply.get("entries").is_none(), "rittoku: 断ったときは、画面の一覧を残す");
         let reply = s.lookup(&json!({"reading": "きょう"}));
         assert_eq!(
             reply["status"],
@@ -688,7 +752,7 @@ mod tests {
         let mut s = settings_in(&dir, false);
         assert_eq!(
             s.clear_learning().unwrap(),
-            "学習履歴（予測変換の履歴を含む）を消去しました。"
+            "学習履歴と予測の履歴を消去しました。作品・アプリごとの学習は残っています。"
         );
         assert!(!dir.join("learning.jsonl").exists());
         assert!(!dir.join("prediction.jsonl").exists());
@@ -850,8 +914,18 @@ mod tests {
             .unwrap();
         assert_eq!(
             reply["status"],
-            "1 件の単語を保存しました（読みまたは単語が不正な 2 件は除外しました）。"
+            "保存していません。「単語」など 2 件の読みか単語が正しくありません（読みはひらがなで書きます）。"
         );
+        // rittoku: 1つでも正しくなければ書かない。一覧も返さない（画面の直しを残す）
+        assert!(reply.get("entries").is_none() && reply["bad"] == "単語" && reply["failed"] == true);
+        assert!(!dir.join("user_dictionary.txt").exists());
+        let reply = page
+            .handle(&json!({"type": "dict_save", "entries": [
+                {"reading": "きょう", "word": "今日", "pos": "", "comment": "c"},
+                {"reading": "", "word": " ", "pos": "名詞", "comment": ""},
+            ]}))
+            .unwrap();
+        assert_eq!(reply["status"], "1 件の単語を保存しました。変換にすぐ反映されます。");
         assert_eq!(
             reply["entries"],
             json!([{"reading": "きょう", "word": "今日", "pos": "名詞", "comment": "c"}])
@@ -887,6 +961,73 @@ mod tests {
         };
         let reply = nowhere.handle(&json!({"type": "dict_load"})).unwrap();
         assert_eq!(reply["status"], "設定ディレクトリが見つかりません。");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 手で書いた注釈と、語として読めない行は、保存しても残る（2回保存しても増えない）
+    #[test]
+    fn lines_that_are_no_words_stay_in_the_file() {
+        let dir = scratch("dict-others");
+        let path = dir.join("user_dictionary.txt");
+        std::fs::write(&path, "# 人の名前\nせつな\t刹那語\t名詞\n漢字の読み\t直すつもり\t名詞\n").unwrap();
+        let mut page = Page { settings: settings_in(&dir, false) };
+        for _ in 0..2 {
+            let entries = page.handle(&json!({"type": "dict_load"})).unwrap()["entries"].clone();
+            assert_eq!(entries.as_array().unwrap().len(), 1);
+            page.handle(&json!({"type": "dict_save", "entries": entries})).unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for line in ["# 人の名前", "漢字の読み\t直すつもり\t名詞", "せつな\t刹那語\t名詞"] {
+            assert_eq!(text.matches(line).count(), 1, "{line}：{text}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 画面で変えた所だけを書く：開いているあいだに外で替わった分は残り、画面で変えた分が勝つ
+    #[test]
+    fn only_what_the_page_changed_is_written() {
+        let dir = scratch("merge");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[frontend]\nlive_conversion = true\nprediction = true\n[learning]\nstrength = 0.5\n").unwrap();
+        let mut page = Page { settings: settings_in(&dir, false) };
+        let mut cfg = page.handle(&json!({"type": "init"})).unwrap()["config"].clone();
+        // 開いているあいだに「こまんど」でライブ変換を切り、入れ替えがモデルの道を替えた
+        std::fs::write(&path, "[frontend]\nlive_conversion = false\nprediction = true\n[engine]\nmodel_manifest = \"C:/new.json\"\n[learning]\nstrength = 0.5\n").unwrap();
+        cfg["learning"]["strength"] = json!(1.5);
+        let reply = page.handle(&json!({"type": "save", "config": cfg})).unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+        let now = Config::load_from_path(&path).unwrap();
+        assert_eq!(now.frontend.live_conversion, Some(false), "外で替わった分は残る");
+        assert_eq!(now.learning.strength, 1.5, "画面で変えた分は書く");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("C:/new.json"));
+        assert_eq!(reply["config"]["frontend"]["live_conversion"], false, "画面も、いまの形になる");
+        // 読めない設定には書かない
+        std::fs::write(&path, "壊れた = = ").unwrap();
+        let reply = page.handle(&json!({"type": "save", "config": reply["config"]})).unwrap();
+        assert_eq!(reply["ok"], false);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "壊れた = = ");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_dictionary_that_cannot_be_read_is_told_with_the_save() {
+        let dir = scratch("external");
+        let mut page = Page { settings: settings_in(&dir, false) };
+        let mut cfg = page.handle(&json!({"type": "init"})).unwrap()["config"].clone();
+        cfg["frontend"]["external_dictionaries"] = json!([{"name": "医学", "path": dir.join("無い.txt").display().to_string(), "enabled": true}]);
+        let reply = page.handle(&json!({"type": "save", "config": cfg})).unwrap();
+        assert!(reply["ok"] == true && reply["status"].as_str().unwrap().contains("読めない外部辞書があります: 「医学」"), "{reply}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 画面だけの試し（dev の）に渡す、本物の最初の答え
+    /// `RITTOKU_UI_STATE=<書く先> cargo test -p setsuna-settings --lib -- --ignored the_first_state`
+    #[test]
+    #[ignore]
+    fn the_first_state_for_the_page_test() {
+        let dir = scratch("ui-state");
+        let reply = Page { settings: settings_in(&dir, false) }.handle(&json!({"type": "init"})).unwrap();
+        std::fs::write(std::env::var_os("RITTOKU_UI_STATE").unwrap(), reply.to_string()).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

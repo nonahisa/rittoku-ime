@@ -92,8 +92,18 @@ fn set_aside(p: &Path) -> std::io::Result<()> {
 /// 半秒待っても取れなければ、持たずに進む（打つのを止めない）。落とすと外れる。入れ子にしない
 pub(crate) struct WriteLock(#[allow(dead_code)] Option<fs::File>);
 pub(crate) fn write_lock() -> WriteLock {
-    let _ = fs::create_dir_all(paths::learn_dir());
-    let Ok(f) = fs::OpenOptions::new().create(true).truncate(false).write(true).open(paths::learn_dir().join("書く.lock")) else { return WriteLock(None) };
+    lock_in(&paths::learn_dir())
+}
+impl WriteLock {
+    /// 取れているか（`write_lock` は、取れなくても進むための印を返す）
+    fn held(&self) -> bool {
+        self.0.is_some()
+    }
+}
+/// `dir` の中の `書く.lock` を取る（決まりは `write_lock` と同じ）
+pub(crate) fn lock_in(dir: &Path) -> WriteLock {
+    let _ = fs::create_dir_all(dir);
+    let Ok(f) = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("書く.lock")) else { return WriteLock(None) };
     for _ in 0..50 {
         if f.try_lock().is_ok() {
             return WriteLock(Some(f));
@@ -357,21 +367,38 @@ pub fn toggle_word(work: &str, text: &str, reading: &str) -> anyhow::Result<bool
     };
     // ほかの機械で登録した語（ファイルには無い）を外すときも、外したと記録する
     let shown = user_words(work).iter().any(|(w, r)| w == text && *r == reading);
-    let added = if d.get(text).and_then(Value::as_str) == Some(reading.as_str()) || shown {
-        d.shift_remove(text);
+    let own = d.get(text).and_then(Value::as_str).map(str::to_string);
+    let added = if own.as_deref() == Some(reading.as_str()) || shown {
+        // 外すのは、この読みで登録した分だけ（別の読みで登録してある自分の分は残す）
+        if own.as_deref() == Some(reading.as_str()) {
+            d.shift_remove(text);
+        }
         false
     } else {
+        // このファイルは1つの字に読みを1つだけ持つ。別の読みで足すと前の読みが黙って消えるので、書かずに断る（点検）。
+        // 断るのは、別の読みがいま一覧に見えているとき（ほかの機械の登録も）。ほかの機械で外した語は見えず、断ると外しようが無い
+        if let Some((_, o)) = user_words(work).iter().find(|(w, _)| w == text) {
+            anyhow::bail!("この字は、もう別の読み（{o}）で登録してあります。替えるときは、先にそちらを外してください");
+        }
         d.insert(text.to_string(), Value::String(reading.clone()));
         true
     };
     write_atomic(&words_path(work), &serde_json::to_string_pretty(&Value::Object(d))?)?;
-    crate::record::append(if added { "登録" } else { "外した" }, work, &reading, text, None);
+    let kept = crate::record::append(if added { "登録" } else { "外した" }, work, &reading, text, None);
+    // ほかの機械の登録は、外した出来事を記録に書けて初めて外れる。自分のファイルの分は、書けなくても外れている
+    if shown && !added && user_words(work).iter().any(|(w, r)| w == text && *r == reading) {
+        kept.map_err(|e| anyhow::anyhow!("外したことを記録に書けなかったので、外れていません（{e}）"))?;
+    }
     Ok(added)
 }
 
 /// 仮のファイルへ書き、ディスクへ流し切ってから名前を替える（停電で空のファイルが残らないように）。
 /// 仮の名前は1回ごとに違う（エンジンが2つでも混ざらない）
 pub(crate) fn write_atomic(p: &Path, s: &str) -> anyhow::Result<()> {
+    write_atomic_if(p, s, || true)
+}
+/// `ok`：置き替える直前にもう一度見る。false なら書かずに Err
+fn write_atomic_if(p: &Path, s: &str, ok: impl Fn() -> bool) -> anyhow::Result<()> {
     use std::io::Write;
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(d) = p.parent() {
@@ -386,6 +413,9 @@ pub(crate) fn write_atomic(p: &Path, s: &str) -> anyhow::Result<()> {
         drop(f);
         let mut left = 4;
         loop {
+            if !ok() {
+                return Err(std::io::Error::other("書くあいだに、書いてよい条件が替わった"));
+            }
             match fs::rename(&tmp, p) {
                 Err(_) if left > 0 => {
                     left -= 1;
@@ -496,6 +526,8 @@ pub struct Learn {
     chosen_words: Map<String, Value>,
     /// 渡した文章から覚えた分だけ（重みを掛けたもの。`text_dict` の元）
     text_words: Map<String, Value>,
+    /// 読んだときの、学習を消した印（`record::cleared_stamp`）。書く前に替わっていたら書かない
+    pub(crate) cleared: Option<u64>,
     /// 渡した文章から覚えたファイル（`textlearn`）の、読んだときの印
     pub text_stamp: u64,
 }
@@ -526,13 +558,17 @@ impl Learn {
     /// 足して書く前の読み直し。いま読めないときは Err（書かない）。壊れていたら脇へ残し、自分の足し書きの記録から組み直す
     pub fn load_to_write(work: &str) -> anyhow::Result<Self> {
         let path = Self::path_of(work);
+        let stamp = crate::record::cleared_stamp();
+        anyhow::ensure!(stamp.is_some(), "学習を消した印がいま読めない");
+        let gone = crate::record::cleared()?;
         let was = path.exists();
         let o = read_map_to_write(&path)?;
         let lost = was && !path.exists();
         let mut l = Self::of(work, Some(Value::Object(o)));
+        l.cleared = stamp;
         if lost {
             let al = uid_aliases();
-            for v in crate::record::own().iter().filter(|v| v["op"] == "選んだ" && same_work(&v["作品"], work, &al)) {
+            for v in gone.chosen(crate::record::own()).iter().filter(|v| same_work(&v["作品"], work, &al)) {
                 let ws = pairs_of(&v["語"]);
                 l.bump_own(v["読み"].as_str().unwrap_or(""), v["書き方"].as_str().unwrap_or(""), &ws);
             }
@@ -552,7 +588,7 @@ impl Learn {
         }
         let (own_whole, own_words) = (whole.clone(), words.clone());
         let chosen_words = words.clone();
-        let mut l = Self { path, work: work.to_string(), own_whole, own_words, whole, words, chosen_words, text_words: Map::new(), text_stamp: crate::textlearn::stamp(work) };
+        let mut l = Self { path, work: work.to_string(), own_whole, own_words, whole, words, chosen_words, text_words: Map::new(), cleared: crate::record::cleared_stamp(), text_stamp: crate::textlearn::stamp(work) };
         // 渡した文章から覚えた数を、重みを掛けて足す（見るほうだけ。ふだんの学習のファイルには書かない）
         for (k, g) in crate::textlearn::merged(work) {
             let Value::Object(g) = g else { continue };
@@ -566,8 +602,16 @@ impl Learn {
             l.text_words.insert(k, Value::Object(g));
         }
         let al = uid_aliases();
-        for v in crate::record::foreign() {
-            if v["op"] == "選んだ" && same_work(&v["作品"], work, &al) {
+        let foreign = match crate::record::cleared() {
+            Ok(c) => c.chosen(crate::record::foreign()),
+            // 消した印がいま読めない：ほかの機械の分を足さずに答え、次の頼みで読み直す（印を合わない値にしておく）
+            Err(_) => {
+                l.text_stamp = u64::MAX;
+                vec![]
+            }
+        };
+        for v in foreign {
+            if same_work(&v["作品"], work, &al) {
                 let ws = pairs_of(&v["語"]);
                 l.bump_view(v["読み"].as_str().unwrap_or(""), v["書き方"].as_str().unwrap_or(""), &ws);
             }
@@ -575,10 +619,13 @@ impl Learn {
         l
     }
     fn save(&self) -> anyhow::Result<()> {
+        // 読んでから書くまでのあいだに消されていたら、消す前の全部を書き戻さない（ロックを取れずに進んだとき）
+        let same = || crate::record::cleared_stamp() == self.cleared;
+        anyhow::ensure!(same(), "学習が消されたので、消す前の分を書かない");
         let mut o = Map::new();
         o.insert("whole".into(), Value::Object(self.own_whole.clone()));
         o.insert("words".into(), Value::Object(self.own_words.clone()));
-        write_atomic(&self.path, &serde_json::to_string(&Value::Object(o))?)
+        write_atomic_if(&self.path, &serde_json::to_string(&Value::Object(o))?, same)
     }
     /// 自分の機械の1回分を足す（書く分と見る分の両方）
     fn bump_own(&mut self, reading: &str, text: &str, ws: &[(String, String)]) {
@@ -611,7 +658,10 @@ impl Learn {
         let ws: Vec<(String, String)> = words.iter().map(|x| (x.r.clone(), x.s.clone())).collect();
         self.bump_own(reading, text, &ws);
         self.save()?;
-        crate::record::append("選んだ", &self.work, reading, text, Some(&ws));
+        // 記録（ほかの機械へ渡す分）が書けなくても、自分の学習は済んでいる
+        if let Err(e) = crate::record::append("選んだ", &self.work, reading, text, Some(&ws)) {
+            eprintln!("[novel-ime-core] ほかの機械へ渡す記録に書けない：{e}");
+        }
         Ok(())
     }
     /// 2回以上・6割以上同じ書き方で確定した語（読み2字以上・漢字かカタカナを含む・かな書きと違う）
@@ -709,6 +759,115 @@ impl Learn {
     }
 }
 
+/// 学習のフォルダーの、作品・アプリの学習でない .json（拡張子の前の名前）
+pub const NOT_LEARNED: [&str; 4] = ["もしかして_断り", "作品の番号", "殻の取り込み", "文章から覚えた"];
+
+/// 作品・アプリごとの学習のファイル（番号へ移している途中の物も。残すと、消したあとに戻ってくる）
+fn learned_files() -> std::io::Result<Vec<PathBuf>> {
+    let rd = match fs::read_dir(paths::learn_dir()) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        r => r?,
+    };
+    let mut v = vec![];
+    for e in rd {
+        let p = e?.path();
+        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let stem = [".json", ".json.移し中", ".json.合わせた"].iter().find_map(|x| name.strip_suffix(x));
+        if stem.is_some_and(|s| !NOT_LEARNED.contains(&s)) && p.is_file() {
+            v.push(p);
+        }
+    }
+    v.sort();
+    Ok(v)
+}
+/// 作品・アプリごとに覚えた分の数：（ファイルの数, 覚えた書き方の種類。ほかの機械から届いた分も）
+pub fn learned_count() -> anyhow::Result<(usize, usize)> {
+    let files = learned_files()?;
+    let own: usize = files
+        .iter()
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|p| read_json(p))
+        .filter_map(|v| v["whole"].as_object().map(|w| w.values().filter_map(Value::as_object).map(Map::len).sum::<usize>()))
+        .sum();
+    let other: std::collections::HashSet<String> =
+        crate::record::cleared()?.chosen(crate::record::foreign()).iter().map(|v| format!("{}\n{}\n{}", v["作品"], v["読み"], v["書き方"])).collect();
+    Ok((files.len(), own + other.len()))
+}
+/// 名前を替える。ほかのプロセスが一瞬つかんでいるだけのことがあるので、少し待ってやり直す
+fn rename_patiently(from: &Path, to: &Path) -> std::io::Result<()> {
+    for _ in 0..4 {
+        if fs::rename(from, to).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    fs::rename(from, to)
+}
+/// `p` を、前に読んだ中身へ戻す（無かったのなら消す）
+fn put_back(p: &Path, was: &Option<Vec<u8>>) -> anyhow::Result<()> {
+    match was {
+        Some(b) => write_atomic(p, &String::from_utf8_lossy(b)),
+        None if p.exists() => Ok(fs::remove_file(p)?),
+        None => Ok(()),
+    }
+}
+/// 作品・アプリごとの学習を消す（D0086「消すボタンを別に足す」）。消さずに `学習\消す前\<時刻>\` へ移すので、戻せる。
+/// 登録した単語・文章から覚えた分・「もしかして」の断りは残す。1つでもできなければ、全部を元へ戻して Err。
+/// 戻りは（移したファイルの数, 移した先, 消しているあいだに書き戻されて残った数）。動いているエンジンは、消した印（`record::cleared_stamp`）を見て覚えを捨てる
+pub fn clear_learned() -> anyhow::Result<(usize, Option<PathBuf>, usize)> {
+    let lock = write_lock();
+    anyhow::ensure!(lock.held(), "学習のファイルをほかの動きが使っている（少し待って、もう一度）");
+    let files = learned_files()?;
+    let (gone, taken) = (crate::record::cleared_path(), shell_mark());
+    let (gone_was, taken_was) = (read_bytes(&gone)?, read_bytes(&taken)?);
+    let to = paths::learn_dir().join("消す前").join(chrono::Local::now().format("%Y%m%d-%H%M%S-%3f").to_string());
+    let mut moved: Vec<(&PathBuf, PathBuf)> = vec![];
+    let (mut late, mut left) = (0, 0);
+    let done = (|| -> anyhow::Result<()> {
+        // 印は前と後の2回：前の1回は、途中で落ちても消したことにするため。後の1回は、移しているあいだに読み直したエンジンに、もう一度読ませるため
+        crate::record::mark_cleared()?;
+        if !files.is_empty() {
+            fs::create_dir_all(&to)?;
+        }
+        for f in &files {
+            let t = to.join(f.file_name().unwrap_or_default());
+            rename_patiently(f, &t)?;
+            moved.push((f, t));
+        }
+        // フロントエンドの選び直しのうち、まだ取り込んでいない行は、読み終えたことにする（次の変換で足されて戻るため）
+        let mark = unread_shell_choices(true)?.1;
+        write_atomic(&taken, &mark.to_string())?;
+        crate::record::mark_cleared()?;
+        // 移しているあいだに、ロックを待ちきれなかったエンジンが、消す前の全部を書き戻していたら、それも移す。
+        // このあとの書き込みは、印が替わったので `Learn::save` が断る
+        let Ok(again) = learned_files() else {
+            left = 1; // 残ったかが分からない
+            return Ok(());
+        };
+        for f in again {
+            let dir = to.join("あと");
+            match fs::create_dir_all(&dir).and_then(|_| rename_patiently(&f, &dir.join(f.file_name().unwrap_or_default()))) {
+                Ok(()) => late += 1,
+                Err(e) => {
+                    left += 1;
+                    eprintln!("[novel-ime-core] 消しているあいだに書かれた学習を移せない：{e}");
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = done {
+        let stuck = moved.iter().filter(|(f, t)| rename_patiently(t, f).is_err()).count();
+        let marks = [put_back(&taken, &taken_was), put_back(&gone, &gone_was)].into_iter().filter(Result::is_err).count();
+        let _ = fs::remove_dir(&to); // 空のときだけ消える
+        // 画面には1行だけ出る
+        anyhow::ensure!(stuck == 0, "学習を消す途中で止まり、{stuck} 件を戻せなかった（{} に残っている）：{e:#}", to.display());
+        anyhow::ensure!(marks == 0, "学習のファイルは元へ戻したが、消した印を戻せなかった：{e:#}");
+        anyhow::bail!("学習を消せなかった（元のまま）：{e:#}");
+    }
+    Ok((files.len(), (files.len() + late > 0).then_some(to), left))
+}
+
 /// いまの作品・ジャンル・方言（`paths::state()` の JSON。無ければ空）
 #[derive(Default, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -738,12 +897,21 @@ pub fn shell_learning_len() -> u64 {
 /// どこまで読んだかは学習のフォルダーの `殻の取り込み.json` に置く（核を起こし直しても同じ行を2回足さない）。
 /// `{"bytes": 本物の置き場の位置, "others": {仮の置き場の道: 位置}}`。ファイルが前より小さくなったら（消した・作り直した）、頭から読む。
 /// 3つ目は、作品・アプリごとのファイル（`paths::shell_learnings_keyed`）から読んだ行の鍵（共通のファイルの行は None）
-pub fn shell_choices() -> Vec<(String, String, Option<String>)> {
-    let mark = paths::learn_dir().join("殻の取り込み.json");
+pub fn shell_choices() -> Vec<ShellChoice> {
+    let Ok((out, mark)) = unread_shell_choices(false) else { return vec![] };
+    let _ = write_atomic(&shell_mark(), &mark.to_string());
+    out
+}
+type ShellChoice = (String, String, Option<String>);
+fn shell_mark() -> PathBuf {
+    paths::learn_dir().join("殻の取り込み.json")
+}
+/// まだ取り込んでいない行と、取り込んだあとの印。印は呼ぶ側が書く。`all`：いま読めない置き場があれば Err（飛ばさない）
+fn unread_shell_choices(all: bool) -> anyhow::Result<(Vec<ShellChoice>, Value)> {
     // 印が読めないまま頭から読むと、同じ選びを2回足す。いま読めないなら次に回し、壊れていたら、いまの終わりから続ける
-    let (old, lost) = match read_strict(&mark) {
+    let (old, lost) = match read_strict(&shell_mark()) {
         Ok(v) => (v.unwrap_or(Value::Null), false),
-        Err(Unread::Busy(_)) => return vec![],
+        Err(e @ Unread::Busy(_)) => anyhow::bail!("取り込みの印が{e}"),
         Err(Unread::Broken) => (Value::Null, true),
     };
     let main = paths::shell_learning();
@@ -751,6 +919,9 @@ pub fn shell_choices() -> Vec<(String, String, Option<String>)> {
     let mut main_at = old.get("bytes").and_then(Value::as_u64).unwrap_or(0);
     let mut out = vec![];
     for (p, learn_key) in paths::shell_learnings_keyed() {
+        if all {
+            read_bytes(&p)?;
+        }
         let is_main = p == main;
         let key = p.to_string_lossy().to_string();
         let from = if is_main { main_at } else { old.get("others").and_then(|o| o.get(&key)).and_then(Value::as_u64).unwrap_or(0) };
@@ -765,8 +936,7 @@ pub fn shell_choices() -> Vec<(String, String, Option<String>)> {
             others.insert(key, Value::from(end));
         }
     }
-    let _ = write_atomic(&mark, &serde_json::json!({"bytes": main_at, "others": others}).to_string());
-    out
+    Ok((out, serde_json::json!({"bytes": main_at, "others": others})))
 }
 
 /// 1つの learning.jsonl の `from` バイトから、最後の改行までを読む。戻りは読み終えた位置
@@ -820,7 +990,9 @@ pub fn same_work(field: &Value, key: &str, aliases: &HashMap<String, String>) ->
 }
 
 /// 作品の名前と番号の組を初めて知ったとき：`学習\<名前>.json`・`単語\<名前>.json` を番号の名前へ移す（移す前の控えを `学習\移す前\` に残す）。
-/// 番号の名前のファイルがもうあれば移さない（組だけを書く）。戻りは移したファイルの数
+/// 番号の名前のファイルがもうあれば、名前のほうの分を合わせる（番号のほうを勝たせ、学習の数は足す）。
+/// 1つでも移せなければ組を書かず、次に作品が決まったときにやり直す（組だけ書くと、名前のほうの学習が二度と使われない。点検）。
+/// 戻りは移したファイルの数
 pub fn adopt_uid(name: &str, uid: &str) -> usize {
     if name.is_empty() || uid.is_empty() || name == uid {
         return 0;
@@ -828,29 +1000,253 @@ pub fn adopt_uid(name: &str, uid: &str) -> usize {
     if uid_aliases().get(name).map(String::as_str) == Some(uid) {
         return 0;
     }
-    let _lock = write_lock();
+    // ここは変換の頼みのたびに呼ばれる。移せなかった組は、1分たつまでやり直さない
+    static FAILED: std::sync::Mutex<Vec<(String, std::time::Instant)>> = std::sync::Mutex::new(vec![]);
+    let pair = format!("{name}\n{uid}");
+    {
+        let mut f = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+        f.retain(|(_, t)| t.elapsed().as_secs() < 60);
+        if f.iter().any(|(k, _)| *k == pair) {
+            return 0;
+        }
+    }
+    let lock = write_lock();
+    if !lock.held() {
+        return 0; // もう1つのエンジンが移している途中かもしれない。途中の物に手を出すと、数を二度足す
+    }
     // いま読めないなら何もしない（次に作品が決まったときに、もう一度ここへ来る）
     let Ok(mut al) = read_map_to_write(&paths::learn_dir().join("作品の番号.json")) else { return 0 };
-    let mut moved = 0;
+    let (mut moved, mut left) = (0, false);
     let keep = paths::learn_dir().join("移す前");
+    // 大文字小文字だけの違いや、`_` に替わって同じになる名前は、Windows では同じファイル。合わせると自分を消すので、組だけを書く
+    let same = safe_name(name).to_lowercase() == safe_name(uid).to_lowercase();
     for (dir, tag) in [(paths::learn_dir(), "学習"), (paths::words_dir(), "単語"), (crate::textlearn::dir(), "文章")] {
         let from = dir.join(format!("{}.json", safe_name(name)));
         let to = dir.join(format!("{}.json", safe_name(uid)));
-        if from.exists() && !to.exists() {
-            let _ = fs::create_dir_all(&keep);
-            let _ = fs::copy(&from, keep.join(format!("{tag}_{}.json", safe_name(name))));
-            if fs::rename(&from, &to).is_ok() {
-                moved += 1;
+        if same || !(from.exists() || moving(&from).exists()) {
+            continue;
+        }
+        match adopt_file(&from, &to, &keep.join(format!("{tag}_{}.json", safe_name(name))), if tag == "学習" { Join::Count } else if tag == "文章" { Join::Whole } else { Join::Keep }) {
+            Ok(true) => moved += 1,
+            Ok(false) => eprintln!("[novel-ime-core] 作品の名前の{tag}か、番号の{tag}が壊れているので、合わせずに残した"),
+            Err(e) => {
+                eprintln!("[novel-ime-core] 作品の名前の{tag}を、番号へ移せない：{e:#}");
+                left = true;
             }
         }
+    }
+    if left {
+        FAILED.lock().unwrap_or_else(|e| e.into_inner()).push((pair, std::time::Instant::now()));
+        return moved;
     }
     al.insert(name.to_string(), Value::from(uid));
     let _ = write_atomic(&paths::learn_dir().join("作品の番号.json"), &Value::Object(al).to_string());
     moved
 }
 
+/// 合わせるあいだ、どけておく `from` の名前（ここにあるあいだは、どこからも読まれない）
+fn moving(from: &Path) -> PathBuf {
+    from.with_extension("json.移し中")
+}
+/// 合わせた中身を、`to` に替える前に書いておく名前
+fn joined(to: &Path) -> PathBuf {
+    to.with_extension("json.合わせた")
+}
+/// `from` を `to` へ移す。写しを `keep` に残せたときだけ動かす。`to` がもうあれば中身を合わせる。
+/// 順番：合わせた中身を書く → `from` をどける → 合わせた中身を `to` に替える → どけた物を消す。どこで落ちても、合わせるのは1回だけになる
+/// （学習の数は足し算なので、やり直すと増える）。
+/// 戻りは移したか。どちらかの中身が壊れていれば、何も替えずに false（やり直しても直らない）
+fn adopt_file(from: &Path, to: &Path, keep: &Path, how: Join) -> anyhow::Result<bool> {
+    let (tmp, ready) = (moving(from), joined(to));
+    if tmp.exists() {
+        // 前の回が、どけたあとで落ちた：替えるのがまだなら替える。もう替えてあれば（合わせた中身が無い）、残りを消すだけ
+        if ready.exists() {
+            fs::rename(&ready, to)?;
+        }
+        fs::remove_file(&tmp)?;
+        if !from.exists() {
+            return Ok(true);
+        }
+    }
+    if let Some(d) = keep.parent() {
+        fs::create_dir_all(d)?;
+    }
+    // 前の写しは上書きしない
+    let keep = if keep.exists() { keep.with_extension(format!("{}.json", chrono::Local::now().format("%Y%m%d-%H%M%S-%3f"))) } else { keep.to_path_buf() };
+    if !to.exists() {
+        fs::copy(from, keep)?;
+        fs::rename(from, to)?;
+        return Ok(true);
+    }
+    let read = |p: &Path| match read_strict(p) {
+        Ok(Some(v)) if v.is_object() => Ok(Some(v)),
+        Ok(_) | Err(Unread::Broken) => Ok(None),
+        Err(e) => Err(anyhow::anyhow!("{e}")),
+    };
+    let (Some(mut all), Some(more)) = (read(to)?, read(from)?) else { return Ok(false) };
+    join(&mut all, &more, how);
+    write_atomic(&ready, &serde_json::to_string(&all)?)?;
+    let moved = fs::copy(from, &keep).and_then(|_| fs::rename(from, &tmp));
+    if let Err(e) = moved {
+        let _ = fs::remove_file(&ready);
+        let _ = fs::remove_file(&keep);
+        return Err(e.into());
+    }
+    if let Err(e) = fs::rename(&ready, to) {
+        // `to` を替えられない：元の形へ戻して、次に回す
+        if fs::rename(&tmp, from).is_ok() {
+            let _ = fs::remove_file(&ready);
+        }
+        return Err(e.into());
+    }
+    let _ = fs::remove_file(&tmp);
+    Ok(true)
+}
+/// 両方にある物の合わせ方
+#[derive(Clone, Copy, PartialEq)]
+enum Join {
+    /// 数を足す（選んだ回数）
+    Count,
+    /// 中まで見て、番号のほうを残す（登録した単語）
+    Keep,
+    /// 1件ごと番号のほうを残す（覚えた文章。中の語まで合わせると、直す前の文章の語が混ざる）
+    Whole,
+}
+/// 組どうしを合わせる
+fn join(into: &mut Value, more: &Value, how: Join) {
+    match (into, more) {
+        (Value::Object(a), Value::Object(b)) => {
+            for (k, v) in b {
+                match a.get_mut(k) {
+                    Some(_) if how == Join::Whole => {}
+                    Some(x) => join(x, v, how),
+                    None => {
+                        a.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (x, y) if how == Join::Count => {
+            if let (Some(a), Some(b)) = (x.as_i64(), y.as_i64()) {
+                *x = Value::from(a + b);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    fn at(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("novel-ime-adopt-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// 書くあいだに学習が消されたら、置き替えずに Err。仮のファイルも残さない
+    #[test]
+    fn a_write_whose_condition_changed_midway_replaces_nothing() {
+        let d = at("if");
+        let p = d.join("c-1.json");
+        fs::write(&p, "前").unwrap();
+        assert!(write_atomic_if(&p, "後", || false).is_err());
+        assert_eq!((fs::read_to_string(&p).unwrap().as_str(), fs::read_dir(&d).unwrap().count()), ("前", 1));
+        write_atomic_if(&p, "後", || true).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "後");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_learning_file_that_exists_on_both_sides_is_joined() {
+        let d = at("both");
+        let (from, to, keep) = (d.join("名前.json"), d.join("c-1.json"), d.join("移す前").join("学習_名前.json"));
+        fs::write(&from, r#"{"whole":{"かみ":{"紙":2,"神":1},"あめ":{"雨":1}},"words":{}}"#).unwrap();
+        fs::write(&to, r#"{"whole":{"かみ":{"紙":1}},"words":{"|かみ":{"紙":1}}}"#).unwrap();
+        adopt_file(&from, &to, &keep, Join::Count).unwrap();
+        let v = read_json(&to).unwrap();
+        assert_eq!(v, serde_json::json!({"whole":{"かみ":{"紙":3,"神":1},"あめ":{"雨":1}},"words":{"|かみ":{"紙":1}}}));
+        assert!(!from.exists() && keep.exists(), "名前のほうは片づき、写しは残る");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn registered_words_are_joined_without_changing_a_reading() {
+        let d = at("words");
+        let (from, to) = (d.join("名前.json"), d.join("c-1.json"));
+        fs::write(&from, r#"{"灯璃":"あかり","刹那":"せつな"}"#).unwrap();
+        fs::write(&to, r#"{"灯璃":"とうり"}"#).unwrap();
+        adopt_file(&from, &to, &d.join("控え").join("a.json"), Join::Keep).unwrap();
+        assert_eq!(read_json(&to).unwrap(), serde_json::json!({"灯璃":"とうり","刹那":"せつな"}));
+        // 覚えた文章は、同じ文章なら番号のほうを丸ごと残す
+        fs::write(&from, r#"{"a":{"words":{"古い":1}},"b":{"words":{"別":1}}}"#).unwrap();
+        fs::write(&to, r#"{"a":{"words":{"新しい":1}}}"#).unwrap();
+        adopt_file(&from, &to, &d.join("控え").join("b.json"), Join::Whole).unwrap();
+        assert_eq!(read_json(&to).unwrap(), serde_json::json!({"a":{"words":{"新しい":1}},"b":{"words":{"別":1}}}));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// 名前のほうを動かせない（ほかのアプリがつかんでいる）ときに、やり直しても数が足されない
+    #[test]
+    #[cfg(windows)]
+    fn a_file_held_by_another_program_is_not_counted_again_and_again() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = at("held");
+        let (from, to, keep) = (d.join("名前.json"), d.join("c-1.json"), d.join("控え").join("a.json"));
+        fs::write(&from, r#"{"whole":{"かみ":{"紙":2}}}"#).unwrap();
+        fs::write(&to, r#"{"whole":{"かみ":{"紙":1}}}"#).unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(3).open(&from).unwrap(); // 読み書きは許し、消すのは許さない
+        for _ in 0..3 {
+            assert!(adopt_file(&from, &to, &keep, Join::Count).is_err());
+        }
+        assert_eq!(read_json(&to).unwrap(), serde_json::json!({"whole":{"かみ":{"紙":1}}}));
+        drop(held);
+        assert!(adopt_file(&from, &to, &keep, Join::Count).unwrap());
+        assert_eq!(read_json(&to).unwrap(), serde_json::json!({"whole":{"かみ":{"紙":3}}}));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// 移している途中のどこで落ちても、次の回で1回だけ合わさる
+    #[test]
+    fn a_move_that_died_halfway_is_finished_exactly_once() {
+        let once = serde_json::json!({"whole":{"かみ":{"紙":3}}});
+        for step in 0..3 {
+            let d = at(&format!("died{step}"));
+            let (from, to, keep) = (d.join("名前.json"), d.join("c-1.json"), d.join("控え").join("a.json"));
+            fs::write(&from, r#"{"whole":{"かみ":{"紙":2}}}"#).unwrap();
+            fs::write(&to, r#"{"whole":{"かみ":{"紙":1}}}"#).unwrap();
+            fs::write(joined(&to), once.to_string()).unwrap(); // 合わせた中身を書いたところ
+            if step > 0 {
+                fs::rename(&from, moving(&from)).unwrap(); // どけたところ
+            }
+            if step > 1 {
+                fs::rename(joined(&to), &to).unwrap(); // 替えたところ
+            }
+            assert!(adopt_file(&from, &to, &keep, Join::Count).unwrap());
+            assert_eq!(read_json(&to).unwrap(), once, "{step}");
+            assert!(!from.exists() && !moving(&from).exists() && !joined(&to).exists(), "{step}");
+            // 落ちたあとで、名前のほうに新しい学習ができていても、どちらも残る
+            fs::rename(&to, moving(&from)).unwrap();
+            fs::write(joined(&to), once.to_string()).unwrap();
+            fs::write(&from, r#"{"whole":{"かみ":{"紙":4}}}"#).unwrap();
+            assert!(adopt_file(&from, &to, &keep, Join::Count).unwrap());
+            assert_eq!(read_json(&to).unwrap(), serde_json::json!({"whole":{"かみ":{"紙":7}}}));
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn a_broken_file_is_left_where_it_is() {
+        let d = at("broken");
+        let (from, to) = (d.join("名前.json"), d.join("c-1.json"));
+        fs::write(&from, r#"{"whole":{"あめ":{"雨":1}}}"#).unwrap();
+        fs::write(&to, "壊れた").unwrap();
+        assert!(!adopt_file(&from, &to, &d.join("控え").join("a.json"), Join::Count).unwrap());
+        assert!(from.exists(), "合わせられなければ、名前のほうも消さない");
+        assert_eq!(fs::read_to_string(&to).unwrap(), "壊れた");
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn both_dictionary_heads_are_read() {
         assert!(super::dict_head("#novel-ime-dictionary v1"));
@@ -898,7 +1294,7 @@ pub fn split_shell_learning(dry: bool) -> anyhow::Result<Value> {
     for e in fs::read_dir(paths::learn_dir()).into_iter().flatten().flatten() {
         let p = e.path();
         let Some(stem) = p.file_stem().map(|s| s.to_string_lossy().to_string()) else { continue };
-        if p.extension().is_none_or(|x| x != "json") || matches!(stem.as_str(), "もしかして_断り" | "作品の番号" | "殻の取り込み" | "文章から覚えた") {
+        if p.extension().is_none_or(|x| x != "json") || NOT_LEARNED.contains(&stem.as_str()) {
             continue;
         }
         if let Some(Value::Object(mut o)) = read_json(&p) {

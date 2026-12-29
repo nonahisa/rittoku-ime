@@ -88,6 +88,14 @@ fn quote(s: &OsStr) -> Vec<u16> {
 
 /// 子を、その子の子がパッケージの外で起きる指定で起こす（隠れて・切り離して）。戻りは pid
 pub fn spawn_breakaway(exe: &Path, args: &[&OsStr], cwd: Option<&Path>) -> io::Result<u32> {
+    breakaway(exe, args, cwd, 0).map(|(pid, _)| pid)
+}
+/// spawn_breakaway のあと、起こし役が終わるまで待つ（起こし役は孫を起こしてすぐ終わる）。戻りは終わりの値。`ms` のあいだに終わらなければ None
+pub fn spawn_breakaway_wait(exe: &Path, args: &[&OsStr], cwd: Option<&Path>, ms: u32) -> io::Result<Option<u32>> {
+    breakaway(exe, args, cwd, ms).map(|(_, code)| code)
+}
+fn breakaway(exe: &Path, args: &[&OsStr], cwd: Option<&Path>, wait_ms: u32) -> io::Result<(u32, Option<u32>)> {
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     let mut line = quote(exe.as_os_str());
     for a in args {
         line.push(b' ' as u16);
@@ -122,7 +130,7 @@ pub fn spawn_breakaway(exe: &Path, args: &[&OsStr], cwd: Option<&Path>) -> io::R
         let mut si: STARTUPINFOEXW = std::mem::zeroed();
         si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
         si.lpAttributeList = list;
-        let run = |flags: u32| -> io::Result<u32> {
+        let run = |flags: u32| -> io::Result<(u32, Option<u32>)> {
             let mut l = line.clone();
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
             let ok = CreateProcessW(
@@ -140,9 +148,11 @@ pub fn spawn_breakaway(exe: &Path, args: &[&OsStr], cwd: Option<&Path>) -> io::R
             if ok == 0 {
                 return Err(io::Error::last_os_error());
             }
+            let mut code = 0u32;
+            let ended = wait_ms > 0 && WaitForSingleObject(pi.hProcess, wait_ms) == 0 && GetExitCodeProcess(pi.hProcess, &mut code) != 0;
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
-            Ok(pi.dwProcessId)
+            Ok((pi.dwProcessId, ended.then_some(code)))
         };
         let r = run(CREATE_BREAKAWAY_FROM_JOB).or_else(|_| run(0));
         DeleteProcThreadAttributeList(list);

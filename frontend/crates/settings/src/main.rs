@@ -142,6 +142,94 @@ fn open_request(args: &[String]) -> Option<Value> {
     None
 }
 
+/// rittoku: Store 版のアプリ（Claude アプリなど）の中の IME から開かれると、このアプリの書いた物もそのアプリの写しに入り、保存した設定や
+/// 単語がほかのアプリに効かない。エクスプローラーに頼んで外に起こし直して、こちらは終わる（点検）。
+/// エンジンの口（`run-outside`）は使わない：Store 版のアプリの子はパッケージの名前を持たず、名前を見て外へ出すその口では出られない。
+/// 起こし直せなければ、このまま開いて保存を断る（`read_only`）
+#[cfg(windows)]
+fn go_outside(args: &[String]) -> bool {
+    if args.iter().any(|a| a == OUTSIDE_ARG) || setsuna_core::config::process_is_elevated() || !setsuna_core::shared_file::redirected() {
+        return false;
+    }
+    let Ok(me) = std::env::current_exe() else { return false };
+    let mut line = String::from(OUTSIDE_ARG);
+    for a in args.iter().skip(1) {
+        line.push(' ');
+        line.push_str(&quoted(a));
+    }
+    shell_open(&me, &line)
+}
+
+/// 外に起こし直した印（もう一度は起こし直さない）
+#[cfg(windows)]
+const OUTSIDE_ARG: &str = "--outside";
+
+/// 引数1つを、CommandLineToArgvW で元に戻る形に：" の前の \ は2倍にし、" は \" にする
+#[cfg(windows)]
+fn quoted(a: &str) -> String {
+    let mut out = String::from("\"");
+    let mut slashes = 0;
+    for c in a.chars() {
+        if c == '\\' {
+            slashes += 1;
+            continue;
+        }
+        out.extend(std::iter::repeat_n('\\', if c == '"' { slashes * 2 + 1 } else { slashes }));
+        slashes = 0;
+        out.push(c);
+    }
+    out.extend(std::iter::repeat_n('\\', slashes * 2));
+    out.push('"');
+    out
+}
+
+/// 動いているエクスプローラーに、プログラムを起こしてもらう（起きた物はエクスプローラーの子になり、Store 版のアプリの外で動く）
+#[cfg(windows)]
+fn shell_open(exe: &std::path::Path, args: &str) -> bool {
+    use windows::core::{Interface, Result, BSTR, VARIANT};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch, IServiceProvider, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{
+        IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellWindows, SID_STopLevelBrowser, ShellWindows, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY, SW_SHOWNORMAL};
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        // 誤りの値も COM の物を持つので、後始末の前に捨てる
+        let done = (|| -> Result<()> {
+            let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+            let mut hwnd = 0;
+            let desktop = windows.FindWindowSW(&VARIANT::from(0i32), &VARIANT::new(), SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)?;
+            let browser: IShellBrowser = desktop.cast::<IServiceProvider>()?.QueryService(&SID_STopLevelBrowser)?;
+            let folder: IDispatch = browser.QueryActiveShellView()?.GetItemObject(SVGIO_BACKGROUND)?;
+            let shell: IShellDispatch2 = folder.cast::<IShellFolderViewDual>()?.Application()?.cast()?;
+            // 外で起きたほうが前に出られるように
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            shell.ShellExecute(
+                &BSTR::from(exe.to_string_lossy().as_ref()),
+                &VARIANT::from(BSTR::from(args)),
+                &VARIANT::new(),
+                &VARIANT::new(),
+                &VARIANT::from(SW_SHOWNORMAL.0),
+            )
+        })()
+        .is_ok();
+        if com {
+            CoUninitialize();
+        }
+        done
+    }
+}
+
+/// rittoku: 断りの文は「管理者として」と書いてある。Store 版のアプリの中で断ったときは、そのわけに替える
+fn say_why(reply: &mut Value) {
+    if setsuna_core::config::process_is_elevated() || !setsuna_core::shared_file::redirected() {
+        return;
+    }
+    if let Some(s) = reply["status"].as_str() {
+        reply["status"] = json!(s.replace("管理者として実行中は", "ほかのアプリの中で開いているため"));
+    }
+}
+
 /// あとから起きた設定のアプリが、開いている設定のアプリへ頼みを置く所
 fn request_file() -> Option<PathBuf> {
     setsuna_core::config::config_dir().map(|d| d.join("settings-request.json"))
@@ -204,6 +292,10 @@ fn main() -> wry::Result<()> {
             let _ = std::fs::write(out, v.to_string());
         }
         std::process::exit(0);
+    }
+    #[cfg(windows)]
+    if go_outside(&args) {
+        return Ok(());
     }
     // rittoku: 変換キーのメニューの「単語を登録」「この文を学習」（IME が `--register 字 読み`・`--learn 字` で開く）
     let mut request = open_request(&args);
@@ -300,7 +392,9 @@ fn main() -> wry::Result<()> {
         use tao::platform::windows::WindowExtWindows;
         report_session.hwnd = window.hwnd();
     }
-    let elevated = setsuna_core::config::process_is_elevated();
+    let elevated = setsuna_settings::read_only();
+    // rittoku: 閉じるときに、保存していない直しがあるかを画面に訊いたか
+    let mut close_asked = false;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         let reply = match event {
@@ -315,11 +409,25 @@ fn main() -> wry::Result<()> {
                     }
                     return;
                 }
+                // rittoku: 閉じるときの画面の答え（下の CloseRequested）
+                if action == "close_ok" {
+                    #[cfg(target_os = "linux")]
+                    if instance.is_some() {
+                        raise::forget();
+                    }
+                    *control_flow = ControlFlow::Exit;
+                    return;
+                }
+                if action == "close_cancel" {
+                    close_asked = false;
+                    return;
+                }
                 // rittoku: 管理者として開いた設定からは、足した面の保存とエンジンの起動をしない（elevated.rs。0.4.0 の 638009b と同じ考え）
                 let (action, refused) = match elevated::refuse(elevated, action) {
                     None => (action, None),
                     Some(elevated::Refusal::Show(load, why)) => (load, Some(why)),
-                    Some(elevated::Refusal::Reply(reply)) => {
+                    Some(elevated::Refusal::Reply(mut reply)) => {
+                        say_why(&mut reply);
                         let _ = webview.evaluate_script(&format!("setsuna.receive({reply})"));
                         return;
                     }
@@ -377,6 +485,9 @@ fn main() -> wry::Result<()> {
                     reply["status"] = json!(why);
                     reply["failed"] = json!(true);
                 }
+                if let Some(reply) = reply.as_mut() {
+                    say_why(reply);
+                }
                 reply
             }
             Event::UserEvent(UserEvent::Reply(reply)) if reply["type"] == "rewriter_refresh" => {
@@ -398,6 +509,12 @@ fn main() -> wry::Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                // rittoku: 保存していない直しがあれば、画面が訊く。画面が答えないときも、もう一度閉じれば終わる
+                if page_ready && !close_asked {
+                    close_asked = true;
+                    let _ = webview.evaluate_script("setsuna.closing()");
+                    return;
+                }
                 #[cfg(target_os = "linux")]
                 if instance.is_some() {
                     raise::forget();
@@ -446,8 +563,22 @@ fn newer_file(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     best.map(|(p, _)| p)
 }
 
+/// ほかのプロセスが一瞬つかんでいるだけなら、少し待って読み直す
+fn read_again(p: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let mut left = 4;
+    loop {
+        match std::fs::read(p) {
+            Err(e) if left > 0 && e.kind() != std::io::ErrorKind::NotFound => {
+                left -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            r => return r,
+        }
+    }
+}
+
 fn read_v1(p: &std::path::Path) -> Option<Value> {
-    let b = std::fs::read(p).ok()?;
+    let b = read_again(p).ok()?;
     let v: Value = serde_json::from_slice(b.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(&b)).ok()?;
     (v["v"] == 1).then_some(v)
 }
@@ -455,13 +586,26 @@ fn read_v1(p: &std::path::Path) -> Option<Value> {
 /// あるのに読めない（ほかのプロセスが開いている・壊れている・`ok` でない形）か。読めないまま保存すると、
 /// 画面に出ていない分が消えるので、保存を断る
 fn unreadable(p: &std::path::Path, ok: impl Fn(&Value) -> bool) -> bool {
-    match std::fs::read(p) {
+    match read_again(p) {
         Ok(b) => !serde_json::from_slice::<Value>(b.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(&b)).is_ok_and(|v| ok(&v)),
         Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     }
 }
-fn refused(p: &std::path::Path) -> String {
-    format!("前の設定のファイルを読めないので、触らずに止めました: {}", p.display())
+/// 読めないときの答え。画面は、いま持っている物を残し、一度も読めていなければ保存の代わりに読み直す
+/// （空で出すと、次の保存で前の分が全部消える。点検）
+fn refused(kind: &str, p: &std::path::Path) -> Value {
+    json!({"type": kind, "available": true, "unreadable": true, "failed": true,
+        "status": format!("前の設定のファイルを読めないので、触らずに止めました: {}", p.display())})
+}
+/// 書けなかったときの答え。画面は、直した分を残す
+fn not_saved(kind: &str, e: &std::io::Error) -> Value {
+    json!({"type": kind, "available": true, "keep": true, "failed": true, "status": format!("保存できませんでした: {e}")})
+}
+fn put(p: &std::path::Path, v: &Value) -> std::io::Result<()> {
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    setsuna_core::shared_file::replace(p, v.to_string().as_bytes())
 }
 
 /// オリジナルIME：アプリごとに、どの作品の辞書と学習で変換するか。
@@ -478,12 +622,10 @@ fn works_in(dirs: &[PathBuf], action: &str, message: &Value) -> Value {
     };
     let rules_path = dir.join("app-dictionaries.json");
     let mut status: Option<String> = None;
-    let mut failed = false;
-    let old = newer_file(dirs, "app-dictionaries.json").filter(|p| unreadable(p, |v| v["v"] == 1));
-    if let (Some(p), true) = (&old, action == "works_save") {
-        failed = true;
-        status = Some(refused(p));
-    } else if action == "works_save" {
+    if let Some(p) = newer_file(dirs, "app-dictionaries.json").filter(|p| unreadable(p, |v| v["v"] == 1)) {
+        return refused("works", &p);
+    }
+    if action == "works_save" {
         let rules: Vec<Value> = message["rules"]
             .as_array()
             .cloned()
@@ -498,16 +640,10 @@ fn works_in(dirs: &[PathBuf], action: &str, message: &Value) -> Value {
             _ => "app".to_string(),
         };
         let body = json!({"v": 1, "default": default, "rules": rules});
-        let tmp = rules_path.with_extension("tmp");
-        status = Some(
-            match std::fs::write(&tmp, body.to_string()).and_then(|_| std::fs::rename(&tmp, &rules_path)) {
-                Ok(()) => "作品の辞書の決まりを保存しました。次に打つときから効きます。".into(),
-                Err(e) => {
-                    failed = true;
-                    format!("保存できませんでした: {e}")
-                }
-            },
-        );
+        if let Err(e) = put(&rules_path, &body) {
+            return not_saved("works", &e);
+        }
+        status = Some("作品の辞書の決まりを保存しました。次に打つときから効きます。".into());
     }
     let mut apps: Vec<String> = newer_file(dirs, "typed-apps.json").and_then(|p| read_v1(&p))
         .and_then(|v| v["apps"].as_object().map(|m| m.keys().cloned().collect()))
@@ -523,7 +659,7 @@ fn works_in(dirs: &[PathBuf], action: &str, message: &Value) -> Value {
         "rules": r["rules"].as_array().cloned().unwrap_or_default(),
         "default": r["default"].as_str().unwrap_or("app"),
         "status": status,
-        "failed": failed,
+        "failed": false,
     })
 }
 
@@ -589,14 +725,12 @@ fn links_in(dirs: &[PathBuf], action: &str, message: &Value) -> Value {
         apps.push((INTEGRATION_APP.to_string(), "統合小説執筆環境".to_string()));
     }
     apps.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some(p) = newer_file(dirs, "連携/許す.json").filter(|p| unreadable(p, |v| v["v"] == 1)) {
+        return refused("links", &p);
+    }
     let mut all = newer_file(dirs, "連携/許す.json").and_then(|p| read_v1(&p)).unwrap_or(json!({"v": 1}));
     let mut status = None;
-    let mut failed = false;
-    let old = newer_file(dirs, "連携/許す.json").filter(|p| unreadable(p, |v| v["v"] == 1));
-    if let (Some(p), true) = (&old, action == "links_save") {
-        failed = true;
-        status = Some(refused(p));
-    } else if action == "links_save" {
+    if action == "links_save" {
         let mut g = all["grants"].as_object().cloned().unwrap_or_default();
         for (id, _) in &apps {
             let want = message["grants"][id.as_str()].as_bool().unwrap_or(false);
@@ -612,20 +746,10 @@ fn links_in(dirs: &[PathBuf], action: &str, message: &Value) -> Value {
             }
         }
         all = json!({"v": 1, "grants": g});
-        let p = dir.join("連携").join("許す.json");
-        let tmp = p.with_extension("tmp");
-        status = Some(
-            match std::fs::create_dir_all(dir.join("連携"))
-                .and_then(|_| std::fs::write(&tmp, all.to_string()))
-                .and_then(|_| std::fs::rename(&tmp, &p))
-            {
-                Ok(()) => "アプリ連動の許しを保存しました。次に確定したときから効きます。".to_string(),
-                Err(e) => {
-                    failed = true;
-                    format!("保存できませんでした: {e}")
-                }
-            },
-        );
+        if let Err(e) = put(&dir.join("連携").join("許す.json"), &all) {
+            return not_saved("links", &e);
+        }
+        status = Some("アプリ連動の許しを保存しました。次に確定したときから効きます。".to_string());
     }
     let list: Vec<Value> = apps
         .iter()
@@ -634,7 +758,7 @@ fn links_in(dirs: &[PathBuf], action: &str, message: &Value) -> Value {
             json!({"appId": id, "name": name, "commit": commit})
         })
         .collect();
-    json!({"type": "links", "available": true, "apps": list, "status": status, "failed": failed})
+    json!({"type": "links", "available": true, "apps": list, "status": status, "failed": false})
 }
 
 /// 先読みの設定の置き場（係と同じ決まり：`RITTOKU_SAKIYOMI_CONFIG`、無ければ `%LOCALAPPDATA%\rittoku-ime\先読み.json`）
@@ -650,17 +774,16 @@ fn saki(action: &str, message: &Value) -> Value {
 
 /// 先読みの設定を読む（`saki_load`）・書く（`saki_save`）。既定は切
 fn saki_in(p: &std::path::Path, action: &str, message: &Value) -> Value {
-    let mut v: Value = std::fs::read_to_string(p)
+    if unreadable(p, Value::is_object) {
+        return refused("saki", p);
+    }
+    let mut v: Value = read_again(p)
         .ok()
-        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
+        .and_then(|b| serde_json::from_slice(b.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(&b)).ok())
         .filter(Value::is_object)
         .unwrap_or(json!({}));
     let mut status = None;
-    let mut failed = false;
-    if action == "saki_save" && unreadable(p, Value::is_object) {
-        failed = true;
-        status = Some(refused(p));
-    } else if action == "saki_save" {
+    if action == "saki_save" {
         let model = message["model"].as_str().map(str::trim).filter(|m| !m.is_empty()).unwrap_or("gemma4:e4b");
         v["enabled"] = json!(message["enabled"].as_bool().unwrap_or(false));
         v["model"] = json!(model);
@@ -671,21 +794,10 @@ fn saki_in(p: &std::path::Path, action: &str, message: &Value) -> Value {
         v["words"] = json!(message["words"].as_u64().unwrap_or(5).clamp(3, 5));
         // 六徳 IME：打っている間（候補の窓が無いとき）も先読みの小窓を出すか（既定は入）
         v["while_typing"] = json!(message["while_typing"].as_bool().unwrap_or(true));
-        let tmp = p.with_extension("tmp");
-        status = Some(
-            match p
-                .parent()
-                .map_or(Ok(()), std::fs::create_dir_all)
-                .and_then(|_| std::fs::write(&tmp, v.to_string()))
-                .and_then(|_| std::fs::rename(&tmp, p))
-            {
-                Ok(()) => "先読みの設定を保存しました。次にアプリで打ち始めたときから効きます。".to_string(),
-                Err(e) => {
-                    failed = true;
-                    format!("保存できませんでした: {e}")
-                }
-            },
-        );
+        if let Err(e) = put(p, &v) {
+            return not_saved("saki", &e);
+        }
+        status = Some("先読みの設定を保存しました。次にアプリで打ち始めたときから効きます。".to_string());
     }
     json!({
         "type": "saki",
@@ -697,7 +809,7 @@ fn saki_in(p: &std::path::Path, action: &str, message: &Value) -> Value {
         "words": v["words"].as_u64().unwrap_or(5).clamp(3, 5),
         "while_typing": v["while_typing"].as_bool().unwrap_or(true),
         "status": status,
-        "failed": failed,
+        "failed": false,
     })
 }
 

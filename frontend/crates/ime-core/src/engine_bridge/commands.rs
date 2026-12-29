@@ -29,7 +29,10 @@ impl Switch {
     fn save(self, on: bool) -> anyhow::Result<()> {
         let path =
             Config::appdata_config_path().ok_or_else(|| anyhow::anyhow!("no config directory"))?;
-        let mut cfg = if path.exists() {
+        // rittoku: Store 版のアプリの中で書くと、そのアプリの写しにだけ入る。書かずに「保存できませんでした」と伝える（点検）
+        anyhow::ensure!(!crate::shared_file::packaged(), "in a package");
+        // rittoku: 見られないのを「無い」とみなして、既定で上書きしない
+        let mut cfg = if path.try_exists()? {
             Config::load_from_path(&path)?
         } else {
             Config::default()

@@ -59,7 +59,7 @@ h2 { font-size: 15px; font-weight: 600; margin: 28px 0 8px; }
 /* ---- side menu and pages ------------------------------------------------ */
 .layout { display: grid; grid-template-columns: var(--side-w) minmax(0, 1fr); min-height: 100vh; }
 .side {
-  position: sticky; top: 0; height: 100vh; overflow-y: auto;
+  position: sticky; top: var(--news-h, 0px); height: calc(100vh - var(--news-h, 0px)); overflow-y: auto;
   display: flex; flex-direction: column; padding: 24px 12px 20px 16px;
 }
 .side h1 { font-size: 20px; margin: 0 10px 18px; }
@@ -74,6 +74,18 @@ h2 { font-size: 15px; font-weight: 600; margin: 28px 0 8px; }
   content: ""; position: absolute; left: 4px; top: 10px; bottom: 10px; width: 3px;
   border-radius: 2px; background: var(--accent);
 }
+/* rittoku: 新しいバージョンの帯（どのページでも上に）と、［更新・報告］の印（2026-12-27 作者「もう少し目立たせましょう」） */
+.news {
+  position: sticky; top: 0; z-index: 6; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+  padding: 12px 32px; background: var(--accent); color: var(--accent-ink);
+}
+.news .title { flex: 1 1 200px; font-size: 16px; font-weight: 600; }
+.news button { background: transparent; border-color: var(--accent-ink); color: var(--accent-ink); min-height: 40px; }
+.news button:hover:not(:disabled) { background: transparent; filter: brightness(1.15); }
+.news button.go, .news button.go:hover:not(:disabled) {
+  background: var(--accent-ink); color: var(--accent); font-size: 15px; font-weight: 600; padding: 5px 24px;
+}
+.nav .mark { display: inline-block; width: 9px; height: 9px; margin-left: 8px; border-radius: 50%; background: var(--accent); }
 .side .meta { margin-top: auto; padding: 16px 12px 0; }
 main { padding: 28px 32px 96px; max-width: 880px; width: 100%; }
 #page_title { margin-bottom: 18px; }
@@ -231,7 +243,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   button.chatgpt:hover:not(:disabled) { background: #e6e6e6; }
 }
 .modal {
-  position: fixed; inset: 0; background: rgba(0, 0, 0, 0.4);
+  position: fixed; inset: 0; z-index: 10; background: rgba(0, 0, 0, 0.4);
   display: flex; align-items: center; justify-content: center; padding: 24px;
 }
 .modal[hidden] { display: none; }
@@ -240,13 +252,15 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   padding: 22px 24px; max-width: 440px; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3);
 }
 .modal h3 { margin: 0 0 8px; font-size: 18px; }
+/* 開いたときにここまで動かす見出し。上の帯（せまい窓ではメニューも）の下に隠さない */
+.jump { scroll-margin-top: calc(var(--news-h, 0px) + 12px); }
 .modal .actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
 
 /* ---- a phone's width (the Android app) -------------------------------------- */
 @media (max-width: 720px) {
   .layout { grid-template-columns: minmax(0, 1fr); }
   .side {
-    position: sticky; top: 0; z-index: 5; height: auto; overflow: visible; padding: 0;
+    position: sticky; top: var(--news-h, 0px); z-index: 5; height: auto; overflow: visible; padding: 0;
     background: var(--bar); backdrop-filter: blur(12px); border-bottom: 1px solid var(--line);
   }
   .side h1, .side .meta { display: none; }
@@ -255,6 +269,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   .nav button[aria-current=page]::before { left: 12px; right: 12px; top: auto; bottom: 1px; width: auto; height: 3px; }
   .meta.foot { display: block; }
   .bar { left: 0; }
+  .jump { scroll-margin-top: calc(var(--news-h, 0px) + 64px); }
 }
 @media (max-width: 640px) {
   main { padding: 16px 12px 88px; }
@@ -273,6 +288,11 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
 </style>
 </head>
 <body>
+<div class="news" id="news" role="status" hidden>
+  <div class="title" id="news_title"></div>
+  <button id="news_install" class="go">今すぐインストール</button>
+  <button id="news_later">あとで</button>
+</div>
 <div class="layout">
 <nav class="side">
 <h1>Rittoku IME 設定</h1>
@@ -288,7 +308,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   <button type="button" data-page="rewrite" data-desktop>書き直し</button>
   <!-- rittoku: Rittoku IME の面（置き場は作者が決めるまでの仮） -->
   <button type="button" data-page="works" data-desktop>作品・先読み</button>
-  <button type="button" data-page="about">更新・報告</button>
+  <button type="button" data-page="about">更新・報告<span class="mark" id="news_mark" role="img" aria-label="新しいバージョンがあります" title="新しいバージョンがあります" hidden></span></button>
   <button type="button" data-page="advanced">詳細設定</button>
 </div>
 <div class="meta">
@@ -847,6 +867,13 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
     </div>
     <div class="control" id="clear_controls"></div>
   </div>
+  <div class="row" id="chosen_row" hidden>
+    <div class="text">
+      <div class="title">作品・アプリごとの学習</div>
+      <div class="desc" id="chosen_count"></div>
+    </div>
+    <div class="control" id="chosen_controls"></div>
+  </div>
   <div class="row" data-desktop>
     <div class="text">
       <div class="title">非表示にした候補</div>
@@ -989,8 +1016,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
       <div class="desc" id="update_found_summary"></div>
     </div>
     <div class="control">
-      <button id="update_install" class="primary">導入</button>
-      <button id="update_later">あとで</button>
+      <button id="update_install" class="primary">今すぐインストール</button>
       <button id="update_skip">このバージョンをスキップ</button>
     </div>
   </div>
@@ -1008,7 +1034,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
 </div>
 
 <section data-desktop>
-<h2 id="report_head">不具合の報告</h2>
+<h2 id="report_head" class="jump">不具合の報告</h2>
 <div class="card" id="report_card">
   <div class="row">
     <div class="text"><div class="title">記録の範囲</div></div>
@@ -1176,6 +1202,17 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
     <div class="actions">
       <button class="link" data-open="https://chatgpt.com/settings/usage">利用状況</button>
       <button class="primary" id="plan_ok">了解</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="closing" hidden>
+  <div class="box">
+    <h3>保存していない変更があります</h3>
+    <p id="closing_what"></p>
+    <div class="actions">
+      <button class="danger" id="closing_ok">保存せずに閉じる</button>
+      <button class="primary" id="closing_back">戻る</button>
     </div>
   </div>
 </div>
@@ -1735,7 +1772,8 @@ function renderWorks() {
   def.id = "works_default";
   $("works_default").replaceWith(def);
   $("works_rows").replaceChildren(...works.rules.map((r, i) => {
-    const name = el("input", { type: "text", value: r.app, placeholder: "notepad.exe", list: "works_apps" });
+    const name = el("input", { type: "text", value: r.app, placeholder: "notepad.exe" });
+    name.setAttribute("list", "works_apps"); // `list` は読むだけの欄で、el に渡すと描けずに止まる（2026-12-26 まで、行が1つも出なかった）
     name.addEventListener("input", () => { r.app = name.value; });
     // rittoku: 題名の言葉は空白で区切って並べられる（全部が題名に入っているときに合う。カクヨム 編集）
     const title = el("input", { type: "text", value: Array.isArray(r.title) ? r.title.join(" ") : (r.title ?? ""), placeholder: "窓の題名の言葉" });
@@ -1759,22 +1797,33 @@ function sakiRows() {
 }
 $("saki_mode").addEventListener("change", sakiRows);
 $("update_check").addEventListener("click", () => { say("確かめています…"); send({ type: "update_check" }); });
-$("update_install").addEventListener("click", () => { say("インストーラーを取ってきて照らしています…"); send({ type: "update_install" }); });
-$("update_later").addEventListener("click", () => { $("update_found").hidden = true; });
+const INSTALL = ["update_install", "news_install"].map($);
+for (const b of INSTALL) b.addEventListener("click", () => {
+  for (const x of INSTALL) x.disabled = true; // 答えが来るまで、2つ目を取りに行かせない
+  say("インストーラーを取ってきて照らしています…");
+  send({ type: "update_install" });
+});
+// 新しいバージョンの帯。［あとで］は、開いているあいだ帯だけを閉じる（印とページの中の行は残る）
+let news = null, newsLater = null;
+function renderNews() {
+  $("news_mark").hidden = !news;
+  $("news").hidden = !news || newsLater === news;
+  $("news_title").textContent = news ? `新しいバージョン ${news} があります` : "";
+}
+new ResizeObserver(() => document.documentElement.style.setProperty("--news-h", $("news").offsetHeight + "px")).observe($("news"));
+$("news_later").addEventListener("click", () => { newsLater = news; renderNews(); });
 $("update_skip").addEventListener("click", () => send({ type: "update_skip" }));
 $("update_back").addEventListener("click", () => send({ type: "update_back" }));
-$("saki_save").addEventListener("click", () => {
-  send({
-    type: "saki_save",
-    enabled: saki.enabled,
-    model: $("saki_model").value,
-    lines: Number($("saki_lines").value),
-    mode: $("saki_mode").value,
-    words: Number($("saki_words").value),
-    while_typing: !!saki.while_typing,
-    wait_ms: Math.round(Number($("saki_wait").value || "1.2") * 1000),
-  });
+const sakiForm = () => ({
+  enabled: saki.enabled,
+  model: $("saki_model").value,
+  lines: Number($("saki_lines").value),
+  mode: $("saki_mode").value,
+  words: Number($("saki_words").value),
+  while_typing: !!saki.while_typing,
+  wait_ms: Math.round(Number($("saki_wait").value || "1.2") * 1000),
 });
+$("saki_save").addEventListener("click", () => saveOrRead("saki", () => send({ type: "saki_save", ...sakiForm() })));
 
 // 六徳 IME：アプリ連動の口の段2。名乗ったアプリごとに、確定した字を送るか（既定はオフ。novel-ime の docs/アプリ連動の口_設計の案.md 5.1）
 let links = [];
@@ -1783,9 +1832,9 @@ function renderLinks() {
     el("div", { className: "text" }, el("div", { className: "title", textContent: a.name })),
     el("div", { className: "control" }, toggle(a.commit, (v) => { a.commit = v; })))));
 }
-$("links_save").addEventListener("click", () => {
+$("links_save").addEventListener("click", () => saveOrRead("links", () => {
   send({ type: "links_save", grants: Object.fromEntries(links.map((a) => [a.appId, a.commit])) });
-});
+}));
 
 $("works_add").addEventListener("click", () => {
   const used = new Set(works.rules.map((r) => r.app.toLowerCase()));
@@ -1793,14 +1842,16 @@ $("works_add").addEventListener("click", () => {
   works.rules.push({ app: next, use: "last" });
   renderWorks();
 });
-$("works_save").addEventListener("click", () => {
+$("works_save").addEventListener("click", () => saveOrRead("works", () => {
   const rules = works.rules.filter((r) => r.app.trim()).map((r) => ({ ...r, app: r.app.trim() }));
   send({ type: "works_save", default: works.default, rules });
-});
+}));
 
 // オリジナルIME：文章から覚える（novel-ime の docs/文章から覚える_設計の案.md。文章はこの機械の中だけで扱う）
 let textSources = [];
 let textBusy = false;
+let textForget = null;
+let textPasted = null;
 function textTargets() {
   const c = [["", "いまの作品"]];
   for (const w of works.works) c.push([w.workUid, w.title || w.workUid]);
@@ -1817,15 +1868,30 @@ function renderText() {
   $("text_rows").replaceChildren(...textSources.map((x) => {
     const name = x.name.replace(/^.*[\\/]/, "");
     const when = x.at ? new Date(x.at).toLocaleString("ja-JP", { month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
-    const del = el("button", { textContent: "削除", className: "danger" });
-    del.addEventListener("click", () => send({ type: "text_forget", target: $("text_target").value, tag: x.tag }));
+    // 消すと戻せない（取り消すには、同じ文章を渡し直す）ので、もう一度押して消す
+    const buttons = textForget === x.tag
+      ? [el("button", { textContent: "覚えた分を消す", className: "danger" }), el("button", { textContent: "キャンセル" })]
+      : [el("button", { textContent: "削除", className: "danger" })];
+    buttons[0].addEventListener("click", () => {
+      if (textForget !== x.tag) { textForget = x.tag; renderText(); return; }
+      textForget = null;
+      send({ type: "text_forget", target: $("text_target").value, tag: x.tag });
+    });
+    buttons[1]?.addEventListener("click", () => { textForget = null; renderText(); });
     return el("div", { className: "rep" }, el("span", { className: "text-name", textContent: name, title: x.name }),
-      el("span", { className: "text-size", textContent: `${x.chars} 字` }), el("span", { className: "text-when", textContent: when }), del);
+      el("span", { className: "text-size", textContent: `${x.chars} 字` }), el("span", { className: "text-when", textContent: when }), ...buttons);
   }));
 }
-function textLearn(items) {
+function textLearn(items, none = "覚える文章がありません。") {
   items = items.filter((i) => i.text.trim());
-  if (!items.length) return;
+  if (!items.length) { say(none, true); return; }
+  // 別のフォルダーの同じ名前のファイルを一緒に渡したとき、後のほうが前を消さないように
+  const names = new Map();
+  for (const i of items) {
+    const n = (names.get(i.name) ?? 0) + 1;
+    names.set(i.name, n);
+    if (n > 1) i.name = `${i.name}（${n}）`;
+  }
   textBusy = true;
   renderText();
   say(`${items.length} 件を覚えています…`);
@@ -1834,9 +1900,16 @@ function textLearn(items) {
 async function textFiles(input) {
   const files = [...input.files].filter((f) => /\.(txt|md)$/i.test(f.name) && !(f.webkitRelativePath || "").split("/").some((p) => p.startsWith(".")));
   const items = [];
-  for (const f of files) items.push({ name: f.webkitRelativePath || f.name, text: await f.text() });
+  const bad = [];
+  for (const f of files) {
+    try { items.push({ name: f.webkitRelativePath || f.name, text: await fileText(f) }); } catch { bad.push(f.name); }
+  }
   input.value = "";
-  textLearn(items);
+  if (bad.length) {
+    say(`読めないファイルがあるので、覚えていません：${bad.slice(0, 3).join("、")}${bad.length > 3 ? ` など ${bad.length} 件` : ""}`, true);
+    return;
+  }
+  textLearn(items, "文章のファイル（.txt・.md）がありません。");
 }
 $("text_files").addEventListener("click", () => $("text_files_in").click());
 $("text_folder").addEventListener("click", () => $("text_folder_in").click());
@@ -1845,8 +1918,8 @@ $("text_folder_in").addEventListener("change", () => textFiles($("text_folder_in
 $("text_paste_learn").addEventListener("click", () => {
   const t = $("text_paste").value;
   const d = new Date();
+  textPasted = t;
   textLearn([{ name: `貼り付けた文章 ${d.toLocaleString("ja-JP")}`, text: t }]);
-  $("text_paste").value = "";
 });
 $("text_target").addEventListener("change", () => send({ type: "text_load", target: $("text_target").value }));
 
@@ -1882,7 +1955,8 @@ function renderTune() {
         ...p.lines.map((l) => el("div", { className: "desc", textContent: l }))), back);
   }));
 }
-$("tune_copy").addEventListener("click", () => copyText($("tune_register").textContent));
+$("tune_copy").addEventListener("click", () => copyText($("tune_register").textContent,
+  (ok) => say(ok ? "コピーしました" : "コピーできませんでした", !ok)));
 
 function renderDict() {
   const query = $("dict_search").value.trim();
@@ -1912,17 +1986,10 @@ $("dict_add").addEventListener("click", () => {
   $("dict_search").value = "";
   renderDict();
 });
-let dictUnreadable = false;
-$("dict_save").addEventListener("click", () => send({ type: "dict_save", entries: dictUnreadable ? null : dict }));
+$("dict_save").addEventListener("click", () => saveOrRead("dict", () => send({ type: "dict_save", entries: dict })));
 $("dict_import").addEventListener("click", () => $("dict_file").click());
-$("dict_file").addEventListener("change", async () => {
-  const file = $("dict_file").files[0];
-  if (!file) return;
-  if (file.size > 16 * 1024 * 1024) {
-    $("dict_file").value = "";
-    say("辞書ファイルが大きすぎます（16 MB まで）。", true);
-    return;
-  }
+// rittoku: 文章から覚えるほうでも使う（前は UTF-8 とだけ決めていて、Shift_JIS の原稿を化けたまま覚えていた）
+async function fileText(file) {
   const bytes = new Uint8Array(await file.arrayBuffer());
   // UTF-16 by its BOM (MS-IME), else UTF-8, else Shift_JIS
   let text;
@@ -1932,6 +1999,17 @@ $("dict_file").addEventListener("change", async () => {
     try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
     catch { text = new TextDecoder("shift_jis").decode(bytes); }
   }
+  return text;
+}
+$("dict_file").addEventListener("change", async () => {
+  const file = $("dict_file").files[0];
+  if (!file) return;
+  if (file.size > 16 * 1024 * 1024) {
+    $("dict_file").value = "";
+    say("辞書ファイルが大きすぎます（16 MB まで）。", true);
+    return;
+  }
+  const text = await fileText(file);
   $("dict_file").value = "";
   send({ type: "dict_import", text });
 });
@@ -1976,10 +2054,30 @@ function renderLearned() {
     const no = el("button", { textContent: "キャンセル" });
     yes.addEventListener("click", () => { confirmClear = false; send({ type: "clear_learning" }); });
     no.addEventListener("click", () => { confirmClear = false; renderLearned(); });
-    box.replaceChildren(el("span", { textContent: "学習履歴をすべて消去しますか？" }), yes, no);
+    box.replaceChildren(el("span", { textContent: "学習履歴と予測の履歴を消去しますか？" }), yes, no);
   } else {
     const clear = el("button", { textContent: "学習履歴を消去", disabled: !(learned > 0) });
     clear.addEventListener("click", () => { confirmClear = true; renderLearned(); });
+    box.replaceChildren(clear);
+  }
+}
+
+// rittoku: エンジンが作品・アプリごとに覚えた分（作者の答え D0086。学習履歴とは別のボタン）
+let chosen = 0;
+let chosenFiles = 0; // 壊れていて数えられないファイルだけでも、消せるように
+let confirmChosen = false;
+function renderChosen() {
+  $("chosen_count").textContent = confirmChosen ? "登録した単語と、文章から覚えた分は残ります。" : `学習済み: ${chosen} 件`;
+  const box = $("chosen_controls");
+  if (confirmChosen) {
+    const yes = el("button", { textContent: "消去", className: "danger" });
+    const no = el("button", { textContent: "キャンセル" });
+    yes.addEventListener("click", () => { confirmChosen = false; renderChosen(); send({ type: "text_chosen_clear" }); });
+    no.addEventListener("click", () => { confirmChosen = false; renderChosen(); });
+    box.replaceChildren(el("span", { textContent: "作品・アプリの学習を消去しますか？" }), yes, no);
+  } else {
+    const clear = el("button", { textContent: "作品・アプリの学習を消去", disabled: !(chosen > 0 || chosenFiles > 0) });
+    clear.addEventListener("click", () => { confirmChosen = true; renderChosen(); });
     box.replaceChildren(clear);
   }
 }
@@ -2007,6 +2105,32 @@ $("kb_height").addEventListener("input", (e) => {
 
 const configDirty = () => JSON.stringify(cfg) !== saved;
 const keyboardDirty = () => kb !== null && JSON.stringify(kb) !== kbSaved;
+
+// rittoku: 足した面（作品の決まり・アプリ連動・先読み・辞書）で、読んだとき・保存したときの形。いまの形と違えば、保存していない直しがある
+const now_of = {
+  dict: () => JSON.stringify(dict),
+  works: () => JSON.stringify([works.default, works.rules]),
+  links: () => JSON.stringify(links.map((a) => [a.appId, a.commit])),
+  saki: () => JSON.stringify(sakiForm()),
+};
+const loaded = {};
+const unsaved = () => [
+  ["設定", configDirty() || keyboardDirty()],
+  ...[["辞書", "dict"], ["作品の辞書の決まり", "works"], ["アプリ連動", "links"], ["先読み", "saki"]]
+    .map(([name, k]) => [name, k in loaded ? loaded[k] !== now_of[k]() : k === "dict" && dict.length > 0]),
+].filter(([, dirty]) => dirty).map(([name]) => name);
+// 読めなかった・書けなかった答えでは、画面にある物を残す
+const keeps = (msg) => !!(msg.unreadable || msg.keep);
+// 一度も読めていないうちは、保存の代わりに読み直す（空のまま保存して、前の分を消さないように）
+function saveOrRead(k, save) {
+  if (k in loaded) save();
+  else { say("読み直しています…"); send({ type: `${k}_load`, again: true }); }
+}
+$("closing_ok").addEventListener("click", () => send({ type: "close_ok" }));
+$("closing_back").addEventListener("click", () => {
+  $("closing").hidden = true;
+  send({ type: "close_cancel" });
+});
 
 // After any edit: the derived labels and the buttons.
 function changed() {
@@ -2345,6 +2469,17 @@ function failed(msg) {
 }
 
 window.setsuna = {
+  // rittoku: 窓を閉じる前に、アプリの側が呼ぶ
+  closing() {
+    const left = unsaved();
+    if (!left.length) {
+      send({ type: "close_ok" });
+      return;
+    }
+    $("closing_what").textContent = left.join("・");
+    $("closing").hidden = false;
+    $("closing_back").focus();
+  },
   receive(msg) {
     if (msg.type === "open_request") {
       openRequest(msg);
@@ -2358,16 +2493,21 @@ window.setsuna = {
       const show = !!msg.available;
       $("works_head").hidden = !show;
       $("works_card").hidden = !show;
-      if (show) {
+      if (show && !keeps(msg)) {
         works = { apps: msg.apps ?? [], works: msg.works ?? [], rules: msg.rules ?? [], default: msg.default ?? "app" };
         renderWorks();
         renderTextTarget();
+        loaded.works = now_of.works();
       }
       if (msg.status) say(msg.status, failed(msg));
       return;
     }
     if (msg.type === "update") {
       const show = msg.available !== false;
+      for (const b of INSTALL) b.disabled = !!msg.installing; // 取ってくるあいだに来た、ほかの答えでは戻さない
+      // 更新の確かめを切っているときは、帯も印も出さない
+      news = (show && msg.enabled && msg.found?.version) || null;
+      renderNews();
       $("update_head").hidden = !show;
       $("update_card").hidden = !show;
       if (show) {
@@ -2392,7 +2532,7 @@ window.setsuna = {
       const show = msg.available !== false;
       $("saki_head").hidden = !show;
       $("saki_card").hidden = !show;
-      if (show) {
+      if (show && !keeps(msg)) {
         saki = { enabled: !!msg.enabled, while_typing: !!msg.while_typing };
         $("saki_switch").replaceChildren(toggle(saki.enabled, (v) => { saki.enabled = v; }));
         $("saki_typing_switch").replaceChildren(toggle(saki.while_typing, (v) => { saki.while_typing = v; }));
@@ -2402,12 +2542,16 @@ window.setsuna = {
         $("saki_words").value = String(msg.words ?? 5);
         sakiRows();
         $("saki_wait").value = ((msg.wait_ms ?? 1200) / 1000).toFixed(1);
+        loaded.saki = now_of.saki();
       }
       if (msg.status) say(msg.status, failed(msg));
       return;
     }
     if (msg.type === "links") {
-      links = msg.apps ?? [];
+      if (!keeps(msg)) {
+        links = msg.apps ?? [];
+        loaded.links = now_of.links();
+      }
       const show = !!msg.available && links.length > 0;
       $("links_head").hidden = !show;
       $("links_card").hidden = !show;
@@ -2427,12 +2571,25 @@ window.setsuna = {
       if (msg.status) say(msg.status, failed(msg));
       return;
     }
+    if (msg.type === "chosen") {
+      $("chosen_row").hidden = !msg.available;
+      chosen = msg.count ?? 0;
+      chosenFiles = msg.files ?? 0;
+      renderChosen();
+      if (msg.status) say(msg.status, failed(msg));
+      return;
+    }
     if (msg.type === "text") {
       const show = !!msg.available;
       $("text_head").hidden = !show;
       $("text_card").hidden = !show;
       textSources = msg.sources ?? [];
-      if (msg.done) textBusy = false;
+      if (msg.done) {
+        textBusy = false;
+        // 貼り付けた文章は、覚えられてから欄を空にする（失敗したときに打ち直さなくて済むように）
+        if (!failed(msg) && textPasted !== null && $("text_paste").value === textPasted) $("text_paste").value = "";
+        textPasted = null;
+      }
       renderText();
       if (msg.status) say(msg.status, failed(msg));
       return;
@@ -2483,11 +2640,15 @@ window.setsuna = {
         const have = new Set(dict.map(key));
         dict.push(...msg.imported.filter((e) => !have.has(key(e))));
       } else if (msg.entries) {
-        dict = msg.entries;
+        // rittoku: 前の単語を読めないあいだに足した行は、読めたあとも残す（loaded が無いうちは、保存に出さない）
+        const added = "dict" in loaded ? [] : dict;
+        loaded.dict = JSON.stringify(msg.entries);
+        dict = [...added, ...msg.entries];
+        if (added.length) say("前の単語を読めました。［辞書保存］を押すと、足した分も保存します。");
+      } else if (msg.bad) {
+        // rittoku: 直し損ねた行を見せる
+        $("dict_search").value = msg.bad;
       }
-      // rittoku: 読めなかった一覧（空に見える）は、読めるまで保存に出さない
-      if (msg.unreadable) dictUnreadable = true;
-      else if (msg.entries) dictUnreadable = false;
       renderDict();
       return;
     }
@@ -2526,6 +2687,7 @@ window.setsuna = {
         send({ type: "saki_load" });
         send({ type: "update_load" });
         send({ type: "text_load", target: "" });
+        if (!ANDROID) send({ type: "text_chosen_load" });
         send({ type: "tune_load" });
         if (!ANDROID) send({ type: "report_load" });
         if (ANDROID) send({ type: "keyboard_load" });

@@ -15,7 +15,9 @@ pub const NEW_DIR: &str = "rittoku-ime";
 pub const OLD_DIR: &str = "setsuna-ime";
 pub const MOVED_MARK: &str = "移した.json";
 /// 写したあとも伸びた分を足す、追記のファイル
-const APPENDED: &[&str] = &["learning.jsonl", "prediction.jsonl", "hidden.jsonl"];
+const APPENDED: &[&str] = &["learning.jsonl", "prediction.jsonl", "hidden.jsonl", PINNED];
+/// あとから足したもの。前の印には大きさが無いので、そのときは足さずに、いまの大きさを覚える（全部を足し直すと、外した固定が戻る）
+const PINNED: &str = "pinned.jsonl";
 
 /// `base`（%APPDATA% など）の下の、使う置き場
 pub fn app_dir(base: &Path) -> PathBuf {
@@ -86,15 +88,21 @@ fn migrate(old: &Path, new: &Path) -> std::io::Result<()> {
     let tmp = new.with_file_name(format!("{NEW_DIR}.moving-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     copy_tree(old, &tmp)?;
-    if let Err(e) = std::fs::rename(&tmp, new) {
+    // 印は、置き場を替える前に書き終えておく（替えたあとに書けないと、伸びた分を二度と足さなくなる。点検）
+    let at = chrono::Local::now().to_rfc3339();
+    let mark = serde_json::json!({"to": new.display().to_string(), "at": at, "pinned": true, "sizes": sz});
+    let mark_tmp = old.join(format!("{MOVED_MARK}.{}", std::process::id()));
+    let undo = || {
         let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_file(&mark_tmp);
+    };
+    crate::private_file::write(&mark_tmp, mark.to_string().as_bytes()).inspect_err(|_| undo())?;
+    if let Err(e) = std::fs::rename(&tmp, new) {
+        undo();
         // ほかのプロセスが先に写した
         return if new.is_dir() { Ok(()) } else { Err(e) };
     }
-    let at = chrono::Local::now().to_rfc3339();
-    let mark = serde_json::json!({"to": new.display().to_string(), "at": at, "sizes": sz});
-    std::fs::write(old.join(MOVED_MARK), mark.to_string())?;
-    Ok(())
+    std::fs::rename(&mark_tmp, old.join(MOVED_MARK))
 }
 
 fn catch_up_once(old: &Path, new: &Path) {
@@ -126,8 +134,21 @@ pub fn catch_up(old: &Path, new: &Path) -> std::io::Result<usize> {
     let mut added = 0;
     let r = (|| -> std::io::Result<()> {
         for f in APPENDED {
-            let Ok(meta) = std::fs::metadata(old.join(f)) else { continue };
+            let meta = match std::fs::metadata(old.join(f)) {
+                Ok(m) => m,
+                Err(e) => {
+                    // 前のバージョンが書いた印で、固定がまだ無い：このあと古い置き場に初めてできた分は、全部あとから増えた分
+                    if e.kind() == std::io::ErrorKind::NotFound && *f == PINNED && mark["pinned"] != true && mark["sizes"][*f].is_null() {
+                        mark["sizes"][*f] = serde_json::Value::from(0);
+                    }
+                    continue;
+                }
+            };
             let now = meta.len();
+            if *f == PINNED && mark["pinned"] != true && mark["sizes"][*f].is_null() {
+                mark["sizes"][*f] = serde_json::Value::from(now);
+                continue;
+            }
             let was = mark["sizes"][*f].as_u64().unwrap_or(0);
             if now > was {
                 let mut src = std::fs::File::open(old.join(f))?;
@@ -140,11 +161,13 @@ pub fn catch_up(old: &Path, new: &Path) -> std::io::Result<usize> {
                 dst.write_all(&tail[..end])?;
                 mark["sizes"][*f] = serde_json::Value::from(was + end as u64);
                 added += 1;
+                // 足すたびに書く：次のファイルで失敗したとき、ここをもう一度足さない
+                crate::private_file::write(&mark_path, mark.to_string().as_bytes())?;
             } else if now < was {
                 mark["sizes"][*f] = serde_json::Value::from(now);
             }
         }
-        std::fs::write(&mark_path, mark.to_string())
+        crate::private_file::write(&mark_path, mark.to_string().as_bytes())
     })();
     let _ = std::fs::remove_file(&lock);
     r.map(|_| added)
@@ -214,6 +237,52 @@ mod tests {
         assert_eq!(catch_up(&old, &new).unwrap(), 1);
         assert_eq!(std::fs::read_to_string(new.join("learning.jsonl")).unwrap(), "{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n");
         assert!(!old.join("移した.lock").exists(), "札は返す");
+    }
+
+    /// 2つ目のファイルに書けなくても、1つ目を足し直さない
+    #[test]
+    fn a_failure_on_the_second_file_does_not_replay_the_first() {
+        let t = Tmp::new("second");
+        let old = t.0.join(OLD_DIR);
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("learning.jsonl"), "{\"a\":1}\n").unwrap();
+        let new = app_dir(&t.0);
+        std::fs::write(old.join("learning.jsonl"), "{\"a\":1}\n{\"b\":2}\n").unwrap();
+        std::fs::write(old.join("prediction.jsonl"), "{\"x\":1}\n").unwrap();
+        std::fs::create_dir(new.join("prediction.jsonl")).unwrap(); // ここには書けない
+        for _ in 0..3 {
+            assert!(catch_up(&old, &new).is_err());
+        }
+        assert_eq!(std::fs::read_to_string(new.join("learning.jsonl")).unwrap(), "{\"a\":1}\n{\"b\":2}\n");
+    }
+
+    /// 固定した候補も、引っ越しのあとに増えた分だけ足す。前の印（固定の大きさが無い）では、全部を足し直さない
+    #[test]
+    fn pins_made_after_the_move_are_added_but_an_old_mark_does_not_replay_them() {
+        let t = Tmp::new("pin");
+        let old = t.0.join(OLD_DIR);
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("pinned.jsonl"), "{\"p\":1}\n").unwrap();
+        let new = app_dir(&t.0);
+        std::fs::write(old.join("pinned.jsonl"), "{\"p\":1}\n{\"p\":2}\n").unwrap();
+        assert_eq!(catch_up(&old, &new).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(new.join("pinned.jsonl")).unwrap(), "{\"p\":1}\n{\"p\":2}\n");
+        // 前のバージョンが書いた印
+        std::fs::write(old.join(MOVED_MARK), "{\"sizes\":{}}").unwrap();
+        assert_eq!(catch_up(&old, &new).unwrap(), 0);
+        std::fs::write(old.join("pinned.jsonl"), "{\"p\":1}\n{\"p\":2}\n{\"p\":3}\n").unwrap();
+        assert_eq!(catch_up(&old, &new).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(new.join("pinned.jsonl")).unwrap(), "{\"p\":1}\n{\"p\":2}\n{\"p\":3}\n");
+        // 前のバージョンの印で、固定がまだ無かった：あとから初めてできた分は足す
+        std::fs::remove_file(old.join("pinned.jsonl")).unwrap();
+        std::fs::remove_file(new.join("pinned.jsonl")).unwrap();
+        std::fs::write(old.join(MOVED_MARK), "{\"sizes\":{}}").unwrap();
+        assert_eq!(catch_up(&old, &new).unwrap(), 0);
+        std::fs::write(old.join("pinned.jsonl"), "{\"p\":9}\n").unwrap();
+        assert_eq!(catch_up(&old, &new).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(new.join("pinned.jsonl")).unwrap(), "{\"p\":9}\n");
+        let left: Vec<_> = std::fs::read_dir(&old).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(MOVED_MARK) && n != MOVED_MARK).collect();
+        assert!(left.is_empty(), "書きかけの印が残らない：{left:?}");
     }
 
     /// 試しのなかでは、本物の置き場（%TEMP% の下でない所）を写さない

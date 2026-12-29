@@ -250,6 +250,8 @@ pub(super) struct ContextState {
     /// Whether the caret is at a line's start or after a space, when the
     /// app's text says (`None`: unknown).
     pub(super) at_word_start: Option<bool>,
+    /// rittoku: カーソルの前の字（閉じカッコの種類を決めるためだけ。`brackets`）。アプリが見せないときは空から始め、続けて確定した字だけを足す
+    pub(super) brackets: String,
     /// A command's name being typed through to the app.
     pub(super) passing: bool,
     /// The field typed into is private (a password, a PIN, an input scope

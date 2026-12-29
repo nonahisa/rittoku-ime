@@ -54,7 +54,7 @@ pub fn send(root: &Path) -> anyhow::Result<Value> {
     if sender_says_stop(&me, chrono::Local::now().fixed_offset()) {
         return Ok(json!({"skipped": "sender"}));
     }
-    let (text, lines, long) = record::export_all();
+    let (text, lines, long) = record::export_all()?;
     let d = root.join(PLACE).join(&me);
     let sha = sha256_hex(text.as_bytes());
     let old = fs::read_to_string(d.join(INDEX)).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());

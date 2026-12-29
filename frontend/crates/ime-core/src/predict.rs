@@ -298,7 +298,8 @@ impl Predictor {
         }
         crate::private_file::append_locked(&self.path, &line)?;
         self.sync();
-        if self.lines > COMPACT_LINES && self.lines > 2 * self.stats.len() + 1 {
+        // rittoku: 詰め直しは新しいファイルを書くので、Store 版のアプリの中では履歴がアプリの写しへ分かれる（learning.rs と同じ）
+        if self.lines > COMPACT_LINES && self.lines > 2 * self.stats.len() + 1 && !crate::shared_file::packaged() {
             // a failure leaves the log as it was
             let _ = self.compact();
         }

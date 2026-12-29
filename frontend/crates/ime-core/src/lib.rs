@@ -10,6 +10,7 @@
 //! `View`.
 
 pub mod alignment;
+pub mod brackets;
 pub mod bunsetsu;
 pub mod char_forms;
 pub mod child_daemon;

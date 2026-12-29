@@ -812,6 +812,7 @@ impl EngineBridge {
         self.ctx.at_word_start = None;
         self.ctx.passing = false;
         self.ctx.raw_context.clear();
+        self.ctx.brackets.clear();
         self.ctx.context.clear();
         self.composing.set_before(&self.ctx.context);
         // rittoku: 欄が替わったかもしれないので、縦書きの見分けも測り直す
@@ -873,6 +874,7 @@ impl EngineBridge {
             self.forget_context();
             return;
         }
+        self.set_brackets(text);
         let Some(text) = text else {
             self.ctx.at_word_start = None;
             return;
@@ -908,6 +910,7 @@ impl EngineBridge {
             return;
         }
         self.ctx.raw_context.push_str(text);
+        self.ctx.brackets.push_str(text);
         let n = self.ctx.raw_context.chars().count();
         if n > CONTEXT_WINDOW {
             let skip = n - CONTEXT_WINDOW;

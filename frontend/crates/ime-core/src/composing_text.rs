@@ -1183,6 +1183,22 @@ impl ComposingText {
         self.input_punctuation(symbols, None);
     }
 
+    /// rittoku: カーソルの前の字（変換の前のかな）
+    pub fn before_cursor(&self) -> String {
+        self.convert(&self.raw[..byte_pos_for_char(&self.raw, self.cursor_cut())], false).text
+    }
+    /// rittoku: キーの字（`ascii`）と違う記号を、打った字として入れる（開きカッコに合わせた閉じカッコ）。
+    /// 英日混在の判定は、前の字をそのまま残して、記号を区切りとして読む
+    pub fn input_symbol(&mut self, symbol: char, ascii: Option<char>) {
+        let at_end = self.cursor == self.raw.chars().count();
+        self.insert_raw_at_cursor(symbol);
+        match ascii {
+            Some(c) if at_end => self.typed_raw.push(c),
+            _ => self.typed_raw = crate::char_forms::romaji_of(&self.raw),
+        }
+        self.recompute(false);
+    }
+
     /// rittoku: 再変換の読みを、打つ字として丸ごと入れる（ず・づ の補正を当てない。`reset` まで）
     pub fn insert_reading(&mut self, reading: &str) {
         self.reset();

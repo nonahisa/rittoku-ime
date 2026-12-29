@@ -273,3 +273,28 @@ fn the_screen_does_not_use_words_of_the_workshop() {
         }
     }
 }
+
+// 外に起こし直すときの引数の1行が、受け取る側で元の引数に戻る（単語の登録の字に " や \ があっても）
+#[cfg(windows)]
+#[test]
+fn quoted_arguments_come_back_as_they_were() {
+    use windows::{core::HSTRING, Win32::UI::Shell::CommandLineToArgvW};
+    let args = ["", "学校", "a b", "\"", "C:\\x y\\", "\\\"", "a\\\\\"b"];
+    let line = std::iter::once("x.exe".to_string()).chain(args.iter().map(|a| quoted(a))).collect::<Vec<_>>().join(" ");
+    let mut n = 0;
+    let got: Vec<String> = unsafe {
+        let p = CommandLineToArgvW(&HSTRING::from(line), &mut n);
+        (1..n as usize).map(|i| (*p.add(i)).to_string().unwrap()).collect()
+    };
+    assert_eq!(got, args);
+}
+
+// 手で流す：Store 版のアプリ（Claude アプリ）のシェルから、窓の出ないプログラムを外で起こす。
+// `RITTOKU_OPEN`＝exe、`RITTOKU_OPEN_ARG`＝引数1つ。起きた側が %LOCALAPPDATA% に書いた物が写しへ入らないことは、起こした側で見る
+#[cfg(windows)]
+#[test]
+#[ignore = "Store 版のアプリの中から手で流す"]
+fn a_program_opens_outside_the_store_app() {
+    assert!(setsuna_core::shared_file::redirected(), "写しへ入る所で流していない");
+    assert!(shell_open(std::path::Path::new(&std::env::var("RITTOKU_OPEN").unwrap()), &quoted(&std::env::var("RITTOKU_OPEN_ARG").unwrap())));
+}

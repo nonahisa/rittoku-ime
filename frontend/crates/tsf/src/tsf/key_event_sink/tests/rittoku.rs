@@ -60,3 +60,13 @@ fn the_enter_sent_to_step_out_passes_once() {
     assert!(s.is_none());
     assert!(!own_enter_passes(&mut None, true, now));
 }
+
+#[test]
+fn right_after_stepping_out_the_pair_keys_go_to_the_app() {
+    use super::just_stepped;
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    assert!(!just_stepped(None, now));
+    assert!(just_stepped(Some(now), now + Duration::from_millis(50)));
+    assert!(!just_stepped(Some(now), now + Duration::from_millis(200)));
+}

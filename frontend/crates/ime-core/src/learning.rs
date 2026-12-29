@@ -217,7 +217,19 @@ impl Learning {
         if std::fs::rename(copy, &claimed).is_err() {
             return Ok(None);
         }
-        let other = Self::load(claimed.clone(), cfg);
+        // rittoku: 途中で失敗したら、名前を戻す（戻さないと、次から探されず、その写しの学習が二度と入らない。点検）。
+        // 足すのは「あちらの数−こちらの数」なので、やり直しても2回は足さない
+        self.absorb_claimed(copy, &claimed, &name, cfg).inspect_err(|_| {
+            if !copy.exists() {
+                let _ = std::fs::rename(&claimed, copy);
+            }
+        })
+    }
+
+    fn absorb_claimed(&mut self, copy: &Path, claimed: &Path, name: &str, cfg: &LearningCfg) -> std::io::Result<Option<usize>> {
+        // いま読めないのを、空の写しとみなさない
+        std::fs::read(claimed)?;
+        let other = Self::load(claimed.to_path_buf(), cfg);
         self.sync();
         let mut keys: Vec<(&(String, String, String), usize)> =
             other.by_key.iter().map(|(k, &i)| (k, i)).collect();
@@ -257,7 +269,7 @@ impl Learning {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        std::fs::rename(&claimed, copy.with_file_name(format!("{name}.merged-{secs}")))?;
+        std::fs::rename(claimed, copy.with_file_name(format!("{name}.merged-{secs}")))?;
         Ok(Some(n))
     }
 

@@ -52,6 +52,15 @@ pub(crate) unsafe fn vertical_at(context: &ITfContext, ec: u32, range: &ITfRange
 
 /// rittoku：`range` の画面の形から書く向き（`placement::direction_of_one`）。1字かカーソルの範囲を渡す。測った幅と高さを記録に書く
 pub(crate) unsafe fn shape_vertical(context: &ITfContext, ec: u32, range: &ITfRange) -> Option<bool> {
+    unsafe { shape_by(context, ec, range, crate::placement::direction_of_one) }
+}
+
+/// rittoku：並んだ2字の範囲の形から書く向き（`placement::direction_of_two`）
+pub(crate) unsafe fn pair_shape_vertical(context: &ITfContext, ec: u32, range: &ITfRange) -> Option<bool> {
+    unsafe { shape_by(context, ec, range, crate::placement::direction_of_two) }
+}
+
+unsafe fn shape_by(context: &ITfContext, ec: u32, range: &ITfRange, direction: fn(i32, i32) -> Option<bool>) -> Option<bool> {
     let mut rect = windows::Win32::Foundation::RECT::default();
     let mut clipped = windows::Win32::Foundation::BOOL::default();
     let got = unsafe { context.GetActiveView().and_then(|v| v.GetTextExt(ec, range, &mut rect, &mut clipped)) };
@@ -60,7 +69,7 @@ pub(crate) unsafe fn shape_vertical(context: &ITfContext, ec: u32, range: &ITfRa
         return None;
     }
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    let vertical = crate::placement::direction_of_one(w, h);
+    let vertical = direction(w, h);
     setsuna_core::diagnostics::log(format!("pair: shape w={w} h={h} vertical={vertical:?}"));
     vertical
 }
@@ -130,6 +139,74 @@ pub(crate) unsafe fn char_after(ec: u32, range: &ITfRange) -> Option<char> {
             .chars()
             .next()
     }
+}
+
+/// rittoku: 閉じカッコのキーを押した所の字（`brackets_at`）
+#[derive(Default)]
+pub(crate) struct Brackets {
+    /// 前の字（BRACKET_UNITS まで。行をまたぐ）
+    pub(crate) before: String,
+    /// 同じ行の、前と後ろの字（選んだ範囲があるとき・読めないときは None）
+    pub(crate) line: Option<(String, String)>,
+}
+/// 開きカッコを探すために、前へ読む長さ（UTF-16）。文脈（160）より長いカギの中でも、相手を見つけるため
+const BRACKET_UNITS: i32 = 1000;
+
+/// rittoku: `range` の前の字（BRACKET_UNITS まで。行をまたぐ）と、文書の頭まで読めたか。アプリが見せなければ None
+pub(crate) unsafe fn brackets_before(ec: u32, range: &ITfRange) -> Option<(String, bool)> {
+    unsafe {
+        let before = range.Clone().ok()?;
+        before.Collapse(ec, TF_ANCHOR_START).ok()?;
+        let mut moved = 0i32;
+        before.ShiftStart(ec, -BRACKET_UNITS, &mut moved, core::ptr::null()).ok()?;
+        let mut buf = vec![0u16; BRACKET_UNITS as usize + 8];
+        let mut n = 0u32;
+        before.GetText(ec, 0, &mut buf, &mut n).ok()?;
+        Some((String::from_utf16_lossy(&buf[..(n as usize).min(buf.len())]), moved > -BRACKET_UNITS))
+    }
+}
+
+/// rittoku: 閉じカッコのキーを押した所（変換中ならその始まり、でなければカーソル）の前と後ろの字。アプリが見せなければ None
+pub(crate) fn brackets_at(context: &ITfContext, client_id: u32, composition: Option<ITfComposition>) -> Option<Brackets> {
+    #[implement(ITfEditSession)]
+    struct Read {
+        context: ITfContext,
+        composition: Option<ITfComposition>,
+        result: Rc<RefCell<Option<Brackets>>>,
+    }
+    impl ITfEditSession_Impl for Read_Impl {
+        fn DoEditSession(&self, ec: u32) -> Result<()> {
+            crate::guard::catch("brackets", Err(E_FAIL.into()), || unsafe {
+                let range = match &self.composition {
+                    Some(c) => c.GetRange()?,
+                    None => {
+                        let mut sel = [TF_SELECTION::default()];
+                        let mut fetched = 0u32;
+                        self.context.GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel, &mut fetched)?;
+                        let Some(range) = core::mem::ManuallyDrop::take(&mut sel[0].range) else {
+                            return Ok(());
+                        };
+                        range
+                    }
+                };
+                let Some((before, whole)) = brackets_before(ec, &range) else { return Ok(()) };
+                let line = if range.IsEmpty(ec)?.as_bool() {
+                    setsuna_core::brackets::line_of(&before, whole).map(String::from).zip(line_after(ec, &range))
+                } else {
+                    None
+                };
+                *self.result.borrow_mut() = Some(Brackets { before, line });
+                Ok(())
+            })
+        }
+    }
+    let result = Rc::new(RefCell::new(None));
+    let session: ITfEditSession = Read { context: context.clone(), composition, result: result.clone() }.into();
+    let hr = unsafe { context.RequestEditSession(client_id, &session, TF_ES_SYNC | TF_ES_READ) };
+    if !hr.is_ok_and(|hr| hr.is_ok()) {
+        return None;
+    }
+    result.take()
 }
 
 /// オリジナルIME：変換していないときの、カーソルのすぐ前と後ろの字（選んだ範囲があるとき・読めないときは None）

@@ -109,10 +109,11 @@ pub fn hidden_path() -> PathBuf {
     paths::roaming_dir().join("hidden.jsonl")
 }
 /// いま隠している（読み, 字）
-fn hidden_pairs() -> Vec<(String, String)> {
+fn hidden_pairs() -> Result<Vec<(String, String)>, String> {
     let mut v: Vec<(String, String)> = vec![];
-    for l in fs::read_to_string(hidden_path()).unwrap_or_default().lines() {
-        let Ok(x) = serde_json::from_str::<Value>(l) else { continue };
+    let b = data::read_bytes(&hidden_path()).map_err(|e| format!("隠した候補を読めない：{e}"))?.unwrap_or_default();
+    for l in b.split(|c| *c == b'\n') {
+        let Ok(x) = serde_json::from_slice::<Value>(l) else { continue };
         let (Some(r), Some(s)) = (x["reading"].as_str(), x["surface"].as_str()) else { continue };
         let p = (r.to_string(), s.to_string());
         if x["show"] == true {
@@ -121,7 +122,7 @@ fn hidden_pairs() -> Vec<(String, String)> {
             v.push(p);
         }
     }
-    v
+    Ok(v)
 }
 
 fn is_hira(s: &str) -> bool {
@@ -186,7 +187,7 @@ fn clean_map(v: Value) -> Value {
 fn learn_works() -> Vec<String> {
     json_names(&paths::learn_dir())
         .into_iter()
-        .filter(|n| !matches!(n.as_str(), "もしかして_断り" | "作品の番号" | "殻の取り込み" | "文章から覚えた"))
+        .filter(|n| !data::NOT_LEARNED.contains(&n.as_str()))
         .collect()
 }
 
@@ -506,7 +507,7 @@ fn list(args: &Value) -> Result<Value, String> {
         }
         "hidden" | "userdict" => {
             if kind == "hidden" {
-                for (r, s) in hidden_pairs() {
+                for (r, s) in hidden_pairs()? {
                     if matches_q(q, &s, &r) {
                         items.push(json!({"text": s, "reading": r, "from": "隠した候補"}));
                     }
@@ -731,6 +732,19 @@ fn write_proposals(v: &[Value]) -> Result<(), String> {
     write_atomic(&proposals_path(), &serde_json::to_string_pretty(&Value::Array(v.to_vec())).map_err(|e| e.to_string())?)
 }
 
+/// 案のファイルを「読んで、替えて、全部を書く」あいだ持つロック（AI の側と設定のアプリが重なっても、片方の案が消えないように）
+fn proposals_lock() -> data::WriteLock {
+    data::lock_in(proposals_path().parent().unwrap_or(Path::new(".")))
+}
+/// 1つの案だけを替えて書く。書く直前に読み直すので、そのあいだに置かれた案（AI の側）は消えない（点検）
+fn save_proposal(p: &Value) -> Result<(), String> {
+    let _lock = proposals_lock();
+    let mut all = read_proposals()?;
+    let i = all.iter().position(|q| q["id"] == p["id"]).ok_or("案が無くなっている")?;
+    all[i] = p.clone();
+    write_proposals(&all)
+}
+
 /// dict_propose：案を置くだけ（辞書は変えない）
 fn propose(args: &Value, client: &str) -> Result<Value, String> {
     let reason = args["reason"].as_str().unwrap_or("").trim().to_string();
@@ -739,6 +753,7 @@ fn propose(args: &Value, client: &str) -> Result<Value, String> {
         return Err("1つの案の変更は50まで".into());
     }
     let checked: Vec<Value> = changes.iter().map(check_change).collect::<Result<_, _>>()?;
+    let _lock = proposals_lock();
     let mut all = read_proposals()?;
     let now = chrono::Local::now();
     let id = format!("p{}-{}", now.format("%Y%m%d%H%M%S"), all.len() + 1);
@@ -829,7 +844,7 @@ fn set_word(work: &str, text: &str, reading: &str, want: bool) -> Result<bool, S
 /// 隠した候補に足す・戻す（殻と同じく、1行足す）。戻り：変えたか
 fn set_hidden(text: &str, reading: &str, want: bool) -> Result<bool, String> {
     use std::io::Write;
-    let has = hidden_pairs().iter().any(|(r, s)| r == reading && s == text);
+    let has = hidden_pairs()?.iter().any(|(r, s)| r == reading && s == text);
     if has == want {
         return Ok(false);
     }
@@ -948,7 +963,11 @@ pub fn apply(id: &str) -> Result<Value, String> {
     all[i]["applied_at"] = json!(chrono::Local::now().to_rfc3339());
     all[i]["backup"] = json!(dir.file_name().map(|f| f.to_string_lossy().to_string()));
     all[i]["effects"] = json!(effects);
-    write_proposals(&all)?;
+    // 当てたことを書けないと、辞書は変わったのに取り消せない。書けなければ、変えた分を逆にして戻す（点検）
+    if let Err(e) = save_proposal(&all[i]) {
+        let back = undo(&effects).map(|n| format!("変えた {n} 件を戻しました")).unwrap_or_else(|e2| format!("戻すのにも失敗：{e2}。バックアップ {} を見てください", dir.display()));
+        return Err(format!("当てたことを記録できませんでした：{e}（{back}）"));
+    }
     Ok(json!({"applied": changes.len(), "changed": effects.len(), "backup": dir.display().to_string()}))
 }
 
@@ -983,7 +1002,7 @@ pub fn reject(id: &str) -> Result<Value, String> {
         return Err(format!("この案は「{}」", all[i]["status"].as_str().unwrap_or("")));
     }
     all[i]["status"] = json!("断った");
-    write_proposals(&all)?;
+    save_proposal(&all[i])?;
     Ok(json!({"rejected": id}))
 }
 
@@ -1008,7 +1027,7 @@ pub fn restore(name: &str) -> Result<Value, String> {
     let n = undo(&effects)?;
     all[i]["status"] = json!("取り消した");
     all[i]["undone_at"] = json!(chrono::Local::now().to_rfc3339());
-    write_proposals(&all)?;
+    save_proposal(&all[i])?;
     Ok(json!({"restored": name, "changed": n, "backup": before.display().to_string()}))
 }
 
