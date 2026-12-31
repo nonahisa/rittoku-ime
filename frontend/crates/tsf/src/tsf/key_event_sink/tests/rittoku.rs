@@ -70,3 +70,46 @@ fn right_after_stepping_out_the_pair_keys_go_to_the_app() {
     assert!(just_stepped(Some(now), now + Duration::from_millis(50)));
     assert!(!just_stepped(Some(now), now + Duration::from_millis(200)));
 }
+
+/// 本物の TSF の文脈（窓も文字の置き場も無い）。入力方式は起こさない指定で、スレッドを有効にする
+fn bare_context() -> (ITfDocumentMgr, ITfContext, u32) {
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let tm: ITfThreadMgr = CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER).unwrap();
+        let mut client = 0;
+        tm.cast::<ITfThreadMgrEx>().unwrap().ActivateEx(&mut client, TF_TMAE_NOACTIVATETIP).unwrap();
+        let mut context = None;
+        let mut cookie = 0;
+        let document = tm.CreateDocumentMgr().unwrap();
+        document.CreateContext(client, 0, None, &mut context, &mut cookie).unwrap();
+        let context = context.unwrap();
+        document.Push(&context).unwrap();
+        (document, context, client)
+    }
+}
+
+/// Chrome・Edge のパスワード欄は IS_PASSWORD でなく IS_PRIVATE で来て、止める印は文脈の「キー入力なし」に付く。
+/// シークレットウィンドウのふつうの欄は IS_PRIVATE だけなので、日本語を打てるまま
+#[test]
+fn a_chromium_password_field_takes_no_ime_input() {
+    let (_document, context, client) = bare_context();
+    let incognito = field_in(&context, &[IS_PRIVATE]);
+    assert!(incognito.private && !incognito.secret && !incognito.starts_off, "シークレットウィンドウのふつうの欄");
+    assert_eq!(field_in(&context, &[IS_DEFAULT]), Field::default());
+    let compartments: ITfCompartmentMgr = context.cast().unwrap();
+    for guid in [GUID_COMPARTMENT_KEYBOARD_DISABLED, GUID_COMPARTMENT_EMPTYCONTEXT] {
+        let mark = unsafe { compartments.GetCompartment(&guid) }.unwrap();
+        crate::tsf::mode::write_open(&mark, client, true).unwrap();
+        let password = field_in(&context, &[IS_PRIVATE]);
+        assert!(password.secret && password.starts_off && password.private, "パスワード欄");
+        // 入力欄の無い所（ページの余白）：キーは通すが、あ／A の表示は替えない
+        let page = field_in(&context, &[]);
+        assert!(page.secret && page.private && !page.starts_off, "入力欄の無い所");
+        assert!(field_at_caret(&context, client).secret, "字の置き場を読めなくても、印だけで分かる");
+        assert!(text_before_caret(&context, client).1.secret);
+        assert!(pair_key_at(&context, client, true).is_none());
+        crate::tsf::mode::write_open(&mark, client, false).unwrap();
+        assert_eq!(field_in(&context, &[IS_DEFAULT]), Field::default(), "印が外れたら、ふつうの欄");
+    }
+}

@@ -4,8 +4,39 @@ use super::*;
 
 /// オリジナルIME：変換していないときの Backspace（enter = false）・Enter を、括弧の対のために受けるか
 pub(crate) fn pair_key_at(context: &ITfContext, client_id: u32, enter: bool) -> Option<crate::pairs::PairKey> {
+    // パスワード欄などでは、前後の字も読まない
+    if takes_no_text(context) {
+        return None;
+    }
     let (before, after) = crate::tsf::edit_session::chars_around_caret(context, client_id)?;
     crate::pairs::pair_key(enter, before, after)
+}
+
+/// アプリがこの文脈に「キー入力なし」か「空の文脈」の印を付けているか。Chromium（Chrome・Edge・Electron）は、パスワード欄と、
+/// 入力欄の無い所（ページの余白）に両方を付ける（ui/base/ime/win/tsf_bridge.cc の InitializeDisabledContext）
+fn keyboard_disabled(context: &ITfContext) -> bool {
+    context.cast::<ITfCompartmentMgr>().is_ok_and(|marks| {
+        [GUID_COMPARTMENT_KEYBOARD_DISABLED, GUID_COMPARTMENT_EMPTYCONTEXT].iter().any(|guid| {
+            unsafe { marks.GetCompartment(guid) }.is_ok_and(|c| crate::tsf::mode::read_open(&c) == Some(true))
+        })
+    })
+}
+
+/// この文脈は字を受けないか（読むだけの欄も）。元の setsuna-ime 0.4.1（b5583df）の見分け。TSF はキーを止めないので、IME の側で通す
+pub(crate) fn takes_no_text(context: &ITfContext) -> bool {
+    let read_only = unsafe { context.GetStatus() }.is_ok_and(|s| s.dwDynamicFlags & TF_SD_READONLY != 0);
+    read_only || keyboard_disabled(context)
+}
+
+/// 欄の種類（`field_of`）に、文脈の印を足す。Chromium のパスワード欄は IS_PASSWORD でなく IS_PRIVATE で来るので、
+/// 印があれば変換しない。IS_PRIVATE だけでは止めない（シークレットウィンドウのふつうの欄も IS_PRIVATE）。
+/// 表示を A で始めるのはパスワード欄だけ：入力欄の無い所は IS_PRIVATE が付かず、余白を押すたびに あ／A が替わらないようにする
+pub(crate) fn field_in(context: &ITfContext, scopes: &[InputScope]) -> Field {
+    let field = field_of(scopes);
+    if !takes_no_text(context) {
+        return field;
+    }
+    Field { private: true, secret: true, starts_off: field.starts_off || (field.private && keyboard_disabled(context)) }
 }
 
 /// The tsf.log lines for the candidate windows among `actions`: in the

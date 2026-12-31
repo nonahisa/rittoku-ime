@@ -90,7 +90,7 @@ pub(crate) fn range_text(
                 if range.IsEmpty(ec)?.as_bool() {
                     return Ok(());
                 }
-                let field = field_of(&input_scopes(&self.context, ec, &range));
+                let field = field_in(&self.context, &input_scopes(&self.context, ec, &range));
                 if field.secret {
                     return Ok(());
                 }

@@ -1320,7 +1320,7 @@ pub(crate) struct Field {
 
 /// rittoku: この範囲の欄の種類
 pub(crate) unsafe fn field_at(context: &ITfContext, ec: u32, range: &ITfRange) -> Field {
-    field_of(&unsafe { input_scopes(context, ec, range) })
+    field_in(context, &unsafe { input_scopes(context, ec, range) })
 }
 
 fn field_of(scopes: &[InputScope]) -> Field {
@@ -1353,6 +1353,10 @@ fn field_of(scopes: &[InputScope]) -> Field {
 /// The field at the caret (`field_of` its input scopes): read in a
 /// synchronous session, `Field::default()` when it cannot be.
 fn field_at_caret(context: &ITfContext, client_id: u32) -> Field {
+    // rittoku: 字の置き場を読めない文脈でも、印だけで分かる
+    if takes_no_text(context) {
+        return field_in(context, &[]);
+    }
     let field = Rc::new(Cell::new(None));
     let session: ITfEditSession = ReadField {
         context: context.clone(),
@@ -1411,7 +1415,7 @@ impl ITfEditSession_Impl for ReadField_Impl {
             let Some(range) = selection(&self.context, ec)? else {
                 return Ok(());
             };
-            let field = field_of(&input_scopes(&self.context, ec, &range));
+            let field = field_in(&self.context, &input_scopes(&self.context, ec, &range));
             self.field.set(Some(field));
             if let Some(hwnd) = self.post_to {
                 let _ = PostMessageW(
@@ -1432,6 +1436,10 @@ impl ITfEditSession_Impl for ReadField_Impl {
 /// and what the field is (`field_of`), also when its text cannot be read
 /// (a password field may refuse it: it is no less a password field).
 fn text_before_caret(context: &ITfContext, client_id: u32) -> (Option<String>, Field) {
+    // rittoku: 字を受けない文脈（Chromium のパスワード欄など）の字は読まない
+    if takes_no_text(context) {
+        return (None, field_in(context, &[]));
+    }
     struct ReadBefore {
         context: ITfContext,
         result: Rc<RefCell<Option<String>>>,
@@ -1445,7 +1453,7 @@ fn text_before_caret(context: &ITfContext, client_id: u32) -> (Option<String>, F
                 let Some(range) = selection(&self.0.context, ec)? else {
                     return Ok(());
                 };
-                let field = field_of(&input_scopes(&self.0.context, ec, &range));
+                let field = field_in(&self.0.context, &input_scopes(&self.0.context, ec, &range));
                 self.0.field.set(field);
                 if field.secret || field.private || field.starts_off {
                     return Ok(());
