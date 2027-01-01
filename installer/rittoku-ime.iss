@@ -206,11 +206,34 @@ begin
   Result := (PageID = DefaultPage.ID) and not AskDefault;
 end;
 
+// 「アプリと機能」のバージョンを、いま入っている部品のものに直す（Inno Setup は、部品を入れ替える前に新しい番号を書いている）。
+// 部品が無い（初めて入れるのに失敗した）ときは、合わせる番号が無いので触れない
+procedure ShowInstalledVersion;
+var
+  Raw: AnsiString;
+  Ver, Key: String;
+  I: Integer;
+begin
+  if not LoadStringFromFile(MachineDir('') + '\版.txt', Raw) then Exit;
+  Ver := '';
+  // 数字・点・- と英字だけを取る（頭の BOM と終わりの改行を落とす）
+  for I := 1 to Length(Raw) do
+    if ((Raw[I] >= '0') and (Raw[I] <= '9')) or (Raw[I] = '.') or (Raw[I] = '-') or ((Raw[I] >= 'a') and (Raw[I] <= 'z')) then
+      Ver := Ver + Raw[I];
+  if (Ver = '') or (Ver = '{#RVer}') then Exit;
+  Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{6B0B3C52-7F2E-4C21-9C2E-5E3D7A1F0B61}_is1';
+  if IsTrial then
+    TrialNote('「アプリと機能」のバージョン：' + Ver + '（試しなので書かない）')
+  else if RegValueExists(HKLM64, Key, 'DisplayVersion') then
+    RegWriteStringValue(HKLM64, Key, 'DisplayVersion', Ver);
+end;
+
 // できなかったことを伝え、終わりの画面と終わりの値にも残す。
 // 窓は SuppressibleMsgBox で出す（MsgBox は /SUPPRESSMSGBOXES を付けても出て、押すまで止まる）
 procedure Fail(const Text: String);
 begin
   Failure := Text;
+  ShowInstalledVersion;
   SuppressibleMsgBox(Text, mbError, MB_OK, IDOK);
 end;
 

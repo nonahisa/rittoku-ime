@@ -71,7 +71,7 @@ pub struct Core {
     /// 最後に見た「作品・アプリの学習を消去」の印（`record::cleared_stamp`。まだ一度も読めていなければ None）
     cleared_seen: Option<u64>,
     /// まだ学習のファイルへ書けていない確定（読み, 字, 作品）。次の確定のときに書く
-    unsaved: Vec<(String, String, String)>,
+    unsaved: Vec<(String, String, String, Change)>,
     homo: Vec<Vec<(String, String)>>,
     kata_en: HashMap<String, Vec<String>>,
     /// zenz で並べ替える候補の数（試しの画面との比べは10、IME の殻からは5）
@@ -80,6 +80,9 @@ pub struct Core {
     last_req: Option<(String, Instant)>,
     /// 殻の learning.jsonl を前に見たときの大きさ（変わったら取り込む）
     shell_seen: u64,
+    /// もう1つのエンジンがロックを持っているのを、見始めた時刻と最後に見た時刻／最後に書き直しを試した時刻
+    other_writes: Option<(Instant, Instant)>,
+    unsaved_tried: Option<Instant>,
     /// ほかの機械の記録（受け渡しで足したもの）の大きさ。変わったら学習を読み直す
     foreign_seen: u64,
     /// 文脈をくれないアプリのための、直前に確定した字（`heard`）
@@ -110,6 +113,10 @@ pub struct Core {
     typo_seen: HashMap<String, Option<String>>,
     /// 前の答え（並べ直しの頼みで、同じ読みを zenz でもう一度並べずに返す）
     last_ans: Option<LastAns>,
+    /// 読みを推した用語（作品ごと。D0246）
+    guessed: HashMap<String, Guessed>,
+    /// 作品の本文（別のスレッドが読む）
+    bodies: HashMap<std::path::PathBuf, Body>,
     /// 直前の頼みで、前の答えをそのまま返したか（記録に書く）
     pub reused: bool,
 }
@@ -223,6 +230,18 @@ const RECENT_CHARS: usize = 40;
 const RECENT_SECS: u64 = 60;
 /// 書けずに待たせておく確定の数の上限
 const UNSAVED_MAX: usize = 200;
+/// 学習への1件の直し
+#[derive(Clone, Copy)]
+enum Change {
+    /// 忘れる（Ctrl+Delete・設定の一覧の［削除］）。true：この読みと書き方だけ（一覧から）
+    Forget(bool),
+    /// 1回選んだ（2回目から数える。D0233）
+    Pick,
+    /// 続けて確定した語をつないだ物を1回（「雲」「歩」→「雲歩」。丸ごと1語として数える。D0246）
+    Joined,
+    /// この回数を足す。true：丸ごと1語として（つないで覚えた語を戻すとき）
+    Add(u32, bool),
+}
 /// 判断2：核の答えに無い1番目の候補（作品辞書の語など）に、核のいちばん良い点より足す点（フロントエンドの下線の幅 3.0 を越える）
 const UNSEEN_TOP_LEAD: f32 = 4.0;
 /// 「もしかして」を出すか（元の読みの1位の点 `s0`、直した読みの1位の点 `s1`）。どちらかに合うとき（測って決めた）：
@@ -466,9 +485,20 @@ fn any_in(reading: &str, t: &Terms) -> bool {
     t.iter().any(|(_, r)| reading.contains(r.as_str()))
 }
 
+/// 待たせてある選びを、終わる前に書き切る（強制の終わりでは動かない）
+impl Drop for Core {
+    fn drop(&mut self) {
+        if !self.unsaved.is_empty() {
+            let _lock = data::write_lock();
+            self.see_cleared();
+            let _ = self.write_unsaved();
+        }
+    }
+}
+
 impl Core {
     pub fn new(base: Base, zenz: Option<Zenz>) -> Self {
-        Self { base, zenz, shown_corrected: None, terms: HashMap::new(), speech: HashMap::new(), learns: HashMap::new(), cleared_seen: None, unsaved: vec![], homo: data::homophones(), kata_en: data::kata_en(), zenz_top: 10, last_req: None, shell_seen: 0, foreign_seen: 0, recent: Recent::default(), zenz_used: false, ctx_from: "", ctx_len: 0, picker: Default::default(), srcs: HashMap::new(), pick_why: "", last_work: String::new(), pick_vertical: None, last_pinned: vec![], last_scores: None, typo_shown: None, head_empty: true, typo_seen: HashMap::new(), last_ans: None, reused: false }
+        Self { base, zenz, shown_corrected: None, terms: HashMap::new(), speech: HashMap::new(), learns: HashMap::new(), cleared_seen: None, unsaved: vec![], other_writes: None, unsaved_tried: None, homo: data::homophones(), kata_en: data::kata_en(), zenz_top: 10, last_req: None, shell_seen: 0, foreign_seen: 0, recent: Recent::default(), zenz_used: false, ctx_from: "", ctx_len: 0, picker: Default::default(), srcs: HashMap::new(), pick_why: "", last_work: String::new(), pick_vertical: None, last_pinned: vec![], last_scores: None, typo_shown: None, head_empty: true, typo_seen: HashMap::new(), last_ans: None, guessed: HashMap::new(), bodies: HashMap::new(), reused: false }
     }
     /// 作品の手がかり（統合の作品辞書・フォルダー）を、IME の頼みと同じように持たせる（辞書チューニングの③④が本文を変換するとき）
     pub fn set_src(&mut self, key: &str, w: crate::pick::WorkRef) {
@@ -516,6 +546,136 @@ impl Core {
         self.terms.retain(|k, _| !k.starts_with(&pre));
         self.terms.insert(ck, t.clone());
         t
+    }
+    /// 読みの無い用語の、推した読み（表記, 読み, 本文に出る回数）。設定資料には書かない。
+    /// 1回の頼みで使うのは数ミリ秒まで（語が数百あるので、残りは次の頼みで続ける）。推した読みは、辞書が替わっても持ち越す
+    fn guessed_terms(&mut self, work: &str) -> Vec<(String, String, u64)> {
+        let Some(w) = self.srcs.get(work).cloned() else { return vec![] };
+        let Some(p) = w.dict.as_ref() else { return vec![] };
+        if self.guessed.get(work).is_none_or(|g| g.hash != w.hash) {
+            let known = self.work_terms(work);
+            // いま読めなければ、前の辞書の分をそのまま使い、次の頼みでもう一度読む
+            if let Some((names, people)) = data::dict_noreading(p) {
+                let old = self.guessed.remove(work).unwrap_or_default();
+                let mut g = Guessed { hash: w.hash.clone(), people, ..Default::default() };
+                for (name, n) in names {
+                    if known.iter().any(|(k, _)| *k == name) {
+                        continue;
+                    }
+                    let was = old.done.iter().find(|d| d.0 == name);
+                    if let Some(d) = was {
+                        g.done.push((name.clone(), d.1.clone(), n));
+                    }
+                    // 人物の行が替わったら推し直す（済むまでは前の読みを使う）
+                    if was.is_none() || old.people != g.people || old.todo.iter().any(|t| t.0 == name) {
+                        g.todo.push((name, n));
+                    }
+                }
+                // 本文に多く出る語から
+                g.todo.sort_by_key(|(_, n)| *n);
+                self.guessed.insert(work.to_string(), g);
+            }
+        }
+        let t0 = Instant::now();
+        let base = &self.base;
+        let Some(g) = self.guessed.get_mut(work) else { return vec![] };
+        while let Some((name, n)) = g.todo.pop() {
+            let r = guess_term(&name, &g.people, &|t| base.analyze(t));
+            match g.done.iter_mut().find(|d| d.0 == name) {
+                Some(d) => d.1 = r,
+                None => g.done.push((name, r, n)),
+            }
+            if t0.elapsed().as_millis() >= 5 {
+                break;
+            }
+        }
+        g.done.iter().filter(|(_, r, _)| !r.is_empty()).cloned().collect()
+    }
+    /// 作品の本文に `word` が出る回数。まだ読めていないときは None。1時間ごとに読み直す（読み終わるまでは前の物で数える）
+    fn count_in_body(&mut self, work: &str, word: &str) -> Option<u64> {
+        let dir = self.srcs.get(work)?.dir.clone()?;
+        let b = self.bodies.entry(dir.clone()).or_default();
+        if b.at.is_none_or(|t| t.elapsed().as_secs() > 3600) {
+            let cell = std::sync::Arc::new(std::sync::OnceLock::new());
+            b.next = Some(cell.clone());
+            b.at = Some(Instant::now());
+            std::thread::spawn(move || {
+                let _ = cell.set(data::body_text(&dir));
+            });
+        }
+        if b.next.as_ref().is_some_and(|n| n.get().is_some()) {
+            b.text = b.next.take();
+            b.counts.clear();
+        }
+        let text = b.text.as_ref()?.get()?;
+        Some(*b.counts.entry(word.to_string()).or_insert_with(|| data::count_word(text, word)))
+    }
+    /// 推した用語を並びに当てる。本文に3回以上出る語は1番目に、ほかは2番目に。
+    /// 作者が選んだ・登録した・設定資料に読みのある語は替えない。同じ読みの別の漢字の語が本文にもよく出る（用語の5分の1以上）ときも2番目まで
+    fn apply_guessed(&mut self, q: &ConvertReq, order: &mut Vec<String>, src: &mut HashMap<String, String>, known: &Terms) {
+        const STRONG: u64 = 3;
+        const RIVAL: u64 = 5;
+        if q.work.is_empty() || order.is_empty() {
+            return;
+        }
+        let all = self.guessed_terms(&q.work);
+        let near: Vec<(String, String, u64)> = all.into_iter().filter(|(_, r, _)| q.reading.contains(r.as_str())).collect();
+        if near.is_empty() {
+            return;
+        }
+        let (chosen, near) = {
+            let l = self.learner(&q.work);
+            // 作者が別の読みで打って覚えた・登録した語は、推しを捨てる
+            let near: Vec<_> = near.into_iter().filter(|(w, r, _)| l.reading_of(w).is_none_or(|k| k == *r) && !known.iter().any(|(k, kr)| k == w && kr != r)).collect();
+            let mut chosen = if q.learn { l.words_dict() } else { vec![] };
+            if q.learn {
+                chosen.extend(l.ruby_dict());
+            }
+            (chosen, near)
+        };
+        let words = self.base.analyze(&order[0]);
+        let (mut strong, mut weak): (Terms, Terms) = (vec![], vec![]);
+        for (w, r, n) in &near {
+            if *n >= STRONG { &mut strong } else { &mut weak }.push((w.clone(), r.clone()));
+        }
+        // 替える前の語が本文によく出るかは、先に数えておく（下の閉じた所からは self を触れない）
+        let mut rivals: HashMap<String, Option<u64>> = HashMap::new();
+        for i in 0..words.len() {
+            let (mut acc, mut surf) = (String::new(), String::new());
+            for w in &words[i..words.len().min(i + 6)] {
+                acc.push_str(&w.r);
+                surf.push_str(&w.s);
+                if !rivals.contains_key(&surf) && strong.iter().any(|(t, r)| *r == acc && *t != surf) {
+                    let n = self.count_in_body(&q.work, &surf);
+                    rivals.insert(surf.clone(), n);
+                }
+            }
+        }
+        let mut ok = |surf: &str, term: &str, mid: bool| {
+            let n = near.iter().find(|(w, _, _)| w == term).map_or(0, |x| x.2);
+            // 替える所に、作者が選んだ・示した語が入っていて、用語にはその語が無いなら替えない
+            let keeps = |w: &str| w == surf || clen(w) >= 2 && surf.contains(w) && !term.contains(w);
+            !mid && !chosen.iter().chain(known).any(|(w, _)| keeps(w)) && rivals.get(surf).copied().flatten().is_some_and(|c| c.saturating_mul(RIVAL) < n)
+        };
+        let top = crate::text::put_guessed(&words, &strong, &mut ok, &mut weak);
+        let base_words = match &top {
+            Some(v) => self.base.analyze(v),
+            None => words,
+        };
+        if let Some(v) = top {
+            order.retain(|c| *c != v);
+            order.insert(0, v.clone());
+            src.insert(v, GUESSED.into());
+        }
+        if let Some(v) = crate::text::put_guessed(&base_words, &weak, &mut |_, _, _| true, &mut vec![]) {
+            if !cut(order, 0, 2).contains(&v) {
+                order.retain(|c| *c != v);
+                // 2番目が作者の学習・作品辞書・よく使う語なら、その次
+                let at = if order.get(1).is_some_and(|c| src.get(c).is_some_and(|s| s != "核")) { 2 } else { 1 };
+                order.insert(at.min(order.len()), v.clone());
+                src.insert(v, GUESSED.into());
+            }
+        }
     }
     fn speech_terms(&mut self, work: &str) -> Terms {
         if work.starts_with("app-") {
@@ -768,6 +928,7 @@ impl Core {
                 src.insert(v, "学習".into());
             }
         }
+        self.apply_guessed(q, &mut order, &mut src, &terms);
         // 中点だけの読み（「・・・」など）は、三点リーダーを先に、打ったままを次に出し、Aster の崩れた形は出さない
         let dots = dot_leaders(reading);
         if !dots.is_empty() {
@@ -1223,6 +1384,7 @@ impl Core {
         }
         let st = data::state();
         // どの作品（またはアプリ）の辞書と学習で変換するか（計画 4.2）
+        self.picker.trial = ask.trial;
         let pick = self.picker.decide(app, title, &st.work, &st.work_at);
         self.pick_why = pick.why;
         self.pick_vertical = pick.vertical;
@@ -1239,19 +1401,24 @@ impl Core {
         }
         let work_key = pick.key.clone();
         self.last_work = work_key.clone();
+        self.retry_unsaved();
         // 殻で1位でない候補を選んだ記録が増えていたら、いまの作品の学習に足す（IME で確定したものを覚える）
         let len = data::shell_learning_len();
-        if len != self.shell_seen {
+        if let Some(choices) = (len != self.shell_seen).then(data::shell_choices).flatten() {
             self.shell_seen = len;
             let seen = self.cleared_seen;
-            for (r, c, k) in data::shell_choices() {
+            // ほかのエンジンが書いていて待ったら、残りは待たずに溜める（件数だけ待ちが重なるため）
+            let mut wait = true;
+            for data::ShellChoice { reading: r, text: c, key: k, forget, once, times, asked, joined, exact } in choices {
                 // 作品・アプリごとのファイルの行はその鍵へ、共通のファイルの行（前のフロントエンド）はいま打っている所へ
                 let key = k.as_deref().map(|k| self.key_of_file(k)).unwrap_or_else(|| work_key.clone());
-                if let Err(e) = self.commit_since(&r, &c, &key, seen) {
+                let change = if forget { Change::Forget(exact) } else if once && asked > 0 { Change::Joined } else if once { Change::Pick } else { Change::Add(times, joined) };
+                if let Err(e) = self.commit_since(&r, &c, &key, seen, change, wait) {
                     eprintln!("[novel-ime-core] 殻の選び直しを覚えられない：{e:#}");
                 }
+                wait = self.other_writes.is_none_or(|(_, last)| last.elapsed().as_millis() > 1000);
                 // 終わったばかりの変換で選び直したものなら、「もしかして」を断ったかの見立ても直す
-                if let Some((pr, top)) = self.recent.pending.as_mut() {
+                if let Some((pr, top)) = self.recent.pending.as_mut().filter(|_| !forget && asked == 0) {
                     if *pr == r {
                         *top = c.clone();
                     }
@@ -1302,7 +1469,8 @@ impl Core {
             context: ctx.clone(),
             work: work_key,
             genre: st.genre,
-            dialect: st.dialect,
+            // 設定の「関西弁の候補」は、作品を替えても・どのアプリでも効く（state.json の方言は set-work で空に戻る）
+            dialect: if ask.kansai { KANSAI.to_string() } else { st.dialect },
             dialogue: in_dialogue(&ctx),
             // 確かめ直しの頼みは、いま見えている並べ方と同じに答える（窓の1番目を変えない）。answer_plan
             zenz: use_zenz,
@@ -1342,6 +1510,19 @@ impl Core {
         vec![]
     }
 
+    /// いまの作品・アプリで、この読みに覚えている書き方（候補の窓の「学」の印。D0221）
+    /// 分けて打って覚えた語が入っている1番目 `top` も（フロントエンドは、つないだ語を自分では持たない）
+    pub fn learned_of(&self, reading: &str, top: Option<&str>) -> Vec<String> {
+        let Some(l) = self.learns.get(&self.last_work) else { return vec![] };
+        let mut out = l.texts_of(reading);
+        if let Some(t) = top.filter(|t| !out.iter().any(|o| o == t)) {
+            if !l.joined_in(reading, t, &self.base.analyze(t)).is_empty() {
+                out.push(t.to_string());
+            }
+        }
+        out
+    }
+
     /// 確定を覚える
     /// フロントエンドの学習のファイルの名前（`data::safe_name` の形）から、エンジンの学習の鍵へ
     fn key_of_file(&self, stem: &str) -> String {
@@ -1349,32 +1530,87 @@ impl Core {
             String::new()
         } else if stem == data::safe_name(&self.last_work) {
             self.last_work.clone()
+        } else if let Some(uid) = data::uid_aliases().into_iter().find(|(name, _)| data::safe_name(name) == stem).map(|(_, uid)| uid) {
+            // 名前から番号へ移した作品：名前のほうのファイルは、もう使わない
+            uid
+        } else if let Some(k) = self.learns.keys().find(|k| data::safe_name(k) == stem) {
+            k.clone()
         } else {
             stem.to_string()
         }
     }
 
     pub fn commit(&mut self, reading: &str, text: &str, work: &str) -> Result<()> {
-        self.commit_since(reading, text, work, None)
+        self.commit_since(reading, text, work, None, Change::Add(1, false), true)
     }
     /// `seen`：この選びを読んだときの、学習を消した印。そのあとで消されていたら、消す前の選びなので足さない
-    fn commit_since(&mut self, reading: &str, text: &str, work: &str, seen: Option<u64>) -> Result<()> {
+    fn commit_since(&mut self, reading: &str, text: &str, work: &str, seen: Option<u64>, change: Change, wait: bool) -> Result<()> {
         // 消されたかは、ロックを取ってから見る（待っているあいだに消されることがある）
-        let _lock = data::write_lock();
+        let lock = if wait { data::write_lock() } else { data::write_lock_now() };
         self.see_cleared();
         if seen.is_some() && seen != self.cleared_seen {
             return Ok(());
         }
         // 学習のファイルがいま読めない・書けないときは、足さずに待たせて、次の確定のときに一緒に書く（空から書き直さない）
-        self.unsaved.push((reading.to_string(), text.to_string(), work.to_string()));
+        self.unsaved.push((reading.to_string(), text.to_string(), work.to_string(), change));
+        // もう1つのエンジンが書いている最中：ロックなしで書くと、向こうの1語を消すことがある。待たせておき、このあとの変換の頼みで書く。
+        // 相手が固まっていて30秒たっても空かなければ、前のとおりロックなしで書く
+        if lock.busy() && self.wait_for_the_other() && self.unsaved.len() < UNSAVED_MAX {
+            return Ok(());
+        }
+        self.write_unsaved()
+    }
+    /// ロックが空いていなかった：まだ待つか（続けて30秒ふさがっていたら false）。10秒より長く見ていなければ、続いていたとは言えないので数え直す
+    fn wait_for_the_other(&mut self) -> bool {
+        let now = Instant::now();
+        let since = self.other_writes.filter(|(_, last)| last.elapsed().as_secs() < 10).map_or(now, |(since, _)| since);
+        self.other_writes = Some((since, now));
+        since.elapsed().as_secs() < 30
+    }
+    /// 待たせてある選びがあれば書く（変換の頼みのたびに呼ばれる。1秒に1回まで、ロックは待たない）
+    pub fn retry_unsaved(&mut self) {
+        if self.unsaved.is_empty() || self.unsaved_tried.is_some_and(|t| t.elapsed().as_millis() < 1000) {
+            return;
+        }
+        self.unsaved_tried = Some(Instant::now());
+        let lock = data::write_lock_now();
+        if lock.busy() && self.wait_for_the_other() {
+            return;
+        }
+        self.see_cleared();
+        if let Err(e) = self.write_unsaved() {
+            eprintln!("[novel-ime-core] 待たせてある選びを、まだ書けない：{e:#}");
+        }
+    }
+    /// `unsaved` を全部書く。書けなかった分は残す。ロックは呼ぶ側が取る
+    fn write_unsaved(&mut self) -> Result<()> {
         let mut failed = None;
-        for (r, t, w) in std::mem::take(&mut self.unsaved) {
+        // 書けなかった作品は、この回はもう試さない（1件ごとに待つと、溜まった分だけ変換が止まる）
+        let mut skip = HashSet::new();
+        for (r, t, w, change) in std::mem::take(&mut self.unsaved) {
+            if skip.contains(&w) {
+                self.unsaved.push((r, t, w, change));
+                continue;
+            }
             let an = self.base.analyze(&t);
             // 試しの画面の核と IME の核が同じファイルに書くので、足す前に読み直す（片方の分を消さない）
             let done = Learn::load_to_write(&w).and_then(|mut l| {
                 // `see_cleared` で印が読めなかったあとに、消された印が読めた：待たせてあった消す前の分を書かない（次の確定で見分ける）
                 anyhow::ensure!(l.cleared == self.cleared_seen, "学習が消されたかを、まだ見分けていない");
-                l.add(&r, &t, &an).map(|_| l)
+                match change {
+                    Change::Forget(exact) => {
+                        l.forget(&r, &t, &an, exact)?;
+                        // 見るほうの数（ほかの機械の分を足したもの）は、読み直して作り直す
+                        return Learn::load_to_write(&w);
+                    }
+                    Change::Pick => l.pick(&r, &t, &an)?,
+                    Change::Joined => l.pick(&r, &t, &[Word { s: t.clone(), r: r.clone() }])?,
+                    Change::Add(n, joined) => {
+                        let one = [Word { s: t.clone(), r: r.clone() }];
+                        l.add(&r, &t, if joined { &one } else { &an }, n)?
+                    }
+                }
+                Ok(l)
             });
             match done {
                 Ok(l) => {
@@ -1382,11 +1618,15 @@ impl Core {
                 }
                 Err(e) => {
                     failed = Some(e);
+                    skip.insert(w.clone());
                     if self.unsaved.len() < UNSAVED_MAX {
-                        self.unsaved.push((r, t, w));
+                        self.unsaved.push((r, t, w, change));
                     }
                 }
             }
+        }
+        if self.unsaved.is_empty() {
+            self.other_writes = None;
         }
         failed.map_or(Ok(()), Err)
     }
@@ -1423,6 +1663,8 @@ impl Core {
     /// 選んだ字の中に辞書の語があるときは、その所だけ辞書の読みにして、残りを解析器で読む。何も当たらなければ None（今までの解析で）
     pub fn reconversion_reading(&mut self, text: &str, app: Option<&str>, title: Option<&str>) -> Option<String> {
         let st = data::state();
+        // 引くだけ：手で選んだ作品をアプリに結びつけるのは、次に打ったとき
+        self.picker.trial = true;
         let pick = self.picker.decide(app, title, &st.work, &st.work_at);
         if let Some(w) = &pick.work {
             self.srcs.insert(pick.key.clone(), w.clone());
@@ -1801,7 +2043,12 @@ pub struct Ask {
     pub trial: bool,
     /// 日付・時刻の候補は要らない（設定で切ってある）
     pub no_dates: bool,
+    /// 設定で「関西弁の候補」を入れてある（D0207）
+    pub kansai: bool,
 }
+
+/// 設定の「関西弁の候補」で使う方言の名前（データの `方言/関西弁.tsv`）
+pub const KANSAI: &str = "関西弁";
 
 /// 頼みに、zenz で並べるか・「もしかして」を試すかを決める。`typing`：打っている途中、`space`：前と同じ読み、
 /// `shown_zenz`：前の答え（いま見えている並べ方）が同じ読みで zenz を使っていたか
@@ -1878,6 +2125,53 @@ pub fn put_typo(mut cands: Vec<String>, mut pos: Vec<Vec<u32>>, fix: &str) -> (V
     (cands, pos)
 }
 
+/// 推した用語の出どころの名前（「核」でないので、位置の印が付く）
+const GUESSED: &str = "推した用語";
+/// 1つの作品の本文と、数えた語
+#[derive(Default)]
+struct Body {
+    text: Option<std::sync::Arc<std::sync::OnceLock<String>>>,
+    /// いま読んでいる物（読み終わったら `text` へ）
+    next: Option<std::sync::Arc<std::sync::OnceLock<String>>>,
+    at: Option<Instant>,
+    counts: HashMap<String, u64>,
+}
+/// 1つの作品の、読みを推した用語
+#[derive(Default)]
+struct Guessed {
+    hash: String,
+    people: Terms,
+    /// まだ推していない（表記, 回数）。後ろから取る
+    todo: Vec<(String, u64)>,
+    /// 推した（表記, 読み〔推せなければ空〕, 回数）
+    done: Vec<(String, String, u64)>,
+}
+/// 用語の読みを推す：人物の名前はその読み、「〜君・〜殿・〜派・〜家」は決まった読み、残りは解析器の読み。かなにならなければ空
+fn guess_term(name: &str, people: &Terms, analyze: &dyn Fn(&str) -> Vec<Word>) -> String {
+    let plain: String = name.chars().filter(|c| !matches!(c, '・' | '･' | ' ' | '\u{3000}' | '=' | '＝')).collect();
+    let mut stem = plain.as_str();
+    let mut tail = "";
+    if let Some(p) = plain.char_indices().next_back().map(|(i, _)| i).filter(|_| clen(&plain) >= 3) {
+        let before = plain[..p].chars().next_back().unwrap_or(' ');
+        // 大神殿・兄君のような、ひとまとまりの語は切らない
+        let person = !"兄姉父母爺婆嬢神宮館".contains(before);
+        let house = matches!(before, 'ァ'..='ヶ' | 'ー' | '爵' | '族') || people.iter().any(|(w, _)| *w == plain[..p]);
+        tail = match &plain[p..] {
+            "君" if person => "くん",
+            "殿" if person => "どの",
+            "派" if person => "は",
+            "家" if house => "け",
+            _ => "",
+        };
+        if !tail.is_empty() {
+            stem = &plain[..p];
+        }
+    }
+    let r = people.iter().find(|(w, _)| w == stem).map(|(_, r)| r.clone()).or_else(|| reading_with_terms(stem, people, analyze)).unwrap_or_else(|| analyze(stem).iter().map(|w| w.r.as_str()).collect());
+    let r = hira(&format!("{r}{tail}"));
+    if all_hira(&r) && clen(&r) >= 2 { r } else { String::new() }
+}
+
 /// `text` の中の辞書の語（2字以上・漢字かカタカナを含む・前後が同じ種類の字で続かない。長い語が先）を辞書の読みに、
 /// 残りを `analyze` の読みにしてつなぐ。辞書の語が1つも無ければ None
 fn reading_with_terms(text: &str, terms: &[(String, String)], analyze: &dyn Fn(&str) -> Vec<Word>) -> Option<String> {
@@ -1930,6 +2224,14 @@ fn reading_with_terms(text: &str, terms: &[(String, String)], analyze: &dyn Fn(&
 
 #[cfg(test)]
 mod tests {
+    /// 用語の読みを推す：人物の読み・決まった終わり方を先に、残りは解析器
+    #[test]
+    fn guesses_the_reading_of_a_term() {
+        let an = |t: &str| vec![crate::Word { s: t.to_string(), r: match t { "リーン" => "リーン", "大神殿" => "だいしんでん", "白" => "しろ", _ => "漢" }.to_string() }];
+        let people = vec![("月影".to_string(), "つきかげ".to_string())];
+        let g = |t: &str| super::guess_term(t, &people, &an);
+        assert_eq!([g("月影君"), g("月影家"), g("リーン家"), g("大神殿"), g("謎")], ["つきかげくん", "つきかげけ", "りーんけ", "だいしんでん", ""]);
+    }
     /// 再変換：選んだ字の中の辞書の語は辞書の読み、残りは解析器の読み
     #[test]
     fn reads_the_dictionary_words_inside_a_selection() {

@@ -552,8 +552,13 @@ impl Settings {
         // rittoku: 作品・アプリごとに分けた学習も消す
         let keyed = setsuna_core::learning::keyed_paths(&paths.0);
         for path in [paths.0, paths.1].into_iter().chain(keyed) {
+            // エンジンへの頼み（最近の学習の［削除］）は、まだ読まれていないかもしれないので残す
+            let requests = if Some(&path) == self.files.prediction.as_ref() { vec![] } else { Learning::at(path.clone(), &self.cfg.learning).requests() };
             match std::fs::remove_file(&path) {
-                Ok(()) => cleared = true,
+                Ok(()) => {
+                    cleared = true;
+                    setsuna_core::learning::put_back(&path, &requests).map_err(|e| format!("学習履歴の消去に失敗しました: {e}"))?;
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(format!("学習履歴の消去に失敗しました: {e}")),
             }

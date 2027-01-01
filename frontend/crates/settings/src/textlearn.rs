@@ -133,8 +133,20 @@ fn clear_chosen(exe: &Path) -> Value {
     r
 }
 
+/// 最近の学習の一覧。口の無い古いエンジン・保存先の分からないときは available: false（欄を出さない）
+fn learned_items(exe: &Path) -> Value {
+    match (run_json(exe, &["learned-list".into()], None), crate::learned::Places::real()) {
+        (Ok(v), Some(p)) if v["items"].is_array() => json!({"type": "learned_list", "available": true, "items": crate::learned::list(&p, &v["items"])}),
+        _ => json!({"type": "learned_list", "available": false}),
+    }
+}
+
 /// `text_load`・`text_forget` はその場で、`text_learn` は別のスレッドで答える（None を返し、終わったら proxy へ）
 pub fn handle(dirs: &[PathBuf], action: &str, message: &Value, proxy: &EventLoopProxy<UserEvent>) -> Option<Value> {
+    // エンジンが見つからなくても、消す・戻すには答える（答えないと、画面のボタンが押せないままになる）
+    if matches!(action, "text_learned_forget" | "text_learned_restore") {
+        return Some(crate::learned::answer(crate::learned::Places::real(), action, message));
+    }
     let Some(exe) = find_engine(dirs) else {
         return Some(json!({"type": "text", "available": false}));
     };
@@ -142,6 +154,17 @@ pub fn handle(dirs: &[PathBuf], action: &str, message: &Value, proxy: &EventLoop
     match action {
         "text_chosen_load" => Some(chosen(&exe)),
         "text_chosen_clear" => Some(clear_chosen(&exe)),
+        // 最近の学習（learned.rs）。一覧はエンジンを起こして読むので、別のスレッドで
+        "text_learned_load" => {
+            let proxy = proxy.clone();
+            let seq = message["seq"].clone();
+            std::thread::spawn(move || {
+                let mut r = learned_items(&exe);
+                r["seq"] = seq;
+                let _ = proxy.send_event(UserEvent::Reply(r));
+            });
+            None
+        }
         "text_learn" => {
             let items: Vec<(String, String)> = message["items"]
                 .as_array()

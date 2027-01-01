@@ -111,6 +111,7 @@ fn respond(core: &mut Core, line: &str) -> Value {
             return Ok(json!({"scores": m.scores(&z.reading, &z.context, &z.cands)?}));
         }
         if let Some(q) = req.convert {
+            core.retry_unsaved();
             return Ok(serde_json::to_value(core.convert(&q)?)?);
         }
         if let Some(q) = req.commit {
@@ -258,8 +259,8 @@ fn main() -> Result<()> {
             st.genre = args.get(3).cloned().unwrap_or_else(|| if same { st.genre.clone() } else { String::new() });
             st.dialect = args.get(4).cloned().unwrap_or_else(|| if same { st.dialect.clone() } else { String::new() });
             st.work = work;
-            // 作者の手で選んだ時刻。統合の知らせより新しい間は、どのアプリでもこの作品（計画 4.2）。空にしたときは時刻も消す
-            st.work_at = if st.work.is_empty() { String::new() } else { chrono::Local::now().to_rfc3339() };
+            // 作者の手で選んだ時刻。次に打ったアプリに結びつく（`pick.rs` の `manual_for`）。作品なしを選んだときも、そのアプリの覚えを消すために時刻を書く
+            st.work_at = chrono::Local::now().to_rfc3339();
             data::save_state(&st)?;
             println!("{}", json!({"work": st.work, "genre": st.genre, "dialect": st.dialect}));
         }
@@ -499,6 +500,8 @@ fn main() -> Result<()> {
                 println!("{}", json!({"cleared": true, "files": moved, "left": left, "choices": choices, "backup": to.map(|p| p.display().to_string())}));
             }
         }
+        // 覚えた変換の一覧（設定の「最近の学習」。D0221）。新しい順。消す・戻すは、設定のアプリがフロントエンドの学習のファイルへ1行足して頼む（`data::read_choices`）
+        Some("learned-list") => println!("{}", json!({"items": data::learned_list()?})),
         // フロントエンドの共通の学習を、エンジンの学習と突き合わせて作品・アプリごとへ振り分ける。
         //   split-learning [--dry]：--dry は数えるだけ。出すのは数だけ（字は出さない）。インストーラーが入れるときに1回呼ぶ
         Some("split-learning") => {

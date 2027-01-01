@@ -112,6 +112,26 @@ fn catch_up_once(old: &Path, new: &Path) {
     });
 }
 
+/// 前の回の「これから足す」の印（`adding`：古いファイルの `from` から `len` バイトを、新しいファイルの `at` へ）が残っているとき、
+/// `tail`（古いファイルの `from` から先）のうち、もう新しいファイルに入っているバイト数
+fn already_added(dst: &Path, adding: &serde_json::Value, from: u64, tail: &[u8]) -> usize {
+    let (Some(at), Some(len)) = (adding["at"].as_u64(), adding["len"].as_u64()) else { return 0 };
+    if adding["from"].as_u64() != Some(from) {
+        return 0;
+    }
+    let Ok(now) = std::fs::read(dst) else { return 0 };
+    let Some(rest) = now.get(at as usize..) else { return 0 };
+    let same = rest.iter().zip(tail).take_while(|(a, b)| a == b).count();
+    // 全部入っている（そのあとに、ほかの行が続いていてもよい）か、書いている途中で止まった
+    if same >= len as usize {
+        (len as usize).min(tail.len())
+    } else if same == rest.len() {
+        same
+    } else {
+        0
+    }
+}
+
 /// 写したあとに古い置き場の追記のファイルが伸びた分を、新しい置き場へ足す
 pub fn catch_up(old: &Path, new: &Path) -> std::io::Result<usize> {
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -157,8 +177,26 @@ pub fn catch_up(old: &Path, new: &Path) -> std::io::Result<usize> {
                 src.take(now - was).read_to_end(&mut tail)?;
                 // 書きかけの行は次に回す（最後の改行まで）
                 let Some(end) = tail.iter().rposition(|&b| b == b'\n').map(|i| i + 1) else { continue };
-                let mut dst = std::fs::OpenOptions::new().create(true).append(true).open(new.join(f))?;
-                dst.write_all(&tail[..end])?;
+                // 前の回が、足したあとで印を書けずに終わっていれば、もう入っている分は足さない
+                let skip = already_added(&new.join(f), &mark["adding"][*f], was, &tail[..end]);
+                // これから足す所を、先に印へ書く。書けない（空きが無いなど）なら、足さずに次に回す
+                if skip < end {
+                    // 残りだけを足すときは、前の回に足し始めた所からの長さにする（ほかの行が間に入っていれば、残りの分の所から）
+                    let len = std::fs::metadata(new.join(f)).map_or(0, |m| m.len());
+                    let start = mark["adding"][*f]["at"].as_u64().unwrap_or(0);
+                    mark["adding"][*f] = if skip > 0 && start + skip as u64 == len {
+                        serde_json::json!({"from": was, "at": start, "len": end})
+                    } else {
+                        serde_json::json!({"from": was + skip as u64, "at": len, "len": end - skip})
+                    };
+                    mark["sizes"][*f] = mark["adding"][*f]["from"].clone();
+                    crate::private_file::write(&mark_path, mark.to_string().as_bytes())?;
+                    let mut dst = std::fs::OpenOptions::new().create(true).append(true).open(new.join(f))?;
+                    dst.write_all(&tail[skip..end])?;
+                }
+                if let Some(a) = mark["adding"].as_object_mut() {
+                    a.remove(*f);
+                }
                 mark["sizes"][*f] = serde_json::Value::from(was + end as u64);
                 added += 1;
                 // 足すたびに書く：次のファイルで失敗したとき、ここをもう一度足さない
@@ -254,6 +292,79 @@ mod tests {
             assert!(catch_up(&old, &new).is_err());
         }
         assert_eq!(std::fs::read_to_string(new.join("learning.jsonl")).unwrap(), "{\"a\":1}\n{\"b\":2}\n");
+    }
+
+    /// 印を書けないあいだは足さない（足したのに印が無いと、次にもう一度足す）
+    #[cfg(windows)]
+    #[test]
+    fn nothing_is_added_while_the_mark_cannot_be_written() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = Tmp::new("nomark");
+        let old = t.0.join(OLD_DIR);
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("learning.jsonl"), "{\"a\":1}\n").unwrap();
+        let new = app_dir(&t.0);
+        std::fs::write(old.join("learning.jsonl"), "{\"a\":1}\n{\"b\":2}\n").unwrap();
+        // 読めるが、置き換えられない
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(old.join(MOVED_MARK)).unwrap();
+        for _ in 0..3 {
+            assert!(catch_up(&old, &new).is_err());
+        }
+        assert_eq!(std::fs::read_to_string(new.join("learning.jsonl")).unwrap(), "{\"a\":1}\n");
+        drop(held);
+        assert_eq!(catch_up(&old, &new).unwrap(), 1);
+        assert_eq!(catch_up(&old, &new).unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(new.join("learning.jsonl")).unwrap(), "{\"a\":1}\n{\"b\":2}\n");
+    }
+
+    /// 足したあとで落ちて印が古いまま：もう入っている分は足さない。途中まで書けていれば、残りだけを足す
+    #[test]
+    fn what_was_added_before_a_crash_is_not_added_again() {
+        for (now, want) in [
+            ("A\nB\nC\n", "A\nB\nC\n"),           // 全部入っていた
+            ("A\nB\nC\nほか\n", "A\nB\nC\nほか\n"), // そのあとに、ほかのアプリの行が続いた
+            ("A\nB", "A\nB\nC\n"),                 // 途中まで
+            ("A\n", "A\nB\nC\n"),                  // まだ1バイトも入っていない
+            ("A\nほか\n", "A\nほか\nB\nC\n"),       // 足す前に落ち、ほかのアプリの行だけが入った
+        ] {
+            let t = Tmp::new("crash");
+            let (old, new) = (t.0.join(OLD_DIR), t.0.join(NEW_DIR));
+            std::fs::create_dir_all(&old).unwrap();
+            std::fs::create_dir_all(&new).unwrap();
+            std::fs::write(old.join("learning.jsonl"), "A\nB\nC\n").unwrap();
+            std::fs::write(new.join("learning.jsonl"), now).unwrap();
+            std::fs::write(old.join(MOVED_MARK), r#"{"pinned":true,"sizes":{"learning.jsonl":2},"adding":{"learning.jsonl":{"from":2,"at":2,"len":4}}}"#).unwrap();
+            catch_up(&old, &new).unwrap();
+            assert_eq!(std::fs::read_to_string(new.join("learning.jsonl")).unwrap(), want, "前：{now:?}");
+            assert_eq!(catch_up(&old, &new).unwrap(), 0);
+        }
+    }
+
+    /// 終わりの印を書けない回が続き、そのあいだに古い置き場がまた伸びても、二重に足さない
+    #[cfg(windows)]
+    #[test]
+    fn a_second_crash_after_more_lines_does_not_add_them_twice() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for extra in ["", "ほか\n"] {
+            let t = Tmp::new("crash2");
+            let (old, new) = (t.0.join(OLD_DIR), t.0.join(NEW_DIR));
+            std::fs::create_dir_all(&old).unwrap();
+            std::fs::create_dir_all(&new).unwrap();
+            std::fs::write(old.join("learning.jsonl"), "A\nB\nC\n").unwrap();
+            std::fs::write(new.join("learning.jsonl"), format!("A\nB\n{extra}")).unwrap();
+            // B を足したところで落ちた印。そのあと C が増えた
+            std::fs::write(old.join(MOVED_MARK), r#"{"pinned":true,"sizes":{"learning.jsonl":2},"adding":{"learning.jsonl":{"from":2,"at":2,"len":2}}}"#).unwrap();
+            // C を足す前に書く印を控える（足す先を書けなくして、そこで止める）
+            let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(new.join("learning.jsonl")).unwrap();
+            assert!(catch_up(&old, &new).is_err());
+            drop(held);
+            let mark = std::fs::read(old.join(MOVED_MARK)).unwrap();
+            catch_up(&old, &new).unwrap();
+            // 足したあとの印が書けなかった形へ戻して、もう一度
+            std::fs::write(old.join(MOVED_MARK), mark).unwrap();
+            catch_up(&old, &new).unwrap();
+            assert_eq!(std::fs::read_to_string(new.join("learning.jsonl")).unwrap(), format!("A\nB\n{extra}C\n"));
+        }
     }
 
     /// 固定した候補も、引っ越しのあとに増えた分だけ足す。前の印（固定の大きさが無い）では、全部を足し直さない

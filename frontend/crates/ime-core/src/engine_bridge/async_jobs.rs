@@ -86,6 +86,7 @@ impl EngineBridge {
         // rittoku: エンジンが知らせた学習の鍵（作品・アプリ）へ、フロントエンドの学習を切り替える
         if let (Some(k), Some(l)) = (result.learn_key.as_deref(), self.learning.as_mut()) {
             l.set_key(k);
+            l.set_engine_learned(&result.reading, result.learned.clone());
         }
         // 六徳 IME：打ったあとの答えから、先読みの待つ間を数え直す（並べ直しの答えでは数え直さない）
         if !reordered {

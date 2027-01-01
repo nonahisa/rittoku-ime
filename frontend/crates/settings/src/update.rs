@@ -312,6 +312,8 @@ fn card_json(c: &Card) -> Value {
 
 /// 画面へ返す、いまの様子
 fn state(root: &Path, st: &Value, status: Option<String>) -> Value {
+    // 取ってきている途中かを見る前に、番号を取る（画面は、番号の小さい＝先に見た答えで、ボタンを戻さない）
+    let seq = SEQ.fetch_add(1, Ordering::SeqCst);
     let installed = installed_version(root);
     let found = st["found"].clone();
     let newer = found["version"].as_str().is_some_and(|v| is_newer(v, &installed) && st["skip"].as_str() != Some(v));
@@ -323,11 +325,14 @@ fn state(root: &Path, st: &Value, status: Option<String>) -> Value {
         "installed": installed,
         "last_check": st["last_check"].as_u64(),
         "found": if newer { found } else { Value::Null },
+        "seq": seq,
         "installing": INSTALLING.load(Ordering::SeqCst),
         "status": status,
     })
 }
 
+/// 答えの順（別のスレッドの答えは、前後して画面に届く）
+static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 /// インストーラーを取ってきているあいだ true。画面はこのあいだボタンを押せなくし、こちらでも2つ目を断る
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 /// 落とすと（途中で落ちても）false に戻す
@@ -347,6 +352,17 @@ impl Drop for Installing {
 fn failed(mut v: Value, bad: bool) -> Value {
     v["failed"] = json!(bad);
     v
+}
+
+/// ［更新確認］を押したときの、結果の1行。見つかったときも必ず返す（返さないと、画面は「確かめています…」のまま止まって見える）
+fn checked_note(new: &str, installed: &str, skip: Option<&str>) -> String {
+    if !is_newer(new, installed) {
+        "いまのバージョンが最新です".into()
+    } else if skip == Some(new) {
+        format!("新しいバージョン {new} は、スキップする設定になっています")
+    } else {
+        format!("新しいバージョン {new} が見つかりました")
+    }
 }
 
 /// 確かめる（`force`：作者が押した。押していなければ1日に1回まで、置き場が決まっていて入れているときだけ）
@@ -373,7 +389,7 @@ fn check(root: &Path, force: bool) -> Value {
     let bad = card.is_err();
     let status = match card {
         Ok(c) => {
-            let msg = if is_newer(&c.version, &installed_version(root)) { None } else { Some("いまのバージョンが最新です".to_string()) };
+            let msg = Some(checked_note(&c.version, &installed_version(root), st["skip"].as_str()));
             st["found"] = card_json(&c);
             msg
         }
@@ -601,6 +617,14 @@ mod tests {
         let kept = std::fs::read_dir(&d).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("壊れた")).count();
         assert_eq!(kept, 1);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_pressed_check_always_says_how_it_ended() {
+        assert_eq!(checked_note("0.12.4", "0.12.5", None), "いまのバージョンが最新です");
+        assert!(checked_note("0.12.4", "0.9.2", None).contains("0.12.4 が見つかりました"));
+        assert!(checked_note("0.12.4", "0.9.2", Some("0.12.4")).contains("スキップ"));
+        assert!(checked_note("0.12.4", "0.9.2", Some("0.12.3")).contains("見つかりました"));
     }
 
     #[test]

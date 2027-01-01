@@ -705,6 +705,18 @@ impl ComposingText {
         .unwrap_or(false)
     }
 
+    /// rittoku: 打った字の中の、英単語と言い切れる所（note・game）
+    pub(crate) fn clear_english(&self) -> Option<crate::mixed::ClearWord> {
+        let (mixed, lexicon) = (self.mixed.as_ref()?, self.lexicon.as_deref()?);
+        let chars: Vec<char> = self.raw.chars().collect();
+        let word = mixed.model.clear_english(&chars, true, lexicon)?;
+        // もっと長い英単語や英文の中の語は見ない
+        self.with_cased_mixed(&self.raw, true, |_, spans| {
+            spans.iter().any(|s| s.lang == Lang::En && s.start == word.start && s.end == word.end)
+        })?
+        .then_some(word)
+    }
+
     /// Whether the composition ends in a lone `i`, which the word after it
     /// may make English (`i think`: `mixed::ends_in_lone_i`).
     pub fn ends_in_lone_i(&self) -> bool {
@@ -1203,6 +1215,8 @@ impl ComposingText {
     pub fn insert_reading(&mut self, reading: &str) {
         self.reset();
         self.given = true;
+        // rittoku: 英数のモードのままの再変換でも、渡された読みはかなとして変換する（英字の形にすると、変換せずに空白が入った）
+        self.ascii_mode_active = false;
         self.flush_romaji_and_insert(reading);
     }
 

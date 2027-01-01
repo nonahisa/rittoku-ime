@@ -120,6 +120,11 @@ impl GdiCandidateUi {
     pub fn set_pins(&mut self, pins: &[usize]) {
         self.inner.set_pins(pins);
     }
+
+    /// 覚えた候補の行（「学」の印と、選んでいるあいだの消し方の案内）
+    pub fn set_learned(&mut self, learned: &[usize]) {
+        self.inner.set_learned(learned);
+    }
 }
 
 #[cfg(test)]

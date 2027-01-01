@@ -557,7 +557,7 @@ fn external_words_follow_the_first_candidate_and_are_not_learned() {
     let (mut bridge, mock) = bridge_with_mock();
     // rittoku: ↓で予測を開くのは元の動き（下線入）のとき。下線切の既定では前のとおり Tab
     bridge.cfg.mark_uncertain = true;
-    let cfg = crate::config::LearningCfg::default();
+    let cfg = crate::config::LearningCfg::at_once();
     bridge.set_learning(Some(Learning::at(dir.join("learning.jsonl"), &cfg)));
     let exact = crate::external_dict::parse("せいひん\tABC-1234\nせいひん\tDEF-5678\n");
     let prefix = crate::external_dict::parse("せいかつひ\t月10万円\n");
@@ -597,7 +597,7 @@ fn ctrl_delete_forgets_a_learned_candidate_or_hides_it() {
     let dir = std::env::temp_dir().join(format!("setsuna-bridge-forget-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut bridge, mock) = bridge_with_mock();
-    let cfg = crate::config::LearningCfg::default();
+    let cfg = crate::config::LearningCfg::at_once();
     bridge.set_learning(Some(Learning::at(dir.join("learning.jsonl"), &cfg)));
     bridge.set_hidden(Some(crate::hidden::Hidden::at(dir.join("hidden.jsonl"))));
     let convert = |bridge: &mut EngineBridge| {
@@ -671,7 +671,7 @@ fn picking_the_engines_second_over_a_rewrite_learns_against_its_top() {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    let cfg = crate::config::LearningCfg::default();
+    let cfg = crate::config::LearningCfg::at_once();
     bridge.set_learning(Some(Learning::at(dir.join("learning.jsonl"), &cfg)));
     bridge.handle_space();
     rewriter.answer(Ok("傘をさして"));
@@ -2391,7 +2391,7 @@ fn a_picked_candidate_is_learned_and_ranked_first_next_time() {
     let learning = || {
         Some(Learning::at(
             dir.join("learning.jsonl"),
-            &crate::config::LearningCfg::default(),
+            &crate::config::LearningCfg::at_once(),
         ))
     };
     let (mut bridge, mock) = bridge_with_mock();
@@ -2426,7 +2426,7 @@ fn committing_the_top_candidate_learns_nothing() {
     let (mut bridge, mock) = bridge_with_mock();
     bridge.set_learning(Some(Learning::at(
         path.clone(),
-        &crate::config::LearningCfg::default(),
+        &crate::config::LearningCfg::at_once(),
     )));
     type_str(&mut bridge, "kami");
     mock.set_result("かみ", &["神", "紙"]);
@@ -3337,7 +3337,7 @@ fn a_lexicon_conversion_learned_first_shows_at_once() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("x.lexicon");
     std::fs::write(&path, crate::lexicon::Lexicon::build(table, None).unwrap()).unwrap();
-    let cfg = crate::config::LearningCfg::default();
+    let cfg = crate::config::LearningCfg::at_once();
     let mut learning = Learning::at(dir.join("learning.jsonl"), &cfg);
     learning
         .record("おおしまむら", "大島村", "おおしま村")
@@ -3547,7 +3547,7 @@ fn a_segment_edit_is_learned_as_the_sentence_choice() {
     let (mut bridge, _mock) = converting_kisha();
     bridge.set_learning(Some(Learning::at(
         path.clone(),
-        &crate::config::LearningCfg::default(),
+        &crate::config::LearningCfg::at_once(),
     )));
     bridge.handle_move_cursor(1);
     bridge.handle_move_cursor(1);
@@ -3569,7 +3569,7 @@ fn a_segments_list_offers_what_the_user_chose_before() {
     let learned = |chosen: &str, tag: &str| {
         let mut learning = Learning::at(
             dir.join(format!("{tag}.jsonl")),
-            &crate::config::LearningCfg::default(),
+            &crate::config::LearningCfg::at_once(),
         );
         learning
             .record("きしゃのきしゃ", chosen, "記者の記者")
@@ -4005,7 +4005,7 @@ fn ctrl_delete_on_a_prediction_forgets_it_not_the_learning() {
     let (mut bridge, mock) = bridge_with_mock();
     // rittoku: ↓で予測を開くのは元の動き（下線入）のとき。下線切の既定では前のとおり Tab
     bridge.cfg.mark_uncertain = true;
-    let cfg = crate::config::LearningCfg::default();
+    let cfg = crate::config::LearningCfg::at_once();
     bridge.set_learning(Some(Learning::at(dir.join("learning.jsonl"), &cfg)));
     bridge.set_hidden(Some(crate::hidden::Hidden::at(dir.join("hidden.jsonl"))));
     bridge.set_predictor(Some(crate::predict::Predictor::at(
@@ -4048,7 +4048,7 @@ fn ctrl_delete_on_a_prediction_forgets_it_not_the_learning() {
 fn ctrl_delete_keeps_a_lists_last_candidate_learned_or_not() {
     let dir = temp_dir("forget-one");
     let (mut bridge, _mock) = bridge_with_mock();
-    let cfg = crate::config::LearningCfg::default();
+    let cfg = crate::config::LearningCfg::at_once();
     let mut learning = Learning::at(dir.join("learning.jsonl"), &cfg);
     learning.record("かさの", "傘の", "笠の").unwrap();
     bridge.set_learning(Some(learning));
@@ -4588,7 +4588,7 @@ fn a_slip_put_right_chosen_once_comes_first_after() {
         std::env::temp_dir().join(format!("setsuna-bridge-slip-learn-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut bridge, mock) = voicing_bridge();
-    let cfg = crate::config::LearningCfg::default();
+    let cfg = crate::config::LearningCfg::at_once();
     bridge.set_learning(Some(Learning::at(dir.join("learning.jsonl"), &cfg)));
     // the engine answers the reading put right as soon as it is asked
     mock.state
@@ -4763,7 +4763,7 @@ fn a_date_is_never_learned_nor_put_first_by_learning() {
         std::process::id()
     ));
     let _ = std::fs::remove_file(&path);
-    let cfg = crate::config::LearningCfg::default();
+    let cfg = crate::config::LearningCfg::at_once();
     // chosen from the list: not learned
     let (mut bridge, mock) = bridge_with_mock();
     bridge.set_learning(Some(Learning::at(path.clone(), &cfg)));
@@ -4798,7 +4798,7 @@ fn a_date_learned_on_another_day_is_not_put_up_either() {
         std::process::id()
     ));
     let _ = std::fs::remove_file(&path);
-    let cfg = crate::config::LearningCfg::default();
+    let cfg = crate::config::LearningCfg::at_once();
     let then = Local::now() - chrono::Duration::days(25);
     let old: Vec<String> = crate::date_time::candidates("きょう", &then);
     let dashed = old.iter().find(|c| c.contains('-')).unwrap().clone();

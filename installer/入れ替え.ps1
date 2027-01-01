@@ -106,12 +106,16 @@ if ($cfgNew -and -not $keepPrev -and (Test-Path -LiteralPath $prevDir)) {  # 同
 if (-not $keepPrev -and (Test-Path -LiteralPath $prevDir)) {
   # 前の版に戻すときの、入れる前の設定（丸ごと）。新しい版が設定に新しい鍵を書くと、前の版はその設定を読めないため
   $nc = Save-ConfigCopies -Roaming $Roaming -To $prevDir
+  # 前の回が落ちていたのなら、その回を始める前の設定を残す（いまの設定には、新しい版の鍵が入っていることがある）
+  $first = Join-Path $Root "入れる途中\$script:FirstConfig"
+  if (Test-Path -LiteralPath $first) { Remove-Item -LiteralPath (Join-Path $prevDir "設定の控え") -Recurse -Force; Copy-Item -LiteralPath $first (Join-Path $prevDir "設定の控え") -Recurse }
   Say "    前の版へ戻すときのために、いまの設定（$nc 個）を残しました"
 }
 
 Stop-Engine -Root $Root -UserRoot $UserRoot
 
 Say "3/5 部品を入れ替えます"
+Set-Content -LiteralPath (Join-Path $work "替え始めた.txt") -Value "1" -Encoding UTF8
 $changed = Install-Parts -From $From -Root $Root -Parts $parts
 Say "    替えた部品：$($changed.Count) 個 $($changed -join '・')"
 # 0.7.4 までの改名した確かめの道具（シムに確かめる本体を読ませられなかった。共通.ps1 の CheckName）は消す
@@ -174,6 +178,7 @@ if (Test-Path -LiteralPath $shim) {
 Stop-Engine -Root $Root -UserRoot $UserRoot
 Remove-State $work
 $state = $null
+Remove-Item -LiteralPath (Join-Path $Root "入れる途中\$script:FirstConfig") -Recurse -Force -ErrorAction SilentlyContinue
 # 入れ替えはもう済んでいる。片づけでつまずいても、止まったとは言わない
 if (Test-Path -LiteralPath $shim) { try {
   # 中身の名前の本体は、いまのものと前の版のものを残し、ほかは消す（アプリが持っていて消せないものは次に回す）

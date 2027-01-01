@@ -27,6 +27,7 @@
 #[cfg(target_os = "linux")]
 mod raise;
 mod elevated;
+mod learned;
 mod report;
 mod rewriter;
 mod textlearn;
@@ -97,6 +98,26 @@ fn prune_webview_data(dir: &std::path::Path) {
 // rittoku: 窓の題名（元の多重起動の守りは、この題名で開いている窓を探す）
 const TITLE: &str = "Rittoku IME 設定";
 
+/// rittoku: 窓の中の大きさ。画面より大きいと、いちばん下の知らせと［保存］が画面の外に出て見えない（別の PC）。
+/// 題名の行とタスクバーの分を空ける。`screen` は拡大率で割った画面の大きさ（分からなければ None）
+fn window_size(screen: Option<(f64, f64)>) -> (f64, f64) {
+    let (w, h) = screen.unwrap_or((f64::MAX, f64::MAX));
+    ((w - 40.0).clamp(480.0, 980.0), (h - 110.0).clamp(300.0, 780.0))
+}
+
+#[cfg(test)]
+mod window_tests {
+    #[test]
+    fn the_window_fits_a_small_screen() {
+        assert_eq!(super::window_size(None), (980.0, 780.0));
+        assert_eq!(super::window_size(Some((2560.0, 1440.0))), (980.0, 780.0));
+        for (w, h) in [(1366.0, 768.0), (1280.0, 720.0), (1536.0, 864.0), (1097.0, 617.0)] {
+            let (ww, hh) = super::window_size(Some((w, h)));
+            assert!(ww < w && hh + 100.0 <= h, "{w}x{h} → {ww}x{hh}");
+        }
+    }
+}
+
 /// One settings window at a time: two each held the config as it was when
 /// they opened, and the one saved last undid what the other had saved. The
 /// first takes a lock in the config directory and holds it while it runs
@@ -157,7 +178,18 @@ fn go_outside(args: &[String]) -> bool {
         line.push(' ');
         line.push_str(&quoted(a));
     }
-    shell_open(&me, &line)
+    // エクスプローラーが固まっていると、答えがいつまでも来ない。待つのは10秒までで、あとはこのまま開く
+    within(std::time::Duration::from_secs(10), move || shell_open(&me, &line)).unwrap_or(false)
+}
+
+/// `f` を別のスレッドで動かし、`limit` のうちに終わればその答え
+#[cfg(any(windows, test))]
+fn within<T: Send + 'static>(limit: std::time::Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(limit).ok()
 }
 
 /// 外に起こし直した印（もう一度は起こし直さない）
@@ -262,6 +294,20 @@ fn show_open_window() {
     }
 }
 
+/// rittoku: 窓を開かずに終わるときの知らせ
+#[cfg(windows)]
+fn tell(text: &str) {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND};
+    unsafe {
+        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(TITLE), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+    }
+}
+#[cfg(not(windows))]
+fn tell(text: &str) {
+    eprintln!("{text}");
+}
+
 /// On Linux no process may raise another's window: the one that has it open
 /// is asked to, with this start's activation token (`raise`).
 #[cfg(target_os = "linux")]
@@ -303,7 +349,11 @@ fn main() -> wry::Result<()> {
     let Some(instance) = first_instance() else {
         // 開いている設定のアプリへ、頼みを置いて前に出す（前に出たときに読む）
         if let (Some(r), Some(path)) = (&request, request_file()) {
-            let _ = std::fs::write(path, r.to_string());
+            if std::fs::write(path, r.to_string()).is_err() {
+                show_open_window();
+                tell("開いている設定の画面に、頼みを渡せませんでした。設定の画面をいちど閉じてから、もう一度選んでください。");
+                return Ok(());
+            }
         }
         show_open_window();
         return Ok(());
@@ -315,10 +365,20 @@ fn main() -> wry::Result<()> {
         let _ = std::fs::remove_file(path);
     }
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-    let window = WindowBuilder::new()
+    let screen = event_loop.primary_monitor().map(|m| {
+        let s = m.size().to_logical::<f64>(m.scale_factor());
+        (s.width, s.height)
+    });
+    let (width, height) = window_size(screen);
+    let mut builder = WindowBuilder::new();
+    if let Some((w, h)) = screen {
+        // Windows に任せると、開くたびに右下へずらして置かれ、画面に入る大きさでも下が切れることがある。まん中に置く
+        builder = builder.with_position(tao::dpi::LogicalPosition::new((w - width) / 2.0, ((h - height - 90.0) / 2.0).max(0.0)));
+    }
+    let window = builder
         .with_title(TITLE)
-        .with_inner_size(tao::dpi::LogicalSize::new(980.0, 780.0))
-        .with_min_inner_size(tao::dpi::LogicalSize::new(480.0, 420.0))
+        .with_inner_size(tao::dpi::LogicalSize::new(width, height))
+        .with_min_inner_size(tao::dpi::LogicalSize::new(480.0, 420.0_f64.min(height)))
         // Rittoku IME：窓の印（作者が選んだ「あ」の札。res/rittoku-ime-64.rgba は dev の が書く）
         .with_window_icon(tao::window::Icon::from_rgba(include_bytes!("../res/rittoku-ime-64.rgba").to_vec(), 64, 64).ok())
         .build(&event_loop)
@@ -595,7 +655,7 @@ fn unreadable(p: &std::path::Path, ok: impl Fn(&Value) -> bool) -> bool {
 /// （空で出すと、次の保存で前の分が全部消える。点検）
 fn refused(kind: &str, p: &std::path::Path) -> Value {
     json!({"type": kind, "available": true, "unreadable": true, "failed": true,
-        "status": format!("前の設定のファイルを読めないので、触らずに止めました: {}", p.display())})
+        "status": format!("前の設定のファイルを読めないので、触らずに止めました。直らないときは、このファイルの名前を替えると、新しく作り直せます: {}", p.display())})
 }
 /// 書けなかったときの答え。画面は、直した分を残す
 fn not_saved(kind: &str, e: &std::io::Error) -> Value {

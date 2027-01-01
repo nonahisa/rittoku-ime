@@ -22,6 +22,18 @@ pub(crate) fn notes_for(candidates: &[String], marks: &[bool]) -> Vec<String> {
         .collect()
 }
 
+/// `notes_for` の頭に、固定した行は「固」、覚えた行は「学」を付ける（固定した行は、固定が決めているので「固」だけ）
+pub(crate) fn notes_with_marks(candidates: &[String], marks: &[bool], pins: &[usize], learned: &[usize]) -> Vec<String> {
+    notes_for(candidates, marks)
+        .into_iter()
+        .enumerate()
+        .map(|(i, note)| {
+            let mark = if pins.contains(&i) { "固" } else if learned.contains(&i) { "学" } else { "" };
+            [mark, &note].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ")
+        })
+        .collect()
+}
+
 /// 六徳 IME：先読みの1行の字の数の上限（長い行は … で切る。窓が画面の幅を超えないように）
 pub(crate) const LOOKAHEAD_CHARS: usize = 40;
 
@@ -58,6 +70,7 @@ impl CandidateWindow {
             d.status.clear();
             d.marks.clear();
             d.pins.clear();
+            d.learned.clear();
             d.lookahead = lines.iter().take(5).map(|l| cut(l, LOOKAHEAD_CHARS)).collect();
             d.look_sel = selected.filter(|&i| i < d.lookahead.len());
         }

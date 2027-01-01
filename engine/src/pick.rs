@@ -69,6 +69,10 @@ pub const LINK_DIR: &str = "連携";
 pub const INTEGRATION_APP: &str = "novel-ai-assistant";
 /// 最後の作品の控え
 const LAST_WORK: &str = "last-work.json";
+/// 作者が手で選んだ作品の、アプリごとの覚え（`{"v":1,"seen":選んだ時刻,"apps":{"notepad.exe":{"work":名前,"at":選んだ時刻,"notice":そのときアプリが知らせていた作品}}}`）
+const MANUAL: &str = "手で選んだ作品.json";
+/// 覚えのファイルがまだ無いとき（このバージョンにした直後）、これより前に選んだ物はどのアプリにも結びつけない（秒）
+const MANUAL_FRESH: i64 = 600;
 
 /// アプリID：英小文字・数字・`-`・`.` で 3〜64字（`.` で始まり・終わらない、`..` を含まない）
 pub fn valid_app_id(s: &str) -> bool {
@@ -122,6 +126,8 @@ pub struct Picker {
     last_loaded: bool,
     typed: HashMap<String, String>,
     typed_loaded: bool,
+    /// 本物の IME の試しの頼み：手で選んだ作品の覚えを読むだけにする（作者の選びを、試しの窓に結びつけない・消さない）
+    pub trial: bool,
 }
 
 fn str_of(v: &Value, k: &str) -> String {
@@ -398,6 +404,47 @@ impl Picker {
         p
     }
 
+    /// このアプリ（比べる形の名前）で、作者が手で選んである作品の名前。`manual`・`manual_at` は最後に選んだ物（`set-work`）。
+    /// - まだどのアプリにも結びつけていない選びなら、いま打っているこのアプリの物にする（作品なしを選んだなら、このアプリの覚えを消す）
+    /// - アプリが、選んだときと違う作品を知らせたら、作者がそちらへ移ったと見て覚えを消す。知らせが無い・閉じただけでは消さない
+    fn manual_for(&mut self, app: &str, manual: &str, manual_at: &str, notice: Option<&str>) -> Option<String> {
+        let p = state_dir().join(MANUAL);
+        // いま読めないときは、覚えを書き替えない
+        let file = crate::data::read_strict(&p).ok()?;
+        let fresh = |at: &str| DateTime::parse_from_rfc3339(at).is_ok_and(|t| (Local::now().fixed_offset() - t).num_seconds() <= MANUAL_FRESH);
+        let first = file.is_none();
+        if first && manual_at.is_empty() {
+            return None;
+        }
+        let mut m = file.filter(|v| v["v"] == 1).unwrap_or_else(|| json!({"v": 1, "seen": "", "apps": {}}));
+        if !m["apps"].is_object() {
+            m["apps"] = json!({});
+        }
+        let mut changed = false;
+        if !self.trial && !manual_at.is_empty() && m["seen"] != manual_at {
+            m["seen"] = manual_at.into();
+            changed = true;
+            if !first || fresh(manual_at) {
+                let apps = m["apps"].as_object_mut()?;
+                if manual.is_empty() {
+                    apps.shift_remove(app);
+                } else {
+                    apps.insert(app.into(), json!({"work": manual, "at": manual_at, "notice": notice.unwrap_or("")}));
+                }
+            }
+        }
+        let e = m["apps"][app].clone();
+        let moved = e.is_object() && notice.is_some_and(|n| !n.is_empty() && n != str_of(&e, "notice"));
+        if moved {
+            m["apps"].as_object_mut()?.shift_remove(app);
+            changed = !self.trial;
+        }
+        if changed {
+            let _ = crate::data::write_atomic(&p, &m.to_string());
+        }
+        (e.is_object() && !moved).then(|| str_of(&e, "work")).filter(|w| !w.is_empty())
+    }
+
     fn decide_work(&mut self, app: Option<&str>, title: Option<&str>, manual: &str, manual_at: &str) -> Pick {
         let notice = self.notice_for(app);
         self.load_last();
@@ -408,13 +455,11 @@ impl Picker {
                 ..Default::default()
             })
         };
-        // 作者の手：選んだ時刻が統合の知らせより新しい間は、どのアプリでも勝つ
-        if !manual.is_empty() {
-            if let Ok(t) = DateTime::parse_from_rfc3339(manual_at) {
-                let newer = notice.as_ref().and_then(|n| n.2).is_none_or(|nt| t >= nt);
-                if newer {
-                    return Pick::of(manual_ref(self), "手");
-                }
+        // 作者の手：選んだあとに初めて打ったアプリに結びつけて覚え、そのアプリへ戻れば、また効く（Q-15）
+        if let Some(a) = app.filter(|a| !a.is_empty()) {
+            if let Some(name) = self.manual_for(&fold(a), manual, manual_at, notice.as_ref().and_then(|n| n.1.as_ref()).map(|w| w.uid.as_str())) {
+                let w = self.find_work(None, Some(&name)).unwrap_or_else(|| WorkRef { dir: Some(paths::novel().join(&name)), title: name, ..Default::default() });
+                return Pick::of(w, "手");
             }
         }
         let fresh_work = notice.as_ref().filter(|n| n.0).and_then(|n| n.1.clone());
@@ -602,6 +647,54 @@ mod tests {
         assert_eq!(p.link_report("Bad ID")["ok"], json!(false));
         assert_eq!(p.link_report("novel-ai-assistant")["ok"], json!(true), "統合の前の形の知らせも確かめられる");
         assert!(valid_app_id("novel-ai-assistant") && valid_app_id("com.example.editor") && !valid_app_id("ab") && !valid_app_id("Bad ID") && !valid_app_id("..x"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 手で選んだ作品は、アプリごとに覚える（Q-15。 ・12-24）
+    #[test]
+    fn a_work_chosen_by_hand_belongs_to_one_app_and_comes_back_with_it() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("rittoku-test-manual-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let d = dir.join(LINK_DIR).join("com.example.editor");
+        fs::create_dir_all(&d).unwrap();
+        std::env::set_var("NOVEL_IME_STATE", dir.join("state.json"));
+        let at = |back: i64| (Local::now().fixed_offset() - chrono::Duration::seconds(back)).to_rfc3339();
+        let notice = |uid: &str, back: i64| {
+            fs::write(d.join("context.json"), json!({"v": 1, "id": uid, "title": uid, "at": at(back)}).to_string()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        fs::write(d.join("app.json"), json!({"v": 1, "appId": "com.example.editor", "processes": ["Editor.exe"], "at": at(0)}).to_string()).unwrap();
+        let why = |p: &mut Picker, app: &str, m: &str, t: &str| { let k = p.decide(Some(app), None, m, t); (k.why, k.work.map(|w| w.title).unwrap_or_default()) };
+        let hand = |t: &str| ("手", t.to_string());
+        let mut p = Picker::default();
+        // このバージョンにする前に選んだ物は、どのアプリにも結びつけない
+        let old = at(86400);
+        assert_ne!(why(&mut p, "notepad.exe", "前の", &old).0, "手");
+        // 選んだあとに初めて打ったアプリの物。ほかのアプリでは効かず、戻れば効く（エンジンが起き直しても）
+        let t1 = at(5);
+        assert_eq!(why(&mut p, "notepad.exe", "甲", &t1), hand("甲"));
+        assert_ne!(why(&mut p, "chrome.exe", "甲", &t1).0, "手");
+        assert_eq!(why(&mut Picker::default(), "Notepad.exe", "甲", &t1), hand("甲"));
+        // 別のアプリで別の作品を選んでも、前のアプリの覚えは残る
+        let t2 = at(4);
+        assert_eq!(why(&mut p, "chrome.exe", "乙", &t2), hand("乙"));
+        assert_eq!(why(&mut p, "notepad.exe", "乙", &t2), hand("甲"));
+        // 作品なしを選ぶと、そのあとに打ったアプリの覚えだけが消える
+        let t3 = at(3);
+        assert_ne!(why(&mut p, "notepad.exe", "", &t3).0, "手");
+        assert_eq!(why(&mut p, "chrome.exe", "", &t3), hand("乙"));
+        // 名乗ったアプリ：同じ作品の知らせが時刻だけ新しくなっても、手が勝つ。違う作品を知らせたら、そちらへ
+        notice("e1", 2);
+        let t4 = at(2);
+        assert_eq!(why(&mut p, "Editor.exe", "丙", &t4), hand("丙"));
+        notice("e1", 0);
+        assert_eq!(why(&mut p, "Editor.exe", "丙", &t4), hand("丙"));
+        notice("e2", 0);
+        assert_eq!(why(&mut p, "Editor.exe", "丙", &t4), ("連携", "e2".to_string()));
+        notice("e1", 0);
+        assert_eq!(why(&mut p, "Editor.exe", "丙", &t4), ("連携", "e1".to_string()), "消えた覚えは戻らない");
+        std::env::remove_var("NOVEL_IME_STATE");
         let _ = fs::remove_dir_all(&dir);
     }
 

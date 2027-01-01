@@ -73,7 +73,7 @@ impl MixedModel {
         })
     }
 
-    fn common_word(&self, chars: &[char]) -> bool {
+    pub(crate) fn common_word(&self, chars: &[char]) -> bool {
         let word: String = chars.iter().map(|c| c.to_ascii_lowercase()).collect();
         if self.known(&word).is_some_and(|f| f >= self.params.letter_word_floor) {
             return true;
@@ -247,8 +247,8 @@ mod tests {
                     ("made", "まで"),
                     ("mate", "まて"),
                     ("houseki", "ほうせき"),
-                    // 打ち終えるとかなに読む語（もで）は、打っている間もかな（見えたとおりに入る）
-                    ("mode", "もで"),
+                    // 0.11.5 は もで。日本語の言葉でないので、英字に（D0160。`clear_english`）
+                    ("mode", "mode"),
                 ] {
                     for fin in [false, true] {
                         let (chars, spans) =

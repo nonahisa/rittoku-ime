@@ -343,6 +343,11 @@ mod tests {
         assert_eq!(read_settings(&p), None, "無い");
         std::fs::write(&p, r#"{"enabled":false,"wait_ms":800}"#).unwrap();
         assert_eq!(read_settings(&p), None, "切");
+        // 既定は切（D0118「非推奨機能として、デフォルトオフに」）：入れると書いてあるときだけ動く
+        for old in ["{}", r#"{"model":"x","wait_ms":800}"#, r#"{"enabled":null}"#, r#"{"enabled":"true"}"#] {
+            std::fs::write(&p, old).unwrap();
+            assert_eq!(read_settings(&p), None, "{old}");
+        }
         std::fs::write(&p, "\u{feff}{\"enabled\":true}").unwrap();
         assert_eq!(read_settings(&p), Some(Duration::from_millis(1200)), "既定の待つ間");
         std::fs::write(&p, r#"{"enabled":true,"wait_ms":50}"#).unwrap();

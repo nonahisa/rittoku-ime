@@ -142,6 +142,49 @@ pub fn substitute_all(cand_words: &[Word], terms: &[(String, String)]) -> Option
     changed.then_some(out)
 }
 
+/// 読みを推した用語（作品の設定資料に読みが無い語。D0246）を1番目の候補に当てる。左から、いちばん長く合うものを、重ねずに。
+/// もうその字ならそのまま。`ok`（いまの字, 用語, 隣の漢字とつながった語の途中か）が断った所は替えず、`refused` に残す。読み2字までの用語は、読みの全体が同じときだけ。替わらなければ None
+pub fn put_guessed(words: &[Word], terms: &[(String, String)], ok: &mut dyn FnMut(&str, &str, bool) -> bool, refused: &mut Vec<(String, String)>) -> Option<String> {
+    let n = words.len();
+    let kanji = |c: Option<char>| c.is_some_and(|c| ('一'..='鿿').contains(&c) || c == '々');
+    let (mut out, mut changed, mut i) = (String::new(), false, 0);
+    while i < n {
+        let (mut acc, mut surf) = (String::new(), String::new());
+        let mut hit: Option<(usize, String, bool)> = None;
+        for j in i..n.min(i + 6) {
+            acc.push_str(&words[j].r);
+            surf.push_str(&words[j].s);
+            if clen(&acc) <= 2 && !(i == 0 && j + 1 == n) {
+                continue;
+            }
+            for (w, r) in terms.iter().filter(|(_, r)| *r == acc) {
+                if *w == surf {
+                    hit = Some((j, w.clone(), false));
+                    break;
+                }
+                let mid = kanji(out.chars().next_back()) && kanji(surf.chars().next()) || kanji(surf.chars().next_back()) && words.get(j + 1).is_some_and(|x| kanji(x.s.chars().next()));
+                if ok(&surf, w, mid) {
+                    hit = Some((j, w.clone(), true));
+                    break;
+                }
+                refused.push((w.clone(), r.clone()));
+            }
+        }
+        match hit {
+            Some((j, w, new)) => {
+                changed |= new;
+                out.push_str(&w);
+                i = j + 1;
+            }
+            None => {
+                out.push_str(&words[i].s);
+                i += 1;
+            }
+        }
+    }
+    changed.then_some(out)
+}
+
 /// 候補を語に切ったもので、語の境目から境目までの所が、もう辞書の語（表記と読み）と同じか
 pub fn has_term(cand_words: &[Word], terms: &[(String, String)]) -> bool {
     let n = cand_words.len();
@@ -158,6 +201,23 @@ pub fn has_term(cand_words: &[Word], terms: &[(String, String)]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 推した用語：いちばん長く合うものを当て、断られた所は替えずに残す。短い読みは全体が同じときだけ
+    #[test]
+    fn guessed_terms_replace_only_what_they_may() {
+        let ws = |v: &[(&str, &str)]| v.iter().map(|(s, r)| Word { s: s.to_string(), r: r.to_string() }).collect::<Vec<_>>();
+        let t = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        let terms = t(&[("聖典", "せいてん"), ("隊長", "たいちょう"), ("霧", "きり")]);
+        let mut no = vec![];
+        let got = put_guessed(&ws(&[("晴天", "せいてん"), ("の", "の"), ("体調", "たいちょう"), ("切り", "きり")]), &terms, &mut |s, _, _| s != "体調", &mut no);
+        assert_eq!(got.as_deref(), Some("聖典の体調切り"));
+        assert_eq!(no, t(&[("隊長", "たいちょう")]));
+        assert_eq!(put_guessed(&ws(&[("切り", "きり")]), &terms, &mut |_, _, _| true, &mut vec![]).as_deref(), Some("霧"));
+        // 「行｜商人」の途中の語は、つながった語の一部
+        let mid = |w: &[(&str, &str)]| put_guessed(&ws(w), &t(&[("証人", "しょうにん")]), &mut |_, _, m| !m, &mut vec![]);
+        assert_eq!(mid(&[("行", "ぎょう"), ("商人", "しょうにん"), ("が", "が")]), None);
+        assert_eq!(mid(&[("その", "その"), ("商人", "しょうにん"), ("が", "が")]).as_deref(), Some("その証人が"));
+        assert_eq!(put_guessed(&ws(&[("聖典", "せいてん")]), &terms, &mut |_, _, _| true, &mut vec![]), None);
+    }
     #[test]
     fn passes_basic() {
         assert!(passes("剣を抜いた", "けんをぬいた"));

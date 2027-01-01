@@ -71,6 +71,7 @@ $swap = Join-Path $Root "入れる途中\戻す前-$(Get-Date -Format 'yyyyMMdd-
 New-Item -ItemType Directory -Force $swap | Out-Null
 foreach ($p in Get-InstalledParts -Root $Root) { if (Test-Path -LiteralPath (Join-Path $Root $p)) { Copy-Item -LiteralPath (Join-Path $Root $p) (Join-Path $swap $p) } }
 if (Test-Path -LiteralPath (Join-Path $Root "core.txt")) { Copy-Item -LiteralPath (Join-Path $Root "core.txt") (Join-Path $swap "core.txt") }
+Copy-PartTrees -Root $Root -To $swap
 # 前の版のモデルの道（入れ替え.ps1 が残したもの）。あれば、いまの道を戻したあとの「前の版」に残してから戻す
 $prevCfgFile = Join-Path $prev "設定のモデル.json"
 $prevCfg = $null
@@ -99,6 +100,7 @@ Say "前のバージョンに戻します（$now → $to）"
 # 台本（.ps1）は戻さず、いまの版のものを残す。前の版の台本は新しい作り（シムの core.txt など）を知らないので、
 # それで「もう一度戻す」と、版は戻っても core.txt が古い本体を指したままになった（通しの試しで見つけた）
 $changed = Install-Parts -From $prev -Root $Root -Parts @($parts | Where-Object { $_ -notlike "*.ps1" })
+Restore-PartTrees -From $prev -Root $Root
 Set-Content -LiteralPath (Join-Path $Root "版.txt") -Value $to -Encoding UTF8
 Set-Content -LiteralPath (Join-Path $UserRoot "版.txt") -Value $to -Encoding UTF8
 Set-Content -LiteralPath (Join-Path $Root "部品.txt") -Value $parts -Encoding UTF8

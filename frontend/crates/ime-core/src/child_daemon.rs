@@ -65,6 +65,9 @@ struct DaemonRequest<'a> {
     /// Rittoku IME：設定で「日付・時刻の変換候補」を切ってある（エンジンも日付を足さない）
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     no_dates: bool,
+    /// Rittoku IME：設定で「関西弁の候補」を入れてある
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    kansai: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     translate: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -104,6 +107,9 @@ struct DaemonResponse {
     /// Rittoku IME：学習の鍵（`EngineResult::learn_key`）
     #[serde(default)]
     learn_key: Option<String>,
+    /// Rittoku IME：この読みに覚えている書き方（`EngineResult::learned`）
+    #[serde(default)]
+    learned: Vec<String>,
     /// Rittoku IME：打っている原稿が縦書きか（`EngineResult::vertical`）
     #[serde(default)]
     vertical: Option<bool>,
@@ -632,6 +638,7 @@ fn request_line(shared: &Shared, pending: &Pending) -> Option<String> {
         reorder: pending.req_id != 0 && pending.req_id == reorder_req(),
         trial: crate::config::trial(),
         no_dates: NO_DATES.load(Ordering::SeqCst),
+        kansai: KANSAI.load(Ordering::SeqCst),
         translate: pending.translate.as_deref().filter(|_| !pending.ahead),
         pretranslate: pending.translate.as_deref().filter(|_| pending.ahead),
     };
@@ -839,6 +846,7 @@ fn deliver(shared: &Shared, resp: DaemonResponse, inflight: Option<InFlight>, no
             scores: resp.candidate_scores,
             pinned: resp.candidate_pinned,
             learn_key: resp.learn_key,
+            learned: resp.learned,
             vertical: resp.vertical,
             corrected_reading: resp.corrected_reading,
             engine_ms: resp.engine_ms,

@@ -57,6 +57,63 @@ impl EngineBridge {
         crate::brackets::closer_for(&format!("{}{typed}", self.ctx.brackets)).unwrap_or('」')
     }
 
+    /// 英単語と言い切れる打ち方（note・このnote）で終わる所の Space：英字・カタカナ・かなの一覧を開く（作者 D0160「スペースで選べる」）。
+    /// 英文の途中（this is a note）では、今までどおり空白を打つ
+    pub(crate) fn open_clear_english(&mut self) -> Option<KeyOutcome> {
+        if !matches!(self.phase, Phase::Composing { .. })
+            || self.input_mode != crate::engine_bridge::InputMode::Hiragana
+            || !self.composing.cursor_at_end()
+            || self.is_reconverting()
+            || crate::mixed::english_after(self.ctx.brackets.trim_end())
+        {
+            return None;
+        }
+        let word = self.composing.clear_english()?;
+        let typed = self.composing.romaji();
+        if word.end != typed.chars().count() {
+            return None;
+        }
+        let kana = self.composing.kana_reading();
+        let shown = self.live_preedit();
+        let latin = &typed[word.start..];
+        // 打ちかけ（たb・まいn）で見えている物は、打ち終えた字に直す
+        let done = self.composing.full_reading();
+        let shown = if shown.ends_with(latin) { shown } else { done };
+        let head = shown.strip_suffix(latin)?.to_string();
+        let mut list = vec![shown.clone(), format!("{head}{}", word.katakana)];
+        if !kana.chars().any(|c| c.is_ascii_alphabetic()) {
+            list.push(kana);
+        }
+        let key = typed.to_ascii_lowercase();
+        if let Some(learning) = self.learning.as_mut() {
+            list = learning.rerank(&key, list);
+        }
+        if let Some(hidden) = self.hidden.as_mut() {
+            list = hidden.filter(&key, list);
+        }
+        let first = list.first().cloned()?;
+        self.invalidate_engine_results();
+        self.comp.alt = None;
+        self.comp.kana_shown = false;
+        self.comp.covers_typed = true;
+        self.comp.list_reading = key;
+        self.comp.list_starts.clear();
+        self.phase = Phase::Converting { candidates: list.clone(), selected: 0, seg: None };
+        Some(consumed(vec![Action::UpdatePreedit { text: first }, Action::ShowCandidates { list, selected: 0 }]))
+    }
+
+    /// 英単語のあとに助詞が続く読み（noteを）の一覧に、カタカナにした形（ノートを）を、英字の形のすぐ次に足す
+    pub(crate) fn add_clear_katakana(&self, list: &mut Vec<String>) {
+        let Some(word) = self.composing.clear_english() else { return };
+        let typed = self.composing.romaji();
+        let latin = &typed[word.start..word.end];
+        let Some(at) = list.iter().position(|c| c.contains(latin)) else { return };
+        let text = list[at].replacen(latin, word.katakana, 1);
+        list.retain(|c| *c != text);
+        let at = list.iter().position(|c| c.contains(latin)).unwrap_or(at);
+        list.insert(at + 1, text);
+    }
+
     /// 打ちかけの z のあとの「.」「-」：z を落として「……」「――」を入れる。ふつうのローマ字の表のときだけ
     /// （AZIK などは z のあとに自分の割り当てを持つ）。当たらなければ None（今までの道へ）
     pub(crate) fn type_z_symbols(&mut self, key: &str) -> Option<KeyOutcome> {
@@ -293,6 +350,7 @@ impl EngineBridge {
         if !landed {
             self.ctx.last_notice = None;
             self.ctx.committed = None;
+            self.ctx.run.clear();
             return;
         }
         if let Some(c) = self.client.as_ref() {

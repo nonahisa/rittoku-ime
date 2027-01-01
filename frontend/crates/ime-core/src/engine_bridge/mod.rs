@@ -194,6 +194,8 @@ pub enum KeyKind {
     ShiftSpace,
     /// Ctrl+Delete while converting: forget or hide the candidate selected.
     ForgetCandidate,
+    /// rittoku: ［無変換］：打っている途中なら、見えているとおりに確定する（`handle_commit_shown`）
+    CommitShown,
     /// F6–F10 (Ctrl+U / I / O / P / T): the composition as hiragana,
     /// katakana, half-width katakana, full / half-width alphanumerics.
     ConvertTo(Form),
@@ -588,6 +590,21 @@ impl EngineBridge {
         self.pinned = pinned;
     }
 
+    /// rittoku: 覚えた候補の行（候補の窓の「学」の印と、Ctrl+Delete の案内。D0221）
+    pub fn learned_indices(&self) -> Vec<usize> {
+        let (Some(learning), Some(reading)) = (self.learning.as_ref(), self.list_reading_shown()) else {
+            return Vec::new();
+        };
+        if self.comp.prediction.is_some() {
+            return Vec::new();
+        }
+        match &self.phase {
+            Phase::Converting { seg: Some(s), .. } => learning.learned_among(&reading, &s.segs[s.focus].cands),
+            Phase::Converting { candidates, .. } => learning.learned_among(&reading, candidates),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn pinned_indices(&self) -> Vec<usize> {
         let (Some(pinned), Some(reading)) = (self.pinned.as_ref(), self.list_reading_shown())
         else {
@@ -877,9 +894,20 @@ impl EngineBridge {
         self.set_brackets(text);
         let Some(text) = text else {
             self.ctx.at_word_start = None;
+            // rittoku: アプリが字を見せないときは、自分の確定した字で見る（キーがアプリへ行っていれば空）
+            let before = self.ctx.raw_context.clone();
+            self.settle_run(&before);
             return;
         };
         self.ctx.at_word_start = Some(text.chars().last().is_none_or(char::is_whitespace));
+        // rittoku: 続いた確定は、ここまで残っている分をエンジンに知らせる。改行や空白のあとは、次の確定とつながない
+        let shown = text.trim_end_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{FFFC}');
+        if !text.is_empty() {
+            self.settle_run(shown);
+            if shown.len() < text.len() {
+                self.ctx.run.clear();
+            }
+        }
         let text: String = text
             .chars()
             .filter(|&c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}' | '\u{FFFC}'))
@@ -896,6 +924,7 @@ impl EngineBridge {
     pub fn set_private_field(&mut self, private: bool) {
         self.ctx.private_field = private;
         if private {
+            self.ctx.run.clear();
             self.forget_context();
         }
     }
@@ -945,6 +974,7 @@ impl EngineBridge {
             KeyKind::ShiftSpace => self.is_active() || !self.cfg.full_width_space,
             KeyKind::Backspace
             | KeyKind::Enter
+            | KeyKind::CommitShown
             | KeyKind::Escape
             | KeyKind::Delete
             | KeyKind::Home

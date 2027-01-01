@@ -541,6 +541,8 @@ pub struct FrontendCfg {
     /// Generate dates and times from readings such as きょう / いま /
     /// らいしゅう / すいようび / 1じかんご, using the local clock.
     pub date_time_candidates: bool,
+    /// Rittoku IME：関西弁の言い回しを候補に足す（エンジンの `方言/関西弁.tsv`。どのアプリ・どの作品でも）
+    pub kansai_candidates: bool,
     /// Number candidates (`numbers`): the forms of digits (1,234, 千二百
     /// 三十四, 12:34), numbers read in kana, era years, calculations
     /// (`1+2=`), `U+3042`.
@@ -810,6 +812,7 @@ impl Default for FrontendCfg {
             symbol_dictionary: true,
             symbol_dictionary_file: None,
             date_time_candidates: true,
+            kansai_candidates: false,
             number_candidates: true,
             emoji_candidates: true,
             prediction: true,
@@ -882,6 +885,16 @@ pub struct LearningCfg {
     /// Also learn the words a choice changed (きしゃ: 記者 -> 貴社) and apply
     /// them wherever their reading recurs next to the same reading chars.
     pub words: bool,
+    /// rittoku: 何回選んだら覚えるか（1 か 2。D0233「どの変換も2回で覚える」）。それまでに覚えた分は替わらない
+    pub picks: u32,
+}
+
+#[cfg(test)]
+impl LearningCfg {
+    /// 1回で覚える設定（学習の仕組みの試し用。2回の数え方は learning/tests/rittoku.rs で見る）
+    pub(crate) fn at_once() -> Self {
+        Self { picks: 1, ..Self::default() }
+    }
 }
 
 impl Default for LearningCfg {
@@ -891,6 +904,7 @@ impl Default for LearningCfg {
             strength: 1.0,
             similarity_threshold: 0.6,
             words: true,
+            picks: 2,
         }
     }
 }
@@ -1360,7 +1374,7 @@ pub fn disable_cache() {
 /// Where data made from the installed files is kept to be read again (the
 /// mixed-input model's tables, `mixed_tables`): `cache` in the app's state
 /// directory where it named one ([`set_app_dirs`]: Android), else
-/// `%LOCALAPPDATA%\setsuna-ime\cache` on Windows, `$XDG_CACHE_HOME/setsuna-ime`
+/// `%LOCALAPPDATA%\rittoku-ime\cache` on Windows (`cache_in`), `$XDG_CACHE_HOME/setsuna-ime`
 /// (or `~/.cache/setsuna-ime`) elsewhere; none in an elevated process, which
 /// reads nothing the user's other processes can change.
 pub fn cache_dir() -> Option<PathBuf> {
@@ -1378,12 +1392,21 @@ pub fn cache_dir() -> Option<PathBuf> {
             .map(PathBuf::from)
     };
     if cfg!(windows) {
-        env("LOCALAPPDATA").map(|b| b.join("setsuna-ime").join("cache"))
+        env("LOCALAPPDATA").map(|b| cache_in(&b))
     } else {
         env("XDG_CACHE_HOME")
             .or_else(|| env("HOME").map(|h| h.join(".cache")))
             .map(|b| b.join("setsuna-ime"))
     }
+}
+
+/// rittoku: 表のキャッシュの置き場（`local` は %LOCALAPPDATA%）。0.12.6 までは元の名前の `setsuna-ime\cache` に書いていた。
+/// そこは元の setsuna-ime も使うので、前のキャッシュは消さない。エンジンは `rittoku-ime` が無いときだけ、前の名前の `novel-ime` から
+/// 学習を写す。先に作ると写さなくなるので、写す前は前の所を使う
+fn cache_in(local: &std::path::Path) -> PathBuf {
+    let ours = local.join("rittoku-ime");
+    let before_move = !ours.is_dir() && local.join("novel-ime").is_dir();
+    if before_move { local.join("setsuna-ime") } else { ours }.join("cache")
 }
 
 /// Copy every key of `new` into `doc`: tables are merged key by key, any
@@ -1445,6 +1468,19 @@ fn prune_table(doc: &mut toml_edit::Table, new: &toml_edit::Table, keep: &[&str]
 mod trial_tests {
     use super::*;
     /// 試しの身なり：RITTOKU_TRIAL=1 のプロセスでは、学習・隠した候補・予測が作者の置き場でなく %TEMP%/rittoku-trial に向く
+    #[test]
+    fn the_cache_is_in_our_own_place_and_never_blocks_the_engines_move() {
+        let t = std::env::temp_dir().join(format!("rittoku-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(&t).unwrap();
+        assert_eq!(cache_in(&t), t.join("rittoku-ime").join("cache"));
+        std::fs::create_dir_all(t.join("novel-ime")).unwrap();
+        assert_eq!(cache_in(&t), t.join("setsuna-ime").join("cache"), "学習を写す前に rittoku-ime を作らない");
+        std::fs::create_dir_all(t.join("rittoku-ime")).unwrap();
+        assert_eq!(cache_in(&t), t.join("rittoku-ime").join("cache"));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
     #[test]
     fn a_trial_process_writes_its_learning_outside_the_authors_place() {
         std::env::set_var("RITTOKU_TRIAL", "1");
@@ -1869,6 +1905,16 @@ mixed_model = \"C:/p/mixed\"
     fn symbol_width_auto_parses() {
         let cfg = Config::load_from_str("[frontend]\nsymbol_width = \"auto\"").unwrap();
         assert_eq!(cfg.frontend.symbol_width, SymbolWidth::Auto);
+    }
+
+    /// rittoku: 関西弁の候補は、はじめは切。入れた印は保存しても残る
+    #[test]
+    fn kansai_candidates_default_off_and_survive_a_save() {
+        assert!(!Config::load_from_str("[frontend]").unwrap().frontend.kansai_candidates);
+        let cfg = Config::load_from_str("[frontend]\nkansai_candidates = true").unwrap();
+        assert!(cfg.frontend.kansai_candidates);
+        let saved = toml::to_string(&cfg).unwrap();
+        assert!(Config::load_from_str(&saved).unwrap().frontend.kansai_candidates);
     }
 
     #[test]

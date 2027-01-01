@@ -5,7 +5,7 @@ function Say($s) { Write-Host $s }
 # IME の CLSID（元の setsuna-ime から変えていない。`crates/tsf/src/globals.rs`）
 $script:Clsid = "{C3F4DFA2-6E28-4AA0-9DAA-407B575EF52D}"
 # 部品ではない、作者のもの・入れ替えで作るもの（控え・前の版の対象から外す、または控えだけ取る）
-$script:NotParts = @("models", "控え", "前の版", "入れる途中", "更新")
+$script:NotParts = @("models", "控え", "前の版", "入れる途中", "更新", "cache")  # cache：英日混在の表（作り直せる。約 11MB）
 
 function Assert-RealShell {
   # Store 版のアプリ（Claude アプリなど）の中から動かすと、%LOCALAPPDATA% への書き込みがアプリの写しへ入る（これで写しにだけ入った）
@@ -131,10 +131,30 @@ function Save-PreviousVersion([string]$Root, [string]$Version, [string]$To = "")
   if (Test-Path -LiteralPath $new) { Remove-Item -LiteralPath $new -Recurse -Force }
   New-Item -ItemType Directory -Force $new | Out-Null
   foreach ($p in $parts) { Copy-Item -LiteralPath (Join-Path $Root $p) (Join-Path $new $p) }
+  Copy-PartTrees -Root $Root -To $new
   Set-Content -LiteralPath (Join-Path $new "版.txt") -Value $Version -Encoding UTF8
   Set-Content -LiteralPath (Join-Path $new "部品.txt") -Value $parts -Encoding UTF8
   if (Test-Path -LiteralPath $prev) { Remove-Item -LiteralPath $prev -Recurse -Force }
   Rename-Item -LiteralPath $new -NewName (Split-Path -Leaf $prev)
+}
+
+# 部品と一緒に替わるフォルダー：エンジンの data と、英日混在のモデル（合わせて数MB）。「前の版」にも入れ、戻すときに一緒に戻す
+# （前は戻さなかったので、データかモデルの形が替わる版から戻すと、前の版のエンジンが新しいデータを読む形だった）
+function Copy-PartTrees([string]$Root, [string]$To) {
+  foreach ($d in "data", $script:MixedDir) {
+    $src = Join-Path $Root $(if ($d -eq $script:MixedDir) { "models\$d" } else { $d })
+    if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src (Join-Path $To $d) -Recurse }
+  }
+}
+# 「前の版」のフォルダーを置き直す。0.12 までに作った「前の版」には無いので、そのときは替えない
+function Restore-PartTrees([string]$From, [string]$Root) {
+  foreach ($d in "data", $script:MixedDir) {
+    $src = Join-Path $From $d
+    $dst = Join-Path $Root $(if ($d -eq $script:MixedDir) { "models\$d" } else { $d })
+    if (-not (Test-Path -LiteralPath $src) -or (Test-SameTree $src $dst)) { continue }
+    if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
+    Copy-Item -LiteralPath $src $dst -Recurse
+  }
 }
 
 # 替わった部品だけを置く。動いている（読み込まれた）ものは名前を変えて脇へよけてから。替えた部品の名前を返す
@@ -380,6 +400,7 @@ function Read-ModelJson([string]$Path) {
 }
 # 前の回が途中で落ちていたら（電源が切れた・元へ戻すのにも失敗した）、始める前の形へ戻してから進む。戻したら、その回の種類（入れ替え・戻す）を返す。
 # -PathsOnly：入れ替えの途中で落ちた回を直して、また入れるとき。設定は道だけを戻し、落ちたあとで変えた設定は残す
+$script:FirstConfig = "落ちた回の前の設定"
 function Resume-State([string]$Root, [string]$UserRoot, [string]$Roaming, [switch]$PathsOnly) {
   $did = ""
   $top = Join-Path $Root "入れる途中"
@@ -398,6 +419,16 @@ function Resume-State([string]$Root, [string]$UserRoot, [string]$Roaming, [switc
     Say "前の回が途中で止まっていたので、始める前の形へ戻してから進みます"
     # 落ちたあとで替えた設定も残るように、先に控えを取る
     $null = Save-UserData -Root $UserRoot -Roaming $Roaming -Name "$(Get-Date -Format 'yyyyMMdd-HHmmss')-途中から"
+    # 落ちたあとで設定が替わっていても、「前の版」には、落ちた回を始める前の設定を残す（新しい版が書いた鍵を、前の版は読めない）。
+    # また落ちてここへ戻ったときは、いちばん初めの物のまま
+    if ($PathsOnly -and $did -eq "入れ替え") {
+      $src = Join-Path $ready[0].FullName "設定の控え"
+      $dst = Join-Path $top $script:FirstConfig
+      Remove-Item -LiteralPath "$dst.写しかけ" -Recurse -Force -ErrorAction SilentlyContinue
+      # 部品を替え始める前に落ちたのなら、そのあとの設定は前の版が書いた物なので、いまの設定のほうを残す
+      $touched = Test-Path -LiteralPath (Join-Path $ready[0].FullName "替え始めた.txt")
+      if ($touched -and (Test-Path -LiteralPath $src) -and -not (Test-Path -LiteralPath $dst)) { Copy-Item -LiteralPath $src "$dst.写しかけ" -Recurse -Force; Rename-Item -LiteralPath "$dst.写しかけ" -NewName $script:FirstConfig }
+    }
     # 2つ以上あれば、古いほうが元の形
     Restore-State -Root $Root -UserRoot $UserRoot -Roaming $Roaming -From $ready[0].FullName -PathsOnly:($PathsOnly -and $did -eq "入れ替え")
     foreach ($r in $ready) { Remove-State $r.FullName }
@@ -405,6 +436,9 @@ function Resume-State([string]$Root, [string]$UserRoot, [string]$Roaming, [switc
   foreach ($d in $found) { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue }
   Get-ChildItem -LiteralPath $top -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "戻す前-*" -or $_.Name -eq "前の版-移す" } |
     ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+  # 直す回でなければ、残っていても古い物なので使わない
+  if ($did -ne "入れ替え" -or -not $PathsOnly) { Remove-Item -LiteralPath (Join-Path $top $script:FirstConfig) -Recurse -Force -ErrorAction SilentlyContinue }
+  Remove-Item -LiteralPath (Join-Path $top "$script:FirstConfig.写しかけ") -Recurse -Force -ErrorAction SilentlyContinue
   foreach ($d in "前の版.写しかけ", "data.写しかけ") { Remove-Item -LiteralPath (Join-Path $Root $d) -Recurse -Force -ErrorAction SilentlyContinue }
   $did
 }

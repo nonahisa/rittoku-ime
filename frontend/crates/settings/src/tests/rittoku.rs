@@ -98,6 +98,15 @@ fn works_reads_the_newer_of_both_places_and_writes_to_the_new_one() {
     assert_eq!(works_in(&[], "works_load", &json!({}))["available"], false);
 }
 
+/// 「書き直し」は、ページの入口もアプリ別の欄も出さない
+#[test]
+fn the_rewrite_page_has_no_way_in() {
+    let html = include_str!("../../web/index.html");
+    assert!(html.contains(r#"<button type="button" data-page="rewrite" data-desktop hidden>"#));
+    assert!(html.contains(r#"key !== "rewrite""#));
+    assert!(!html.contains(r#"showPage("rewrite")"#));
+}
+
 /// 読めない・壊れているファイルを、空として見せて上書きしない
 #[test]
 fn a_file_that_cannot_be_read_is_not_written_over() {
@@ -171,6 +180,15 @@ fn lookahead_settings_round_trip_and_default_off() {
     let p = d.join("先読み.json");
     let r = saki_in(&p, "saki_load", &json!({}));
     assert_eq!(r, json!({"type": "saki", "enabled": false, "model": "gemma4:e4b", "lines": 3, "wait_ms": 1200, "mode": "lines", "words": 5, "while_typing": true, "status": null, "failed": false}), "無ければ既定（切・文の形・打っている間も小窓を出す）");
+    // 非推奨で、既定は切（D0118）：開いただけではファイルを作らず、入切の欄が無い・形が違うファイルも切と読む
+    assert!(!p.exists(), "開いただけで設定を作らない");
+    std::fs::create_dir_all(&d).unwrap();
+    for old in ["{}", r#"{"model":"x"}"#, r#"{"enabled":null}"#, r#"{"enabled":"true"}"#] {
+        std::fs::write(&p, old).unwrap();
+        assert_eq!(saki_in(&p, "saki_load", &json!({}))["enabled"], false, "{old}");
+    }
+    let page = include_str!("../../web/index.html");
+    assert!(page.contains(r#"<h2 id="saki_head" hidden>先読み（非推奨）</h2>"#));
     std::fs::create_dir_all(&d).unwrap();
     std::fs::write(&p, r#"{"enabled":false,"host":"localhost","model":"x"}"#).unwrap();
     let r = saki_in(&p, "saki_save", &json!({"enabled": true, "model": " qwen3:8b ", "lines": 9, "wait_ms": 10}));

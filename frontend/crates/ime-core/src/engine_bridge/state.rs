@@ -247,6 +247,10 @@ pub(super) struct ContextState {
     pub(super) context: String,
     /// The last commit: what the next one is predicted after.
     pub(super) last_commit: String,
+    /// rittoku: 続けて確定した漢字・カタカナだけの語（読み, 字）。3つまで。分けて打った語を1語として覚えるため（メモリーだけ）
+    pub(super) run: Vec<(String, String)>,
+    /// rittoku: `run` のいちばん後ろまでの並びを、もうエンジンに知らせたか
+    pub(super) run_told: bool,
     /// Whether the caret is at a line's start or after a space, when the
     /// app's text says (`None`: unknown).
     pub(super) at_word_start: Option<bool>,
@@ -345,6 +349,8 @@ impl BridgeConfig {
         crate::segments::set_symbol_segments(frontend.symbol_segments);
         // rittoku: 日付・時刻の候補を切ったら、エンジンの足す分も止める（頼みに添える）
         crate::child_daemon::set_no_dates(!frontend.date_time_candidates);
+        // rittoku: 関西弁の候補（エンジンが足す。頼みに添える）
+        crate::child_daemon::set_kansai(frontend.kansai_candidates);
         Self {
             symbol_width: frontend.symbol_width,
             char_rules: CharRules::from_frontend(frontend),

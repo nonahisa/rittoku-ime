@@ -44,7 +44,12 @@ impl EngineBridge {
             return consumed(Vec::new());
         };
         // rittoku: 取り消せなかったのを「学習していない」とみなすと、代わりに候補を隠してしまう（点検）
-        let forgot = match self.learning.as_mut().map(|l| l.forget(&reading, &cand)) {
+        // 「学」の印は一覧の読み（英単語の混ざった読みなどでは、打った読みと違う）で付けるので、消すのも同じ読みで
+        let listed = self.list_reading_shown().filter(|r| *r != reading);
+        let forgot = match self.learning.as_mut().map(|l| {
+            let a = listed.map_or(Ok(false), |r| l.forget(&r, &cand))?;
+            Ok::<bool, std::io::Error>(l.forget(&reading, &cand)? || a)
+        }) {
             Some(Err(e)) => {
                 tracing::warn!("forget failed: {e}");
                 return consumed(vec![Action::Status {
@@ -648,6 +653,12 @@ impl EngineBridge {
         if let Some(out) = self.open_typed_words() {
             return out;
         }
+        // rittoku: 英単語と言い切れる打ち方のあとの Space は、空白を打たずに、カタカナとかなも並べた一覧を開く
+        if space {
+            if let Some(out) = self.open_clear_english() {
+                return out;
+            }
+        }
         // Mixed input: Space after an English word, or a lone `i` (`i
         // think`), types a space (`Hello world`); Space again, or after
         // Japanese, converts.
@@ -849,7 +860,15 @@ impl EngineBridge {
     pub fn handle_enter(&mut self) -> KeyOutcome {
         // the list the preview went without, whole for this key
         self.finish_list_now(true);
-        self.commit_composition(true)
+        self.commit_composition(true, false)
+    }
+
+    /// rittoku: 打っている途中の［無変換］：見えているとおりに確定する（〜28 D0132・D0139）。
+    /// 「note」と見えていれば note、「のて」と見えていれば のて。Enter は、打ち終えたときの読みで確定する（note → のて。D0140 で今のまま）。
+    /// 候補を選んでいるときは、選んでいる候補（Enter と同じ）
+    pub fn handle_commit_shown(&mut self) -> KeyOutcome {
+        self.finish_list_now(true);
+        self.commit_composition(false, true)
     }
 
     /// Commit what is currently shown without waiting for a pending live
@@ -858,16 +877,17 @@ impl EngineBridge {
     pub fn flush_shown(&mut self) -> KeyOutcome {
         // the list the preview went without, whole for this key
         self.finish_list_now(true);
-        self.commit_composition(false)
+        self.commit_composition(false, false)
     }
 
-    fn commit_composition(&mut self, wait: bool) -> KeyOutcome {
+    /// `as_shown`（rittoku）：打ち終えたときの読みが見えている字と違っても、見えている字のまま
+    fn commit_composition(&mut self, wait: bool, as_shown: bool) -> KeyOutcome {
         // rittoku: 変換キーのメニューのあいだの確定（IME のオフ・執筆の道具のキー）は、メニューを閉じて元の字を戻す
         if let Some(out) = self.close_menu_if_open() {
             return out;
         }
         // rittoku: 再変換のあいだのフォーカスの外れ・切り替えは、元の字を戻す
-        if !wait {
+        if !wait && !as_shown {
             if let Some(out) = self.flush_reconversion() {
                 return out;
             }
@@ -960,6 +980,17 @@ impl EngineBridge {
                 // otherwise than what was typed so far and has no kana to
                 // convert (`ok`: OK, not お and k)
                 let done_otherwise = done_otherwise && !convert_done;
+                // 裏で届いていてもまだ見せていない変換（「今日はn」の 共犯、「明日え」の 明日絵）も、入れない（レビュー）。
+                // 終わりの n だけは、見えていても ん にする（Enter と同じ。「けっこn」を入れたい人はいない）。英字の語（open）の n はそのまま
+                let shown = as_shown.then(|| {
+                    let mut shown = self.live_preedit();
+                    if self.composing.cursor_at_end() && self.composing.pending_romaji() == "n" {
+                        if let Some(head) = shown.strip_suffix('n').filter(|s| !s.ends_with(|c: char| c.is_ascii_alphabetic())) {
+                            shown = format!("{head}ん");
+                        }
+                    }
+                    shown
+                });
                 // after Escape the kana shown is what goes
                 let kana = std::mem::take(&mut self.comp.kana_shown);
                 let reading = self.composing.full_reading();
@@ -996,8 +1027,15 @@ impl EngineBridge {
                         actions: vec![Action::EndComposition],
                     };
                 }
-                let picked = if text == reading { "kana" } else { "first" };
-                self.record_commit(&reading, &text, vec![NoticeSegment { surface: text.clone(), reading: reading.clone(), picked }]);
+                let as_typed = shown.filter(|s| *s != text);
+                let text = as_typed.clone().unwrap_or(text);
+                if as_typed.is_some() {
+                    // 見えていた字のままの確定（英字・変換の途中）なので、読みなしで知らせ、学習・予測には入れない（英字の確定と同じ）
+                    self.tell_commit("", &text);
+                } else {
+                    let picked = if text == reading { "kana" } else { "first" };
+                    self.record_commit(&reading, &text, vec![NoticeSegment { surface: text.clone(), reading: reading.clone(), picked }]);
+                }
                 self.append_context(&text);
                 KeyOutcome {
                     consumed: true,
@@ -1948,8 +1986,71 @@ impl EngineBridge {
         }
     }
 
+    /// rittoku: 分けて打った語（「雲」「歩」）を、つながった1語としてエンジンに知らせる。エンジンが2回目で覚える（D0246
+    /// 「分割入力した言葉も学習して覚えるように」）。つなぐのは漢字・カタカナだけの確定どうしで、8字まで。かなの混ざる語までつなぐと、
+    /// 作品の文で測って、良くなる数より悪くなる数のほうが多かった。知らせるのは、次に打ち始めたときに、つないだ字がカーソルのすぐ前に
+    /// 残っていたら（`settle_run`）：打ち間違いを消して直した字や、改行の向こうの字を数えない
+    fn join_commits(&mut self, reading: &str, text: &str) {
+        // アプリが字を見せないときは、ここで初めて見る
+        let before = self.ctx.raw_context.clone();
+        self.settle_run(&before);
+        let word = |s: &str| !s.is_empty() && s.chars().all(|c| crate::reading_align::is_kanji(c) || matches!(c, 'ァ'..='ヺ' | 'ー' | '々'));
+        let kana = |s: &str| !s.is_empty() && s.chars().all(|c| matches!(c, 'ぁ'..='ゖ' | 'ー'));
+        // 再変換は、もうある字の置き換え
+        if !word(text) || !kana(reading) || self.is_reconverting() {
+            self.ctx.run.clear();
+            return;
+        }
+        self.ctx.run.push((reading.to_string(), text.to_string()));
+        self.ctx.run_told = false;
+        if self.ctx.run.len() > 3 {
+            self.ctx.run.remove(0);
+        }
+    }
+
+    /// カーソルの前の字 `before` と照らして、続いた確定（`run`）の、もう残っていない後ろの分を外し、残っている並びをエンジンに知らせる
+    pub(super) fn settle_run(&mut self, before: &str) {
+        const LONGEST: usize = 8;
+        let lead = loop {
+            if self.ctx.run.is_empty() {
+                return;
+            }
+            let all: String = self.ctx.run.iter().map(|(_, s)| s.as_str()).collect();
+            if let Some(b) = before.strip_suffix(all.as_str()) {
+                break b;
+            }
+            // 外した前までの並びは、もう知らせてある
+            self.ctx.run.pop();
+            self.ctx.run_told = true;
+        };
+        // 数字のすぐあと（「3」「回」「目」）の並びは、語ではない。合い言葉を告げる語のあとは、つながない
+        if lead.ends_with(|c: char| c.is_numeric()) || crate::privacy::is_sensitive(before) {
+            self.ctx.run.clear();
+            return;
+        }
+        if std::mem::replace(&mut self.ctx.run_told, true) {
+            return;
+        }
+        let (mut r, mut s) = (String::new(), String::new());
+        let mut words = Vec::new();
+        for (i, (pr, ps)) in self.ctx.run.iter().rev().enumerate() {
+            (r, s) = (format!("{pr}{r}"), format!("{ps}{s}"));
+            if s.chars().count() > LONGEST {
+                break;
+            }
+            if i > 0 && !crate::privacy::is_sensitive(&s) && !crate::privacy::is_sensitive(&r) && !crate::date_time::writes_generated(&r, &s) {
+                words.push((r.clone(), s.clone()));
+            }
+        }
+        if let Some(l) = self.learning.as_ref().filter(|_| !words.is_empty()) {
+            if let Err(e) = l.joined(&words) {
+                tracing::warn!("joined word record failed: {e}");
+            }
+        }
+    }
+
     /// Record a commit for prediction (and as the commit before the next).
-    fn record_commit(&mut self, reading: &str, text: &str, parts: Vec<NoticeSegment>) {
+    pub(super) fn record_commit(&mut self, reading: &str, text: &str, parts: Vec<NoticeSegment>) {
         // rittoku: 前の確定の字は、もうカーソルのすぐ前に無い
         self.ctx.committed = None;
         if self.ctx.private_field {
@@ -1970,6 +2071,7 @@ impl EngineBridge {
         }
         // rittoku: 再変換の読みに、確定した字と読みの組を覚える（メモリーだけ）
         self.remember_pair(reading, text);
+        self.join_commits(reading, text);
         if let Some(p) = self.predictor.as_ref() {
             if let Err(e) = p.borrow_mut().record(reading, text, &self.ctx.last_commit) {
                 tracing::warn!("prediction record failed: {e}");

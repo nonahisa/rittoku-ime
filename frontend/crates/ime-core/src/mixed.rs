@@ -547,8 +547,14 @@ impl MixedModel {
         };
         let (spans, cost) = self.segment_masked(typed, before, fin, None);
         let spans = self.letter_words(typed, before, fin, spans, cost);
+        // rittoku: 日本語のあとで崩れて読んだ英単語（まいlで・jそんが）を読み直す
+        let spans = self.mend_broken_english(typed, before, fin, spans);
         match lexicon {
-            Some(lexicon) => self.kana_words(lexicon, typed, fin, spans),
+            Some(lexicon) => {
+                let spans = self.kana_words(lexicon, typed, fin, spans);
+                // rittoku: 英単語と言い切れる打ち方（note・game）は英字のまま（作者 D0160）
+                self.with_clear_english(typed, before, fin, lexicon, spans)
+            }
             None => spans,
         }
     }
@@ -3370,5 +3376,7 @@ IME", "「IME"] {
 
 // rittoku: Rittoku IME で足した項目は rittoku.rs（構造の整理 2.1）
 mod rittoku;
+mod clear_english;
+pub(crate) use clear_english::ClearWord;
 #[allow(unused_imports)]
 pub use rittoku::*;

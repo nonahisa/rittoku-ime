@@ -25,7 +25,9 @@ pub fn classify_vk(
         0x15 => Some(KeyKind::SwitchMode(ModeSwitch::ToggleKana)), // VK_KANA
         // rittoku: ［無変換］（0x1D）は入力モードの切り替え（元の 4187cd5 の CycleKana）に使わない。何も打っていないときの
         // ［無変換］は直前の確定の選び直し（実装の残り 96）で、選び直す物が無いときにモードがカタカナへ
-        // 替わって残ると、気づかずにカタカナで打ち続けてしまう。作者が決めるまで前の動きのまま（取り込み）
+        // 替わって残ると、気づかずにカタカナで打ち続けてしまう（取り込み）。打っている途中は、見えているとおりに確定する
+        // （D0132・D0139）。何も打っていなければ、キーはアプリへ（`would_consume`）
+        0x1D if !shift => Some(KeyKind::CommitShown),
         0xF0 => Some(KeyKind::SwitchMode(ModeSwitch::ToggleAlnum)), // VK_DBE_ALPHANUMERIC
         0xF1 => Some(KeyKind::SwitchMode(ModeSwitch::To(InputMode::Katakana))), // VK_DBE_KATAKANA
         0xF2 => Some(KeyKind::SwitchMode(ModeSwitch::To(InputMode::Hiragana))), // VK_DBE_HIRAGANA
@@ -556,7 +558,8 @@ mod tests {
             Some(KeyKind::SwitchMode(ModeSwitch::ToggleAlnum))
         );
         // rittoku: ［無変換］はモードの切り替えに使わない（上の classify の注）
-        assert_eq!(classify_default(0x1D, false), None);
+        assert_eq!(classify_default(0x1D, false), Some(KeyKind::CommitShown));
+        assert_eq!(classify_default(0x1D, true), None);
         assert_eq!(classify_default(0x65, false), Some(KeyKind::Char('5')));
         assert_eq!(classify_default(0x6D, false), Some(KeyKind::Char('-')));
     }

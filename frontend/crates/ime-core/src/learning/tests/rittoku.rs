@@ -148,3 +148,124 @@ fn a_key_that_is_no_file_name_falls_back_to_the_common_learning() {
     assert!(std::fs::read_to_string(&t.0).unwrap().contains("燈"));
     assert!(keyed_paths(&t.0).is_empty());
 }
+
+/// 詰め直しても、エンジンへの頼みは残る（学習には数えない）。古い頼みは捨てる
+#[test]
+fn requests_to_the_engine_survive_a_compaction() {
+    let t = TempFile::new("requests");
+    std::fs::create_dir_all(t.0.parent().unwrap()).unwrap();
+    std::fs::write(&t.0, [long_log(), "{\"for_engine\":{\"t\":1,\"key\":\"a\"}}\n".to_string()].concat()).unwrap();
+    tell_engine(&t.0, "共通", "かさ", "笠", None, None).unwrap();
+    let mut l = Learning::at(t.0.clone(), &cfg());
+    let n = l.len();
+    let text = std::fs::read_to_string(&t.0).unwrap();
+    assert!(text.starts_with("{\"compacted\""), "詰め直した");
+    assert_eq!(text.matches("for_engine").count(), 1, "{text}");
+    let mut l = Learning::at(t.0.clone(), &cfg());
+    assert_eq!((l.len(), l.requests().len()), (n, 1));
+}
+
+/// Ctrl+Delete：共通にだけ覚えがあるとき、エンジンには鍵を添えて頼む（鍵の無い行だと、次に打った別のアプリの分まで消す）
+#[test]
+fn forgetting_a_common_choice_tells_the_engine_where() {
+    let t = TempFile::new("forget-key");
+    let mut common = Learning::at(t.0.clone(), &cfg());
+    common.record("かさ", "笠", "傘").unwrap();
+    let mut l = Learnings::from(common);
+    l.set_key("app-a.exe");
+    assert!(l.forget("かさ", "笠").unwrap());
+    let lines = |p: &Path| -> Vec<serde_json::Value> { std::fs::read_to_string(p).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect() };
+    assert_eq!(lines(&t.0)[1]["not_for_engine"], true);
+    let keyed = lines(&keyed_path(&t.0, "app-a.exe").unwrap());
+    assert_eq!((keyed.len(), &keyed[0]["for_engine"]["key"], &keyed[0]["for_engine"]["forget"]), (1, &serde_json::json!("app-a.exe"), &serde_json::json!(true)));
+    assert!(!l.forget("かさ", "笠").unwrap(), "もう無い");
+    // 鍵の側に覚えがあれば、その行だけで足りる
+    l.record("かさ", "笠", "傘").unwrap();
+    assert!(l.forget("かさ", "笠").unwrap());
+    let keyed = lines(&keyed_path(&t.0, "app-a.exe").unwrap());
+    assert_eq!((keyed.len(), &keyed[2]["forget"]), (3, &serde_json::json!(true)));
+}
+
+/// どの変換も2回で覚える（D0233）。1回目は順を替えず、覚えた数にも入らない。前のバージョンで1回で覚えた分は、そのまま効く
+#[test]
+fn a_choice_takes_effect_when_made_twice() {
+    let t = TempFile::new("twice");
+    let two = LearningCfg::default();
+    assert_eq!(two.picks, 2);
+    let mut l = Learning::at(t.0.clone(), &two);
+    let top = |l: &mut Learning| l.rerank("かみをきる", list(&["髪を切る", "紙を切る", "神を切る"]))[0].clone();
+    l.record("かみをきる", "紙を切る", "髪を切る").unwrap();
+    assert_eq!((top(&mut l).as_str(), l.len()), ("髪を切る", 0));
+    assert_eq!(l.rerank("かみをきっておく", list(&["髪を切っておく", "紙を切っておく"]))[0], "髪を切っておく", "語だけの覚えも、まだ");
+    // 比べた相手が違っても、同じ書き方なら2回
+    l.record("かみをきる", "紙を切る", "神を切る").unwrap();
+    assert_eq!((top(&mut l).as_str(), l.len()), ("紙を切る", 2));
+    // 選び違いの1回では、前の学習を失わない。2回で入れ替わる
+    l.record("かみをきる", "髪を切る", "紙を切る").unwrap();
+    assert_eq!(top(&mut l), "紙を切る");
+    l.record("かみをきる", "髪を切る", "紙を切る").unwrap();
+    assert_eq!(top(&mut l), "髪を切る");
+    // 読み直しても同じ
+    assert_eq!(in_effect(&Learning::load(t.0.clone(), &two)), in_effect(&l));
+
+    // 前のバージョンの行（once が無い）は、1回で効く
+    std::fs::write(&t.0, line("かみをきる", "紙を切る", "髪を切る")).unwrap();
+    let mut l = Learning::at(t.0.clone(), &two);
+    assert_eq!(top(&mut l), "紙を切る");
+}
+
+/// 1回目のあとで Ctrl+Delete：学習していないので候補を隠す側になる。忘れた行が来れば、1回目から数え直す
+#[test]
+fn a_choice_made_once_is_not_learned_and_survives_a_compaction_as_such() {
+    let t = TempFile::new("once");
+    let two = LearningCfg::default();
+    let mut l = Learning::at(t.0.clone(), &two);
+    l.record("かさ", "笠", "傘").unwrap();
+    let one = std::fs::read_to_string(&t.0).unwrap();
+    assert!(!l.forget("かさ", "笠").unwrap(), "覚えていたとは言わない");
+    l.record("かさ", "笠", "傘").unwrap();
+    assert!(l.is_empty(), "取り消したら、1回目から数え直す");
+    assert!(one.contains("\"once\":true"));
+    std::fs::write(&t.0, [long_log(), one.clone()].concat()).unwrap();
+    let mut l = Learning::at(t.0.clone(), &two);
+    let n = l.len();
+    assert!(std::fs::read_to_string(&t.0).unwrap().starts_with("{\"compacted\""));
+    assert_eq!(l.rerank("かさ", list(&["傘", "笠"]))[0], "傘", "詰め直しても、1回目のまま");
+    l.record("かさ", "笠", "傘").unwrap();
+    assert_eq!((l.rerank("かさ", list(&["傘", "笠"]))[0].as_str(), l.len()), ("笠", n + 1));
+    std::fs::write(&t.0, [one.clone(), "{\"reading\":\"かさ\",\"chosen\":\"笠\",\"forget\":true}\n".into(), one].concat()).unwrap();
+    assert!(Learning::at(t.0.clone(), &two).is_empty());
+}
+
+/// 小説の長い文では、読み全体が2回同じになることは少ない。文が違っても、同じ語を2回選べば、その語を覚える
+#[test]
+fn a_word_chosen_in_two_sentences_is_learned() {
+    let t = TempFile::new("word-twice");
+    let mut l = Learning::at(t.0.clone(), &LearningCfg::default());
+    l.record("きしゃのかお", "貴社の顔", "記者の顔").unwrap();
+    let ask = |l: &mut Learning| l.rerank("きしゃのかばん", list(&["記者のかばん", "貴社のかばん"]))[0].clone();
+    assert_eq!(ask(&mut l), "記者のかばん");
+    l.record("あのきしゃがきた", "あの貴社が来た", "あの記者が来た").unwrap();
+    assert_eq!(ask(&mut l), "貴社のかばん");
+}
+
+/// 「学」の印：読み全体の覚え・エンジンだけの覚え・語の覚えで1番目に来た候補。Ctrl+Delete は、エンジンだけの覚えにも効く
+#[test]
+fn learned_candidates_are_marked_and_the_engines_own_are_forgotten_too() {
+    let t = TempFile::new("marks");
+    let mut l: Learnings = Learning::at(t.0.clone(), &cfg()).into();
+    l.set_key("app-a.exe");
+    l.record("かみをきる", "紙を切る", "髪を切る").unwrap();
+    assert_eq!(l.learned_among("かみをきる", &list(&["髪を切る", "紙を切る"])), [1]);
+    assert_eq!(l.learned_among("かみをきって", &list(&["紙を切って", "髪を切って", "紙をきって"])), [0]);
+    l.set_engine_learned("かさ", vec!["笠".into()]);
+    let cands = list(&["笠", "傘"]);
+    assert_eq!(l.learned_among("かさ", &cands), [0]);
+    l.set_key("app-b.exe");
+    assert!(l.learned_among("かさ", &cands).is_empty(), "別のアプリ");
+    l.set_key("app-a.exe");
+    assert!(l.forget("かさ", "笠").unwrap());
+    assert!(l.learned_among("かさ", &cands).is_empty());
+    let keyed = std::fs::read_to_string(keyed_path(&t.0, "app-a.exe").unwrap()).unwrap();
+    assert!(keyed.lines().last().unwrap().contains("for_engine"), "{keyed}");
+}

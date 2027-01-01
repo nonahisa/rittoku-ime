@@ -289,6 +289,21 @@ impl Predictor {
         Ok(true)
     }
 
+    /// rittoku: `forget` と同じに忘れ、戻すときに足す行を返す（無ければ None。設定の「最近の学習」の［削除］）
+    pub fn forget_kept(&mut self, reading: &str, surface: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.sync();
+        let Some(s) = self.stats.get(&(reading.to_string(), surface.to_string())) else { return Ok(None) };
+        let line = serde_json::to_vec(&Record {
+            r: reading.to_string(),
+            s: surface.to_string(),
+            n: (s.count != 1).then_some(s.count),
+            a: s.after.clone(),
+            ..Record::default()
+        })?;
+        self.forget(reading, surface)?;
+        Ok(Some(line))
+    }
+
     fn append(&mut self, record: &Record) -> std::io::Result<()> {
         let mut line = serde_json::to_vec(record)?;
         line.push(b'\n');

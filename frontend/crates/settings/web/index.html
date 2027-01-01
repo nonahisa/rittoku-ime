@@ -165,6 +165,21 @@ input[type=range] { width: 180px; accent-color: var(--accent); }
 
 /* ---- replacements ------------------------------------------------------- */
 .reps { padding: 6px 18px 14px; }
+/* rittoku: 最近の学習（D0221・D0232 見出しつき） */
+.recent-find { display: flex; gap: 10px; padding: 12px 18px; }
+.recent-find input { flex: 1; min-width: 0; }
+.recent-find select { max-width: 45%; }
+.recent { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 13.5px; }
+.recent th { text-align: left; font-weight: 400; font-size: 12px; color: var(--ink-2); padding: 4px 6px; border-bottom: 1px solid var(--line); }
+.recent td { padding: 5px 6px; border-bottom: 1px solid var(--line); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent th:first-child, .recent td:first-child { padding-left: 18px; }
+.recent th:last-child, .recent td:last-child { padding-right: 18px; width: 118px; text-align: right; }
+.recent .where { width: 22%; } .recent .when { width: 104px; }
+.recent td.where, .recent td.when, .recent .times { color: var(--ink-2); font-size: 12.5px; }
+.recent .times { margin-left: 8px; }
+.recent tr.gone td:nth-child(-n+4) { text-decoration: line-through; color: var(--ink-3); }
+.recent-more { padding: 10px 18px 12px; text-align: center; }
+.recent-none { padding: 4px 18px 14px; color: var(--ink-3); }
 .rep { display: flex; align-items: center; gap: 10px; padding: 6px 0; }
 .rep.app { flex-wrap: wrap; }
 .app-field { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--ink-2); }
@@ -204,6 +219,7 @@ input[type=range] { width: 180px; accent-color: var(--accent); }
 }
 .bar .status { flex: 1; color: var(--ink-2); font-size: 13px; }
 /* rittoku: 保存に失敗した・断られたときの文は、赤い太字で目立たせる */
+#update_note.bad { color: var(--danger); font-weight: 700; }
 .bar .status.failed { color: var(--danger); font-weight: 700; font-size: 14px; }
 
 /* ---- rewriter ------------------------------------------------------------ */
@@ -305,7 +321,8 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   <button type="button" data-page="dict">辞書</button>
   <button type="button" data-page="learning">学習・予測</button>
   <button type="button" data-page="apps">アプリ別設定</button>
-  <button type="button" data-page="rewrite" data-desktop>書き直し</button>
+  <!-- rittoku: 「書き直し」は出さない（動かす部品を配っていない）。ページと台本は、元の取り込みのために残す -->
+  <button type="button" data-page="rewrite" data-desktop hidden>書き直し</button>
   <!-- rittoku: Rittoku IME の面（置き場は作者が決めるまでの仮） -->
   <button type="button" data-page="works" data-desktop>作品・先読み</button>
   <button type="button" data-page="about">更新・報告<span class="mark" id="news_mark" role="img" aria-label="新しいバージョンがあります" title="新しいバージョンがあります" hidden></span></button>
@@ -544,6 +561,18 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   </div>
 </div>
 </div>
+<div class="group">
+<h2>方言</h2>
+<div class="card">
+  <div class="row">
+    <div class="text">
+      <div class="title">関西弁の変換候補</div>
+      <div class="desc">「おおきに」「あかん」「〜へん」「〜やねん」などの言い回しを候補に足します。1番目の候補は変わりません。</div>
+    </div>
+    <div class="control" data-switch="frontend.kansai_candidates"></div>
+  </div>
+</div>
+</div>
 </section>
 
 <section class="page" data-page="symbols">
@@ -656,10 +685,10 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   </div>
 </div>
 
-<h2 id="saki_head" hidden>先読み</h2>
+<h2 id="saki_head" hidden>先読み（非推奨）</h2>
 <div class="card" id="saki_card" hidden>
   <div class="row">
-    <div class="text"><div class="title">手元の AI に続きの文を頼む</div></div>
+    <div class="text"><div class="title">手元の AI に続きの文を頼む</div><div class="desc">非推奨の機能です。はじめは切れています。入れると、文字を打つあいだ、手元の AI がメモリーを使い続けます。</div></div>
     <div class="control" id="saki_switch"></div>
   </div>
   <div class="row">
@@ -822,7 +851,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   <div class="row">
     <div class="text">
       <div class="title">選択した候補を学習する</div>
-      <div class="desc">確定した変換候補を記憶し、次回以降の候補順位に反映します。</div>
+      <div class="desc">同じ候補を 2 回選ぶと記憶し、次からの候補順位に反映します。</div>
     </div>
     <div class="control" data-switch="learning.enabled"></div>
   </div>
@@ -888,6 +917,20 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
       <div id="pinned_list"></div>
     </div>
   </div>
+</div>
+<!-- rittoku: 最近の学習（作者 D0221「消す仕組みを製品にも入れましょう」） -->
+<h2 id="recent_head" hidden>最近の学習</h2>
+<div class="card" id="recent_card" hidden>
+  <div class="recent-find">
+    <input type="text" id="recent_find" placeholder="入力か変換で探す" aria-label="最近の学習を探す">
+    <select id="recent_where" aria-label="アプリで絞る"></select>
+  </div>
+  <table class="recent" id="recent_table">
+    <thead><tr><th>入力</th><th>変換</th><th class="where">アプリ</th><th class="when">日時</th><th></th></tr></thead>
+    <tbody id="recent_rows"></tbody>
+  </table>
+  <div class="recent-none" id="recent_none" hidden></div>
+  <div class="recent-more" id="recent_more" hidden><button>さらに表示</button></div>
 </div>
 <!-- rittoku: 文章学習 -->
 <div class="group">
@@ -1021,7 +1064,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
     </div>
   </div>
   <div class="row">
-    <div class="text"><div class="title" id="update_installed"></div></div>
+    <div class="text"><div class="title" id="update_installed"></div><div class="desc" id="update_note" role="status"></div></div>
     <div class="control">
       <button id="update_check">更新確認</button>
       <button id="update_back">前のバージョンに復元</button>
@@ -1532,7 +1575,7 @@ const APP_FIELDS = [
   ["rewrite", "書き直し"],
   ["mixed_input", "英日混在"],
   ["prediction", "予測変換"],
-].filter(([key]) => !(ANDROID && (key === "rewrite" || key === "prediction")));
+].filter(([key]) => key !== "rewrite" && !(ANDROID && key === "prediction")); // rittoku: 「書き直し」は出さない
 
 function triState(value, onChange) {
   const s = el("select", {},
@@ -1796,8 +1839,15 @@ function sakiRows() {
   $("saki_lines_row").hidden = words;
 }
 $("saki_mode").addEventListener("change", sakiRows);
-$("update_check").addEventListener("click", () => { say("確かめています…"); send({ type: "update_check" }); });
+// 結果はボタンのすぐ横にも出す（窓のいちばん下だけだと、押しても何も起きないように見える）
+const updateNote = (text, bad = false) => { $("update_note").textContent = text; $("update_note").classList.toggle("bad", bad); say(text, bad); };
+$("update_check").addEventListener("click", () => {
+  $("update_check").disabled = true; // 答えが来るまで
+  updateNote("確かめています…");
+  send({ type: "update_check" });
+});
 const INSTALL = ["update_install", "news_install"].map($);
+let updateSeq = 0;
 for (const b of INSTALL) b.addEventListener("click", () => {
   for (const x of INSTALL) x.disabled = true; // 答えが来るまで、2つ目を取りに行かせない
   say("インストーラーを取ってきて照らしています…");
@@ -2052,7 +2102,7 @@ function renderLearned() {
   if (confirmClear) {
     const yes = el("button", { textContent: "消去", className: "danger" });
     const no = el("button", { textContent: "キャンセル" });
-    yes.addEventListener("click", () => { confirmClear = false; send({ type: "clear_learning" }); });
+    yes.addEventListener("click", () => { confirmClear = false; send({ type: "clear_learning" }); recentGone.clear(); loadRecent(); });
     no.addEventListener("click", () => { confirmClear = false; renderLearned(); });
     box.replaceChildren(el("span", { textContent: "学習履歴と予測の履歴を消去しますか？" }), yes, no);
   } else {
@@ -2081,6 +2131,59 @@ function renderChosen() {
     box.replaceChildren(clear);
   }
 }
+
+// rittoku: 最近の学習（一覧・1件ずつの削除・元に戻す。learned.rs）。消した行は、この窓を閉じるまで線を引いて残し、戻せる
+let recent = [];
+const recentGone = new Map(); // 鍵・読み・書き方 → 消した行
+let recentShown = 50;
+let recentBusy = false;
+let recentSeq = 0; // 一覧を頼むたび・消す・戻すたびに進める（あとから届いた古い一覧で、消した行を片づけない）
+const loadRecent = () => send({ type: "text_learned_load", seq: ++recentSeq });
+const recentId = (x) => [x.key, x.reading, x.text].join("\n");
+const APP_NAMES = { "chrome.exe": "Chrome", "msedge.exe": "Edge", "firefox.exe": "Firefox", "code.exe": "VS Code", "claude.exe": "Claude", "line.exe": "LINE",
+  "discord.exe": "Discord", "slack.exe": "Slack", "notepad.exe": "メモ帳", "explorer.exe": "エクスプローラー", "winword.exe": "Word", "excel.exe": "Excel", "outlook.exe": "Outlook" };
+function recentWhere(x) {
+  if (x.key === "共通") return "共通";
+  if (x.key.startsWith("app-")) {
+    const exe = x.key.slice(4);
+    return APP_NAMES[exe] ?? exe.replace(/\.exe$/, "");
+  }
+  return works.works.find((w) => w.workUid === x.key)?.title || x.work || x.key;
+}
+function renderRecent() {
+  const id = (x) => recentGone.has(recentId(x));
+  const all = [...recent.filter((x) => !id(x)), ...recentGone.values()].sort((a, b) => b.t - a.t);
+  const where = $("recent_where").value;
+  const names = [...new Set(all.map(recentWhere))].sort((a, b) => a.localeCompare(b, "ja"));
+  $("recent_where").replaceChildren(el("option", { value: "", textContent: "すべてのアプリ・作品" }), ...names.map((n) => el("option", { value: n, textContent: n })));
+  $("recent_where").value = names.includes(where) ? where : "";
+  const find = $("recent_find").value.trim();
+  const list = all.filter((x) => (!$("recent_where").value || recentWhere(x) === $("recent_where").value) && (!find || x.reading.includes(find) || x.text.includes(find)));
+  $("recent_rows").replaceChildren(...list.slice(0, recentShown).map((x) => {
+    const gone = id(x);
+    const b = el("button", { textContent: gone ? "元に戻す" : "削除", disabled: recentBusy });
+    b.addEventListener("click", () => {
+      recentBusy = true;
+      recentSeq++;
+      renderRecent();
+      send({ type: gone ? "text_learned_restore" : "text_learned_forget", key: x.key, reading: x.reading, text: x.text, times: x.times, engine: x.engine, joined: x.joined });
+    });
+    const when = x.t ? new Date(x.t).toLocaleString("ja-JP", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
+    const text = el("td", { title: x.text }, x.text);
+    if (x.times > 1) text.append(el("span", { className: "times", textContent: `${x.times}回` }));
+    return el("tr", { className: gone ? "gone" : "" }, el("td", { textContent: x.reading, title: x.reading }), text,
+      el("td", { className: "where", textContent: recentWhere(x), title: recentWhere(x) }), el("td", { className: "when", textContent: when }), el("td", {}, b));
+  }));
+  $("recent_table").hidden = !list.length;
+  $("recent_none").hidden = !!list.length;
+  $("recent_none").textContent = all.length ? "見つかりません" : "まだありません";
+  $("recent_more").hidden = list.length <= recentShown;
+}
+$("recent_find").addEventListener("input", () => { recentShown = 50; renderRecent(); });
+$("recent_where").addEventListener("change", () => { recentShown = 50; renderRecent(); });
+$("recent_more").firstElementChild.addEventListener("click", () => { recentShown += 50; renderRecent(); });
+// 設定を開いたまま打って覚えた分も出す
+if (!ANDROID) document.querySelector('nav [data-page="learning"]')?.addEventListener("click", () => loadRecent());
 
 // The Android keyboard's settings ({vibrate, vibrate_hold, preview, height}), which the
 // app keeps; null elsewhere.
@@ -2504,7 +2607,11 @@ window.setsuna = {
     }
     if (msg.type === "update") {
       const show = msg.available !== false;
-      for (const b of INSTALL) b.disabled = !!msg.installing; // 取ってくるあいだに来た、ほかの答えでは戻さない
+      // 取ってくるあいだに来た、ほかの答えでは戻さない。前後して届いた古い答え（番号が小さい）では、押せる・押せないを替えない
+      if ((msg.seq ?? updateSeq) >= updateSeq) {
+        updateSeq = msg.seq ?? updateSeq;
+        for (const b of INSTALL) b.disabled = !!msg.installing;
+      }
       // 更新の確かめを切っているときは、帯も印も出さない
       news = (show && msg.enabled && msg.found?.version) || null;
       renderNews();
@@ -2525,7 +2632,7 @@ window.setsuna = {
           $("update_found_summary").replaceChildren(...(f.summary ?? []).map((t) => { const d = document.createElement("div"); d.textContent = t; return d; }));
         }
       }
-      if (msg.status) say(msg.status, failed(msg));
+      if (msg.status) updateNote(msg.status, failed(msg));
       return;
     }
     if (msg.type === "saki") {
@@ -2576,7 +2683,35 @@ window.setsuna = {
       chosen = msg.count ?? 0;
       chosenFiles = msg.files ?? 0;
       renderChosen();
-      if (msg.status) say(msg.status, failed(msg));
+      if (msg.status) {
+        say(msg.status, failed(msg));
+        // 全部消したあと：前に消した行も、もう一覧に残さない
+        recentGone.clear();
+        loadRecent();
+      }
+      return;
+    }
+    if (msg.type === "learned_list") {
+      $("recent_head").hidden = $("recent_card").hidden = !msg.available;
+      recent = msg.items ?? [];
+      // 消したあとで、また覚えた行は、ふつうの行に戻す
+      if (msg.seq === recentSeq) for (const x of recent) recentGone.delete(recentId(x));
+      renderRecent();
+      return;
+    }
+    if (msg.type === "learned_done") {
+      recentBusy = false;
+      const id = recentId(msg);
+      if (msg.forgot) {
+        const x = recentGone.get(id) ?? recent.find((r) => recentId(r) === id);
+        if (x) recentGone.set(id, x);
+      } else if (recentGone.has(id)) {
+        const x = recentGone.get(id);
+        recentGone.delete(id);
+        if (!recent.some((r) => recentId(r) === id)) recent.push(x);
+      }
+      renderRecent();
+      say(msg.status, failed(msg));
       return;
     }
     if (msg.type === "text") {
@@ -2688,6 +2823,7 @@ window.setsuna = {
         send({ type: "update_load" });
         send({ type: "text_load", target: "" });
         if (!ANDROID) send({ type: "text_chosen_load" });
+        if (!ANDROID) loadRecent();
         send({ type: "tune_load" });
         if (!ANDROID) send({ type: "report_load" });
         if (ANDROID) send({ type: "keyboard_load" });

@@ -37,6 +37,8 @@ pub struct EngineResult {
     pub pinned: Vec<bool>,
     /// Rittoku IME：エンジンの学習の鍵（作品・アプリ。ファイルの名前に使える形）。フロントエンドは自分の学習をこの鍵で分ける（`Learnings`）。無ければ前のエンジン
     pub learn_key: Option<String>,
+    /// Rittoku IME：エンジンが、いまの作品・アプリで `reading` に覚えている書き方（候補の窓の「学」の印）
+    pub learned: Vec<String>,
     /// Rittoku IME：打っている原稿が縦書きか（統合の小説エディターなどの知らせ。知らせが無い・古い・ほかのアプリなら None）
     pub vertical: Option<bool>,
     /// The engine's reading corrector's reading, when it changed `reading`:

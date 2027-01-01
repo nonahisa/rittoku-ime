@@ -390,6 +390,7 @@ impl SetsunaTextService_Impl {
                 KeyKind::Question => inner.engine.handle_punctuation("？"),
                 KeyKind::Punctuation(s) => inner.engine.handle_punctuation(&s),
                 KeyKind::ForgetCandidate => inner.engine.handle_forget_candidate(),
+                KeyKind::CommitShown => inner.engine.handle_commit_shown(),
             } };
             if !clear.is_empty() {
                 let mut a = clear;
@@ -872,12 +873,13 @@ fn apply_actions_inner(
     // typing; while typing with the caret moved off the end, the caret is
     // shown where it is (and a move alone is not a no-op).
     // rittoku: 元の右クリックの固定の印（「固」）は pins（Rittoku の「もしかして」の marks と分ける）
-    let (converting, caret, pins) = {
+    let (converting, caret, pins, learned) = {
         let inner = service.inner.borrow();
         (
             inner.engine.is_converting(),
             inner.engine.caret(),
             inner.engine.pinned_indices(),
+            inner.engine.learned_indices(),
         )
     };
     let preedit_key = |text: &str| match caret {
@@ -1128,6 +1130,7 @@ fn apply_actions_inner(
                     // caret query actually returned a rect
                     let at = anchor(0);
                     cw.borrow_mut().set_pins(&pins);
+                    cw.borrow_mut().set_learned(&learned);
                     // オリジナルIME：「もしかして」の行に印
                     let marks = service.inner.borrow().engine.typo_marks(&list);
                     cw.borrow_mut().show_marked(&list, selected, at, &marks);
@@ -1136,6 +1139,7 @@ fn apply_actions_inner(
                     // under the focused segment
                     let at = anchor(at as i32);
                     cw.borrow_mut().set_pins(&pins);
+                    cw.borrow_mut().set_learned(&learned);
                     cw.borrow_mut().show(&list, selected, at);
                 }
                 Action::HideCandidates => {

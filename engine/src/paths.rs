@@ -110,6 +110,13 @@ pub fn migrate(old: &Path, new: &Path) -> Option<usize> {
     }
     let tmp = new.with_file_name(format!("{}.写しかけ", new.file_name()?.to_string_lossy()));
     let _ = std::fs::remove_dir_all(&tmp);
+    let done = copy_and_switch(old, new, &tmp);
+    if done.is_none() {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    done
+}
+fn copy_and_switch(old: &Path, new: &Path, tmp: &Path) -> Option<usize> {
     let mut n = 0;
     for p in walk(old) {
         let rel = p.strip_prefix(old).ok()?;
@@ -121,14 +128,34 @@ pub fn migrate(old: &Path, new: &Path) -> Option<usize> {
         }
         let to = tmp.join(rel);
         std::fs::create_dir_all(to.parent()?).ok()?;
-        std::fs::copy(&p, &to).ok()?;
+        copy_patiently(&p, &to).ok()?;
         n += 1;
     }
-    std::fs::create_dir_all(&tmp).ok()?;
-    std::fs::rename(&tmp, new).ok()?;
+    std::fs::create_dir_all(tmp).ok()?;
+    std::fs::rename(tmp, new).ok()?;
     let at = chrono::Local::now().to_rfc3339();
     let _ = std::fs::write(old.join(MOVED_MARK), serde_json::json!({"to": new.display().to_string(), "at": at, "files": n}).to_string());
     Some(n)
+}
+
+/// ほかのプログラムがつかんでいる間だけのことが多いので、少し待って3回まで
+fn copy_patiently(from: &Path, to: &Path) -> std::io::Result<u64> {
+    let mut last = std::fs::copy(from, to);
+    for _ in 0..2 {
+        if last.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        last = std::fs::copy(from, to);
+    }
+    last
+}
+
+/// 写したあとに使う置き場。写せなかったときは、古い置き場をそのまま使う（新しい置き場を空で作ると、次に起きたときに写さなくなり、
+/// 前の学習が使われないままになる）
+fn after_migrate(old: &Path, new: &Path) -> PathBuf {
+    let _ = migrate(old, new);
+    if !new.exists() && old.is_dir() { old } else { new }.to_path_buf()
 }
 
 fn local_base() -> PathBuf {
@@ -145,11 +172,8 @@ pub fn local_dir() -> PathBuf {
     if in_test_env() {
         return if !new.exists() && old.is_dir() { old } else { new };
     }
-    static ONCE: OnceLock<()> = OnceLock::new();
-    ONCE.get_or_init(|| {
-        let _ = migrate(&old, &new);
-    });
-    new
+    static PLACE: OnceLock<PathBuf> = OnceLock::new();
+    PLACE.get_or_init(|| after_migrate(&old, &new)).clone()
 }
 
 /// 移る間に読む、古い置き場（あれば）
@@ -416,6 +440,26 @@ mod tests {
         // 古い置き場が無ければ何もしない
         assert_eq!(migrate(&base.join("無い"), &base.join("無い新")), None);
         assert!(!base.join("無い新").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 1つでも写せなければ、古い置き場のまま使い、次に起きたときに写し直す
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_move_keeps_the_old_place_and_is_tried_again() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = tmp("move-fail");
+        let (old, new) = (base.join(OLD_DIR), base.join(NEW_DIR));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("state.json"), "{}").unwrap();
+        std::fs::write(old.join("機械.json"), "{}").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(old.join("機械.json")).unwrap();
+        assert_eq!(after_migrate(&old, &new), old);
+        assert!(!new.exists() && !old.join(MOVED_MARK).exists());
+        assert!(!base.join(format!("{NEW_DIR}.写しかけ")).exists(), "写しかけを残さない");
+        drop(held);
+        assert_eq!(after_migrate(&old, &new), new);
+        assert!(new.join("機械.json").is_file() && old.join(MOVED_MARK).is_file());
         let _ = std::fs::remove_dir_all(&base);
     }
 

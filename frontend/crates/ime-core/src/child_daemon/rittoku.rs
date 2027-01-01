@@ -48,6 +48,14 @@ pub fn set_no_dates(off: bool) {
     NO_DATES.store(off, Ordering::SeqCst);
 }
 
+/// Rittoku IME：設定で「関西弁の候補」を入れてあるか（`NO_DATES` と同じ道でエンジンへ渡す。頼みの `kansai`）
+pub(crate) static KANSAI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Rittoku IME：`KANSAI` を置く
+pub fn set_kansai(on: bool) {
+    KANSAI.store(on, Ordering::SeqCst);
+}
+
 /// 六徳 IME：溜めておく確定の知らせの数（エンジンが答えないあいだに増えた分は、古いものから捨てる）
 pub(crate) const NOTICES: usize = 16;
 

@@ -67,50 +67,73 @@ pub(crate) fn read_strict(p: &Path) -> Result<Option<Value>, Unread> {
 fn read_json(p: &Path) -> Option<Value> {
     read_strict(p).ok().flatten()
 }
-/// 書き直すために読む、組（{…}）のファイル。機械が書くものだけに使う：壊れていたら消さずに名前を替えて脇へ残し、空から始める。
-/// いま読めないだけなら Err（呼ぶ側は書かない）
-fn read_map_to_write(p: &Path) -> anyhow::Result<Map<String, Value>> {
+/// 書き直すために読む、組（{…}）のファイルと、壊れていたか。機械が書くものだけに使う：壊れていたら、写しを脇へ残して空から始める。
+/// 元のファイルは、呼ぶ側が書けたときに初めて替わる（書けなければ、次もまた「壊れている」から始められる）。いま読めないだけなら Err（呼ぶ側は書かない）
+fn read_map_to_write(p: &Path) -> anyhow::Result<(Map<String, Value>, bool)> {
     match read_strict(p) {
-        Ok(None) => Ok(Map::new()),
-        Ok(Some(Value::Object(o))) => Ok(o),
+        Ok(None) => Ok((Map::new(), false)),
+        Ok(Some(Value::Object(o))) => Ok((o, false)),
         Err(e @ Unread::Busy(_)) => Err(anyhow::anyhow!("{e}")),
         Ok(Some(_)) | Err(Unread::Broken) => {
             set_aside(p)?;
-            Ok(Map::new())
+            Ok((Map::new(), true))
         }
     }
 }
-/// 壊れたファイルを `<名前>.壊れた-<時刻>` に残す（拡張子が替わるので、どこからも読まれない）
+/// 壊れたファイルの写しを `<名前>.壊れた-<時刻>` に残す（拡張子が替わるので、どこからも読まれない）
 fn set_aside(p: &Path) -> std::io::Result<()> {
     let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    fs::rename(p, p.with_file_name(format!("{name}.壊れた-{}", chrono::Local::now().format("%Y%m%d-%H%M%S-%3f"))))?;
+    fs::copy(p, p.with_file_name(format!("{name}.壊れた-{}", chrono::Local::now().format("%Y%m%d-%H%M%S-%3f"))))?;
     eprintln!("[novel-ime-core] 壊れたファイルを脇へ残した");
     Ok(())
 }
 
 /// 学習・登録した語を「読んで、足して、全部を書く」あいだ持つロック（エンジンが2つ起きているとき、片方の1語が消えないように）。
 /// 半秒待っても取れなければ、持たずに進む（打つのを止めない）。落とすと外れる。入れ子にしない
-pub(crate) struct WriteLock(#[allow(dead_code)] Option<fs::File>);
+pub(crate) struct WriteLock {
+    #[allow(dead_code)]
+    file: Option<fs::File>,
+    busy: bool,
+}
 pub(crate) fn write_lock() -> WriteLock {
     lock_in(&paths::learn_dir())
 }
 impl WriteLock {
     /// 取れているか（`write_lock` は、取れなくても進むための印を返す）
     fn held(&self) -> bool {
-        self.0.is_some()
+        self.file.is_some()
+    }
+    /// ほかのエンジンが持っていて取れなかったか（ロックの仕組みが使えない置き場では false）
+    pub(crate) fn busy(&self) -> bool {
+        self.busy
     }
 }
 /// `dir` の中の `書く.lock` を取る（決まりは `write_lock` と同じ）
 pub(crate) fn lock_in(dir: &Path) -> WriteLock {
     let _ = fs::create_dir_all(dir);
-    let Ok(f) = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("書く.lock")) else { return WriteLock(None) };
-    for _ in 0..50 {
-        if f.try_lock().is_ok() {
-            return WriteLock(Some(f));
+    lock_tries(&dir.join("書く.lock"), 50)
+}
+/// 待たずに1回だけ試す
+pub(crate) fn write_lock_now() -> WriteLock {
+    lock_tries(&paths::learn_dir().join("書く.lock"), 1)
+}
+/// フロントエンドの行を取り込むあいだのロック（待たずに1回だけ）。書くロックとは別：書くのがふさがっていても、取り込んで待たせておける
+fn take_in_lock() -> WriteLock {
+    lock_tries(&paths::learn_dir().join("取り込み.lock"), 1)
+}
+fn lock_tries(path: &Path, tries: usize) -> WriteLock {
+    let Ok(f) = fs::OpenOptions::new().create(true).truncate(false).write(true).open(path) else { return WriteLock { file: None, busy: false } };
+    let mut busy = false;
+    for i in 0..tries {
+        match f.try_lock() {
+            Ok(()) => return WriteLock { file: Some(f), busy: false },
+            Err(e) => busy = matches!(e, fs::TryLockError::WouldBlock),
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        if i + 1 < tries {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
-    WriteLock(None)
+    WriteLock { file: None, busy }
 }
 /// フォルダーの *.json（OS が返す順。Python の glob と同じ）
 fn jsons(dir: &Path) -> Vec<PathBuf> {
@@ -212,6 +235,64 @@ pub fn dict_terms(p: &Path) -> Option<(Terms, usize)> {
         }
     }
     Some((t, bad))
+}
+
+/// 読みの無い用語（統合が `#noreading` で始まる行で渡す。列は 表記・種類・本体の名前・本文に出る回数。前のエンジンは `#` の行を読まない。
+/// D0246）。語でない見出しを外したあとの（表記, 回数）。種類 world は、世界観のうち分類が「用語」でない項目
+/// 2つ目は同じ辞書の人物の行（用語の読みを推すとき、名前の所はその読みにする）。辞書がいま読めなければ None
+pub fn dict_noreading(p: &Path) -> Option<(Vec<(String, u64)>, Terms)> {
+    let s = fs::read_to_string(p).ok()?;
+    if !s.lines().next().is_some_and(dict_head) {
+        return Some((vec![], vec![]));
+    }
+    let mut out: Vec<(String, u64)> = vec![];
+    for l in s.lines() {
+        let f: Vec<&str> = l.trim_end_matches('\r').split('\t').collect();
+        if f[0] != "#noreading" || f.len() < 5 {
+            continue;
+        }
+        let (name, kind, n) = (f[1].trim(), f[2].trim(), f[4].trim().parse::<u64>().unwrap_or(0));
+        if n == 0 || !(2..=64).contains(&clen(name)) || kind == "world" && (n < 3 || name.contains('の')) || out.iter().any(|(a, _)| a == name) {
+            continue;
+        }
+        out.push((name.to_string(), n));
+    }
+    let people = s.lines().map(|l| l.split('\t').collect::<Vec<_>>()).filter(|f| f.len() > 2 && f[2] == "character" && !f[0].starts_with('#')).map(|f| (f[0].to_string(), hira(f[1]))).filter(|(_, r)| all_hira(r)).collect();
+    Some((out, people))
+}
+/// 作品の本文（同じ読みの別の語が本文によく出るかを数えるため。メモリーに持つだけ）
+pub fn body_text(dir: &Path) -> String {
+    const MAX: u64 = 30 << 20;
+    let (mut out, mut left, mut todo) = (String::new(), MAX, vec![dir.to_path_buf()]);
+    while let Some(d) = todo.pop() {
+        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+            let (p, name) = (e.path(), e.file_name().to_string_lossy().to_string());
+            let Ok(m) = e.metadata() else { continue };
+            if m.is_dir() {
+                if !name.starts_with('.') && name != "設定" && name != "資料" {
+                    todo.push(p);
+                }
+            } else if (name.ends_with(".txt") || name.ends_with(".md")) && m.len() <= left {
+                left -= m.len();
+                out.push_str(&String::from_utf8_lossy(&fs::read(&p).unwrap_or_default()));
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+/// `body` に `word` が出る回数。漢字1字は、ほかの漢字と続かない所だけ（「桜」に「桜井」を数えない）。
+/// ひらがな2字までは、ほかの語の中にいくらでもあって数えられないので、いちばん多いとみなす
+pub fn count_word(body: &str, word: &str) -> u64 {
+    let kanji = |c: Option<char>| c.is_some_and(|c| ('一'..='鿿').contains(&c) || c == '々');
+    let n = clen(word);
+    if n == 0 || n <= 2 && all_hira(word) {
+        return u64::MAX;
+    }
+    if n > 1 || !kanji(word.chars().next()) {
+        return body.matches(word).count() as u64;
+    }
+    body.match_indices(word).filter(|(i, _)| !kanji(body[..*i].chars().next_back()) && !kanji(body[i + word.len()..].chars().next())).count() as u64
 }
 
 /// 統合が足す「本文でよく使う語」の種類（欄の名前は統合と合わせる）
@@ -357,7 +438,9 @@ pub fn user_words(work: &str) -> Terms {
 pub fn toggle_word(work: &str, text: &str, reading: &str) -> anyhow::Result<bool> {
     let reading = hira(reading);
     anyhow::ensure!(!text.is_empty() && all_hira(&reading), "読みはかなで");
-    let _lock = write_lock();
+    // 画面から1回ずつ頼まれる物なので、打つときより長く待つ。それでも取れなければ、もう片方の語を消さないように断る
+    let lock = lock_tries(&paths::learn_dir().join("書く.lock"), 300);
+    anyhow::ensure!(!lock.busy(), "ほかの登録がまだ終わっていないので、書かずに止めた。少し待ってから、もう一度登録してください");
     // 作者が手で直すこともあるファイルなので、読めない・壊れているときは触らずに断る
     let mut d = match read_strict(&words_path(work)) {
         Ok(None) => Map::new(),
@@ -520,6 +603,11 @@ pub struct Learn {
     work: String,
     own_whole: Map<String, Value>,
     own_words: Map<String, Value>,
+    /// 1回だけ選んだ書き方（読み → {書き方: 1}）。まだ効かせず、もう1回選んだら2回分を `whole` へ移す
+    /// （D0233「どの変換も2回で覚える」。それまでに覚えた分は、1回でもそのまま効く）
+    once: Map<String, Value>,
+    /// 1回だけ選んだ語のつながり（`words` と同じ鍵）。文が違っても、同じ読みと書き方の語を2回選んだら `words` へ移す
+    once_words: Map<String, Value>,
     pub whole: Map<String, Value>,
     pub words: Map<String, Value>,
     /// `words` から渡した文章の分を除いたもの（作者が選んだ分だけ。`words_dict` の元）
@@ -531,6 +619,9 @@ pub struct Learn {
     /// 渡した文章から覚えたファイル（`textlearn`）の、読んだときの印
     pub text_stamp: u64,
 }
+
+/// 1回だけの控え（`once`・`once_words`）に残す読みの数
+const ONCE_MAX: usize = 3000;
 
 fn first_max(g: &Map<String, Value>) -> Option<(&String, f64)> {
     let mut best: Option<(&String, f64)> = None;
@@ -561,23 +652,21 @@ impl Learn {
         let stamp = crate::record::cleared_stamp();
         anyhow::ensure!(stamp.is_some(), "学習を消した印がいま読めない");
         let gone = crate::record::cleared()?;
-        let was = path.exists();
-        let o = read_map_to_write(&path)?;
-        let lost = was && !path.exists();
+        let (o, lost) = read_map_to_write(&path)?;
         let mut l = Self::of(work, Some(Value::Object(o)));
         l.cleared = stamp;
         if lost {
             let al = uid_aliases();
             for v in gone.chosen(crate::record::own()).iter().filter(|v| same_work(&v["作品"], work, &al)) {
                 let ws = pairs_of(&v["語"]);
-                l.bump_own(v["読み"].as_str().unwrap_or(""), v["書き方"].as_str().unwrap_or(""), &ws);
+                l.bump_own(v["読み"].as_str().unwrap_or(""), v["書き方"].as_str().unwrap_or(""), &ws, 1);
             }
         }
         Ok(l)
     }
     fn of(work: &str, file: Option<Value>) -> Self {
         let path = Self::path_of(work);
-        let (mut whole, mut words) = (Map::new(), Map::new());
+        let (mut whole, mut words, mut once, mut once_words) = (Map::new(), Map::new(), Map::new(), Map::new());
         if let Some(Value::Object(mut o)) = file {
             if let Some(Value::Object(w)) = o.remove("whole") {
                 whole = w;
@@ -585,10 +674,22 @@ impl Learn {
             if let Some(Value::Object(w)) = o.remove("words") {
                 words = w;
             }
+            if let Some(Value::Object(w)) = o.remove("once") {
+                once = w;
+            }
+            if let Some(Value::Object(w)) = o.remove("once_words") {
+                once_words = w;
+            }
+        }
+        let al = uid_aliases();
+        let others = crate::record::foreign();
+        let forgot: Vec<&Value> = others.iter().filter(|v| v["op"] == "忘れた" && same_work(&v["作品"], work, &al)).collect();
+        if !forgot.is_empty() {
+            Self::forget_from_others(&mut whole, &mut words, &forgot, work, &al);
         }
         let (own_whole, own_words) = (whole.clone(), words.clone());
         let chosen_words = words.clone();
-        let mut l = Self { path, work: work.to_string(), own_whole, own_words, whole, words, chosen_words, text_words: Map::new(), cleared: crate::record::cleared_stamp(), text_stamp: crate::textlearn::stamp(work) };
+        let mut l = Self { path, work: work.to_string(), own_whole, own_words, once, once_words, whole, words, chosen_words, text_words: Map::new(), cleared: crate::record::cleared_stamp(), text_stamp: crate::textlearn::stamp(work) };
         // 渡した文章から覚えた数を、重みを掛けて足す（見るほうだけ。ふだんの学習のファイルには書かない）
         for (k, g) in crate::textlearn::merged(work) {
             let Value::Object(g) = g else { continue };
@@ -601,9 +702,8 @@ impl Learn {
             }
             l.text_words.insert(k, Value::Object(g));
         }
-        let al = uid_aliases();
         let foreign = match crate::record::cleared() {
-            Ok(c) => c.chosen(crate::record::foreign()),
+            Ok(c) => c.chosen(others),
             // 消した印がいま読めない：ほかの機械の分を足さずに答え、次の頼みで読み直す（印を合わない値にしておく）
             Err(_) => {
                 l.text_stamp = u64::MAX;
@@ -613,56 +713,204 @@ impl Learn {
         for v in foreign {
             if same_work(&v["作品"], work, &al) {
                 let ws = pairs_of(&v["語"]);
-                l.bump_view(v["読み"].as_str().unwrap_or(""), v["書き方"].as_str().unwrap_or(""), &ws);
+                l.bump_view(v["読み"].as_str().unwrap_or(""), v["書き方"].as_str().unwrap_or(""), &ws, 1);
             }
         }
         l
+    }
+    /// ほかの機械で忘れたものを、自分の機械の数からも外す（外さないと、消した機械の外では残り、［元に戻す］で二重になる）。
+    /// 残すのは、忘れたあとに自分で選んだ回数まで。何度当てても同じなので、当てた印は要らない
+    fn forget_from_others(whole: &mut Map<String, Value>, words: &mut Map<String, Value>, forgot: &[&Value], work: &str, al: &HashMap<String, String>) {
+        let mine: Vec<Value> = crate::record::own().into_iter().filter(|v| v["op"] == "選んだ" && same_work(&v["作品"], work, al)).collect();
+        for f in forgot {
+            let (reading, text) = (f["読み"].as_str().unwrap_or(""), f["書き方"].as_str().unwrap_or(""));
+            let n = whole.get(reading).and_then(|g| g.get(text)).and_then(Value::as_f64).unwrap_or(0.0);
+            let later = mine.iter().filter(|v| v["読み"] == f["読み"] && v["書き方"] == f["書き方"] && v["t"].as_u64() > f["t"].as_u64()).count() as f64;
+            if n > later {
+                Self::lower(whole, reading, text, n - later);
+                let mut prev = String::new();
+                for (r, s) in pairs_of(&f["語"]) {
+                    Self::lower(words, &format!("{prev}|{r}"), &s, n - later);
+                    prev = s;
+                }
+            }
+        }
     }
     fn save(&self) -> anyhow::Result<()> {
         // 読んでから書くまでのあいだに消されていたら、消す前の全部を書き戻さない（ロックを取れずに進んだとき）
         let same = || crate::record::cleared_stamp() == self.cleared;
         anyhow::ensure!(same(), "学習が消されたので、消す前の分を書かない");
+        // 1回だけの控えは、書くたびに全部を書き直すので、新しい順に ONCE_MAX まで（古い1回は、もう1回目とみなさない）
+        let newest = |m: &Map<String, Value>| -> Map<String, Value> { m.iter().skip(m.len().saturating_sub(ONCE_MAX)).map(|(k, v)| (k.clone(), v.clone())).collect() };
         let mut o = Map::new();
         o.insert("whole".into(), Value::Object(self.own_whole.clone()));
         o.insert("words".into(), Value::Object(self.own_words.clone()));
+        if !self.once.is_empty() {
+            o.insert("once".into(), Value::Object(newest(&self.once)));
+        }
+        if !self.once_words.is_empty() {
+            o.insert("once_words".into(), Value::Object(newest(&self.once_words)));
+        }
         write_atomic_if(&self.path, &serde_json::to_string(&Value::Object(o))?, same)
     }
-    /// 自分の機械の1回分を足す（書く分と見る分の両方）
-    fn bump_own(&mut self, reading: &str, text: &str, ws: &[(String, String)]) {
-        Self::bump(&mut self.own_whole, reading, text);
+    /// 自分の機械の `times` 回分を足す（書く分と見る分の両方）
+    fn bump_own(&mut self, reading: &str, text: &str, ws: &[(String, String)], times: u32) {
+        Self::bump(&mut self.own_whole, reading, text, times);
         let mut prev = String::new();
         for (r, s) in ws {
-            Self::bump(&mut self.own_words, &format!("{prev}|{r}"), s);
+            Self::bump(&mut self.own_words, &format!("{prev}|{r}"), s, times);
             prev = s.clone();
         }
-        self.bump_view(reading, text, ws);
+        self.bump_view(reading, text, ws, times);
     }
-    fn bump_view(&mut self, reading: &str, text: &str, ws: &[(String, String)]) {
-        Self::bump(&mut self.whole, reading, text);
+    fn bump_view(&mut self, reading: &str, text: &str, ws: &[(String, String)], times: u32) {
+        Self::bump(&mut self.whole, reading, text, times);
         let mut prev = String::new();
         for (r, s) in ws {
-            Self::bump(&mut self.words, &format!("{prev}|{r}"), s);
-            Self::bump(&mut self.chosen_words, &format!("{prev}|{r}"), s);
+            Self::bump(&mut self.words, &format!("{prev}|{r}"), s, times);
+            Self::bump(&mut self.chosen_words, &format!("{prev}|{r}"), s, times);
             prev = s.clone();
         }
     }
-    fn bump(m: &mut Map<String, Value>, k: &str, s: &str) {
+    fn bump(m: &mut Map<String, Value>, k: &str, s: &str, times: u32) {
         let g = m.entry(k.to_string()).or_insert_with(|| Value::Object(Map::new()));
         if let Value::Object(g) = g {
             // 見るほうには文章から覚えた数（重みで端数）も入るので、f64 で足す（端数が無ければ整数のまま書く）
-            let n = g.get(s).and_then(Value::as_f64).unwrap_or(0.0) + 1.0;
+            let n = g.get(s).and_then(Value::as_f64).unwrap_or(0.0) + f64::from(times);
             g.insert(s.to_string(), if n.fract() == 0.0 { Value::from(n as i64) } else { Value::from(n) });
         }
     }
-    pub fn add(&mut self, reading: &str, text: &str, words: &[crate::Word]) -> anyhow::Result<()> {
+    pub fn add(&mut self, reading: &str, text: &str, words: &[crate::Word], times: u32) -> anyhow::Result<()> {
         let ws: Vec<(String, String)> = words.iter().map(|x| (x.r.clone(), x.s.clone())).collect();
-        self.bump_own(reading, text, &ws);
+        self.bump_own(reading, text, &ws, times);
         self.save()?;
-        // 記録（ほかの機械へ渡す分）が書けなくても、自分の学習は済んでいる
-        if let Err(e) = crate::record::append("選んだ", &self.work, reading, text, Some(&ws)) {
+        self.tell_others(reading, text, &ws, times);
+        Ok(())
+    }
+    /// 1回選んだ：初めてなら覚えておくだけにし、2回目から数える。もう覚えている書き方なら、1回足す
+    pub fn pick(&mut self, reading: &str, text: &str, words: &[crate::Word]) -> anyhow::Result<()> {
+        let ws: Vec<(String, String)> = words.iter().map(|x| (x.r.clone(), x.s.clone())).collect();
+        self.pick_words(&ws);
+        let times = if self.whole.get(reading).and_then(|g| g.get(text)).and_then(Value::as_f64).unwrap_or(0.0) > 0.0 {
+            1
+        } else if self.once.get(reading).and_then(|g| g.get(text)).is_some() {
+            Self::lower(&mut self.once, reading, text, 1.0);
+            2
+        } else {
+            Self::bump(&mut self.once, reading, text, 1);
+            return self.save();
+        };
+        // 語は `pick_words` で数えた
+        self.bump_own(reading, text, &[], times);
+        self.save()?;
+        self.tell_others(reading, text, &ws, times);
+        Ok(())
+    }
+    /// 語のつながりも2回で覚える。読みと書き方が同じなら、前の語が違っても合わせて数える
+    fn pick_words(&mut self, ws: &[(String, String)]) {
+        let mut prev = String::new();
+        for (i, (r, s)) in ws.iter().enumerate() {
+            // 1つの文に同じ語が2つあっても、選んだのは1回
+            if ws[..i].contains(&ws[i]) {
+                prev = s.clone();
+                continue;
+            }
+            let (key, tail) = (format!("{prev}|{r}"), format!("|{r}"));
+            let n = |m: &Map<String, Value>| m.iter().filter(|(k, _)| k.ends_with(&tail)).filter_map(|(_, g)| g.get(s).and_then(Value::as_f64)).sum::<f64>();
+            Self::bump(&mut self.once_words, &key, s, 1);
+            if n(&self.chosen_words) > 0.0 || n(&self.once_words) >= 2.0 {
+                let all: Vec<(String, f64)> = self.once_words.iter().filter(|(k, _)| k.ends_with(&tail)).filter_map(|(k, g)| Some((k.clone(), g.get(s)?.as_f64()?))).collect();
+                for (k, c) in all {
+                    Self::lower(&mut self.once_words, &k, s, c);
+                    for m in [&mut self.own_words, &mut self.words, &mut self.chosen_words] {
+                        Self::bump(m, &k, s, c as u32);
+                    }
+                }
+            }
+            prev = s.clone();
+        }
+    }
+    /// ほかの機械へ渡す記録に書く。書けなくても、自分の学習は済んでいる
+    fn tell_others(&self, reading: &str, text: &str, ws: &[(String, String)], times: u32) {
+        if let Err(e) = crate::record::append_times("選んだ", &self.work, reading, text, Some(ws), times) {
             eprintln!("[novel-ime-core] ほかの機械へ渡す記録に書けない：{e}");
         }
+    }
+    /// 忘れる（Ctrl+Delete）：この読みのこの書き方の回数を全部外し、一緒に数えた語のつながりからも同じ回数を引く
+    /// `exact`：この読みと書き方だけ（設定の一覧から）。そうでなければ、文の中の、つないで覚えた語も忘れる
+    pub fn forget(&mut self, reading: &str, text: &str, words: &[crate::Word], exact: bool) -> anyhow::Result<()> {
+        let mut ws: Vec<(String, String)> = words.iter().map(|x| (x.r.clone(), x.s.clone())).collect();
+        let count = |m: &Map<String, Value>, k: &str, s: &str| m.get(k).and_then(|g| g.get(s)).and_then(Value::as_f64).unwrap_or(0.0);
+        let (n, once) = (count(&self.own_whole, reading, text), count(&self.once, reading, text));
+        // 文として覚えていないのは、つないで覚えた語を含む文：その語のほうを忘れる
+        if !exact && n + once + count(&self.whole, reading, text) == 0.0 {
+            for (r, s) in self.joined_in(reading, text, words) {
+                let one = [crate::Word { s: s.clone(), r: r.clone() }];
+                self.forget(&r, &s, &one, true)?;
+            }
+        }
+        // 続けて確定した語をつないで覚えた物は、丸ごと1語で数えてある。同じ字を一覧から選んだ分は、語に分けて数えてあるので、残りをそこから引く
+        let whole_word = vec![(reading.to_string(), text.to_string())];
+        let joined = format!("|{reading}");
+        let as_one = [&self.own_words, &self.chosen_words, &self.once_words].iter().any(|m| count(m, &joined, text) > 0.0);
+        let mut left = n + once;
+        if left > 0.0 {
+            Self::lower(&mut self.once, reading, text, once);
+            Self::lower(&mut self.own_whole, reading, text, n);
+            if as_one {
+                let had = count(&self.own_words, &joined, text) + count(&self.once_words, &joined, text);
+                self.lower_words(&whole_word, left);
+                left -= had;
+            }
+            if left > 0.0 && ws != whole_word {
+                self.lower_words(&ws, left);
+            }
+            self.save()?;
+        }
+        if as_one {
+            ws = whole_word;
+        }
+        // 自分の機械に無くても書く（ほかの機械で選んだ分を忘れるとき）。書けないと、組み直しや受け渡しで戻るので、知らせる
+        crate::record::append("忘れた", &self.work, reading, text, Some(&ws))?;
         Ok(())
+    }
+    /// 語のつながりを `n` 回分引く。まだ効いていない1回だけの分から先に
+    fn lower_words(&mut self, ws: &[(String, String)], n: f64) {
+        let mut prev = String::new();
+        for (r, s) in ws {
+            let key = format!("{prev}|{r}");
+            let o = self.once_words.get(&key).and_then(|g| g.get(s)).and_then(Value::as_f64).unwrap_or(0.0).min(n);
+            Self::lower(&mut self.once_words, &key, s, o);
+            Self::lower(&mut self.own_words, &key, s, n - o);
+            prev = s.clone();
+        }
+    }
+    /// 文 `text`（読み `reading`）の中にある、つないで覚えた語（読み, 書き方）。`words` は `text` を語に切った物で、そこに1語である物は数えない
+    pub fn joined_in(&self, reading: &str, text: &str, words: &[crate::Word]) -> Vec<(String, String)> {
+        let mut out = vec![];
+        for (r, g) in self.whole.iter().filter(|(r, _)| clen(r) >= 2 && *r != reading && reading.contains(r.as_str())) {
+            let Value::Object(g) = g else { continue };
+            let one = self.chosen_words.get(&format!("|{r}"));
+            for s in g.keys().filter(|s| clen(s) >= 2 && text.contains(s.as_str()) && !words.iter().any(|w| w.s == **s)) {
+                if one.and_then(|m| m.get(s)).is_some() {
+                    out.push((r.clone(), s.clone()));
+                }
+            }
+        }
+        out
+    }
+    fn lower(m: &mut Map<String, Value>, k: &str, s: &str, n: f64) {
+        let Some(Value::Object(g)) = m.get_mut(k) else { return };
+        let left = g.get(s).and_then(Value::as_f64).unwrap_or(0.0) - n;
+        if left > 0.0 {
+            g.insert(s.to_string(), if left.fract() == 0.0 { Value::from(left as i64) } else { Value::from(left) });
+        } else {
+            // 残りの順を替えない（同じ回数なら、先にある物が1番目になる）
+            g.shift_remove(s);
+        }
+        if g.is_empty() {
+            m.shift_remove(k);
+        }
     }
     /// 2回以上・6割以上同じ書き方で確定した語（読み2字以上・漢字かカタカナを含む・かな書きと違う）
     /// 作者が選んだ分だけ（渡した文章の分は `text_dict`。文章の分もここに入れると、短い読みの語がカタカナの名前や
@@ -706,6 +954,10 @@ impl Learn {
             }
         }
         out
+    }
+    /// 同じ読みで覚えている書き方の全部
+    pub fn texts_of(&self, reading: &str) -> Vec<String> {
+        self.whole.get(reading).and_then(Value::as_object).map(|g| g.keys().cloned().collect()).unwrap_or_default()
     }
     /// 同じ読みでいちばん多く確定した書き方と、その数
     pub fn whole_of(&self, reading: &str) -> Option<(String, i64)> {
@@ -792,6 +1044,98 @@ pub fn learned_count() -> anyhow::Result<(usize, usize)> {
     let other: std::collections::HashSet<String> =
         crate::record::cleared()?.chosen(crate::record::foreign()).iter().map(|v| format!("{}\n{}\n{}", v["作品"], v["読み"], v["書き方"])).collect();
     Ok((files.len(), own + other.len()))
+}
+/// 覚えた変換の一覧の1件（設定の「最近の学習」。D0221）
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Learned {
+    /// 学習の鍵（ファイルの名前の形）。［削除］はこれで指す
+    pub key: String,
+    /// 作品の名前。アプリ・共通・名前の分からない作品は空
+    pub work: String,
+    pub reading: String,
+    pub text: String,
+    pub times: i64,
+    /// 最後に選んだ時刻（ミリ秒）。記録に無ければ 0
+    pub t: u64,
+    /// 丸ごと1語として覚えている（分けて打った語をつないだ物）。［元に戻す］で同じ形に戻すため
+    pub joined: bool,
+}
+/// 覚えた変換を、新しい順に。まだ取り込んでいない［削除］［元に戻す］も当てて出す（取り込むのは次に打ったとき）
+pub fn learned_list() -> anyhow::Result<Vec<Learned>> {
+    let gone = crate::record::cleared()?;
+    let al = uid_aliases();
+    let events = gone.chosen(crate::record::own().into_iter().chain(crate::record::foreign()).collect());
+    // 記録の作品の欄は、ファイルの名前にできない字も持つ：名前の形 → 作品
+    let mut works: std::collections::BTreeMap<String, String> = learned_files()?
+        .iter()
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
+        .map(|s| if s == safe_name("") { (s, String::new()) } else { (s.clone(), s) })
+        .collect();
+    let mut last: HashMap<(String, String, String), u64> = HashMap::new();
+    for v in &events {
+        let f = v["作品"].as_str().unwrap_or("");
+        let work = al.get(f).map(String::as_str).unwrap_or(f);
+        let key = safe_name(work);
+        works.insert(key.clone(), work.to_string());
+        let t = last.entry((key, v["読み"].as_str().unwrap_or("").into(), v["書き方"].as_str().unwrap_or("").into())).or_default();
+        *t = (*t).max(v["t"].as_u64().unwrap_or(0));
+    }
+    let mut out = vec![];
+    let mut once = std::collections::HashSet::new();
+    for (key, work) in works.iter().filter(|(k, _)| !k.starts_with("test-")) {
+        let l = Learn::load(work);
+        for (reading, g) in &l.once {
+            once.extend(g.as_object().into_iter().flatten().map(|(text, _)| (key.clone(), reading.clone(), text.clone())));
+        }
+        for (reading, g) in l.whole {
+            let one = l.chosen_words.get(&format!("|{reading}"));
+            for (text, n) in g.as_object().into_iter().flatten() {
+                let t = last.get(&(key.clone(), reading.clone(), text.clone())).copied().unwrap_or(0);
+                out.push(Learned { key: key.clone(), work: String::new(), reading: reading.clone(), text: text.clone(), times: n.as_f64().unwrap_or(0.0) as i64, t, joined: one.is_some_and(|m| m.get(text).is_some()) });
+            }
+        }
+    }
+    apply_pending(&mut out, &mut once, &unread_shell_choices(false)?.0);
+    let mut names: Vec<(&String, &String)> = al.iter().collect();
+    names.sort();
+    for x in out.iter_mut().filter(|x| x.key != safe_name("") && !x.key.starts_with("app-")) {
+        x.work = names.iter().find(|(_, u)| safe_name(u) == x.key).map(|(n, _)| n.to_string()).unwrap_or_default();
+    }
+    out.sort_by(|a, b| b.t.cmp(&a.t).then_with(|| (&a.key, &a.reading, &a.text).cmp(&(&b.key, &b.reading, &b.text))));
+    Ok(out)
+}
+/// まだ取り込んでいない頼みを、一覧に当てる。鍵の無い行（どこへ足すかは、次に打つ所で決まる）は見送る
+/// `once`：1回だけ選んである物（鍵, 読み, 書き方）
+fn apply_pending(list: &mut Vec<Learned>, once: &mut std::collections::HashSet<(String, String, String)>, pending: &[ShellChoice]) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    for c in pending {
+        let Some(key) = &c.key else { continue };
+        let at = list.iter().position(|x| x.key == *key && x.reading == c.reading && x.text == c.text);
+        let id = (key.clone(), c.reading.clone(), c.text.clone());
+        let mut times = c.times;
+        if c.forget {
+            once.remove(&id);
+        } else if c.once && at.is_none() {
+            // 1回目は覚えない。2回目で2回分
+            if !once.remove(&id) {
+                once.insert(id);
+                continue;
+            }
+            times = 2;
+        }
+        match (at, c.forget) {
+            (Some(i), true) => {
+                list.remove(i);
+            }
+            (None, true) => {}
+            (Some(i), false) => {
+                list[i].times += i64::from(c.times);
+                list[i].t = now;
+            }
+            (None, false) => list.push(Learned { key: key.clone(), work: String::new(), reading: c.reading.clone(), text: c.text.clone(), times: i64::from(times), t: now, joined: c.joined || c.once && c.asked > 0 }),
+        }
+    }
 }
 /// 名前を替える。ほかのプロセスが一瞬つかんでいるだけのことがあるので、少し待ってやり直す
 fn rename_patiently(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -895,14 +1239,42 @@ pub fn shell_learning_len() -> u64 {
 /// 殻の learning.jsonl のうち、まだ取り込んでいない行の（読み, 選んだ書き方）。
 /// 置き場は `paths::shell_learnings`（本物の %APPDATA% と、Store 版のアプリの仮の置き場）。
 /// どこまで読んだかは学習のフォルダーの `殻の取り込み.json` に置く（核を起こし直しても同じ行を2回足さない）。
-/// `{"bytes": 本物の置き場の位置, "others": {仮の置き場の道: 位置}}`。ファイルが前より小さくなったら（消した・作り直した）、頭から読む。
+/// `{"bytes": 本物の置き場の位置, "others": {仮の置き場の道: 位置}}`。ファイルが前より小さくなったら（消した・作り直した）、頭から読む（詰め直しなら、そのあとに足された行だけ）。
 /// 3つ目は、作品・アプリごとのファイル（`paths::shell_learnings_keyed`）から読んだ行の鍵（共通のファイルの行は None）
-pub fn shell_choices() -> Vec<ShellChoice> {
-    let Ok((out, mark)) = unread_shell_choices(false) else { return vec![] };
-    let _ = write_atomic(&shell_mark(), &mark.to_string());
-    out
+///
+/// 読むところから印を書くところまで、取り込みのロックの中で（エンジンが2つ起きていると、同じ行を両方が数える）。
+/// ほかのエンジンが持っている・いま読めない・印を書けないときは None（何も取り込んでいない。呼ぶ側は次の頼みでやり直す）
+pub fn shell_choices() -> Option<Vec<ShellChoice>> {
+    let lock = take_in_lock();
+    if lock.busy() {
+        return None;
+    }
+    let (out, mark) = unread_shell_choices(false).ok()?;
+    write_atomic(&shell_mark(), &mark.to_string()).ok()?;
+    Some(out)
 }
-type ShellChoice = (String, String, Option<String>);
+/// フロントエンドの学習の1行ぶんの頼み
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShellChoice {
+    pub reading: String,
+    pub text: String,
+    /// 学習の鍵（ファイルの名前の形）。共通のファイルのふつうの行は None（いま打っている所へ足す）
+    pub key: Option<String>,
+    /// 忘れる（Ctrl+Delete・設定の一覧の［削除］）
+    pub forget: bool,
+    /// 2回目から数える選び（`once` の付いた行。前のフロントエンドの行には無く、1回で数える）
+    pub once: bool,
+    /// 足す回数（ふつうは1。設定の一覧の［元に戻す］は、消す前の回数）
+    pub times: u32,
+    /// 設定・Ctrl+Delete の頼みの時刻（マイクロ秒。ふつうの行は 0）
+    pub asked: u64,
+    /// 丸ごと1語として数える（つないで覚えた語を［元に戻す］とき）
+    pub joined: bool,
+    /// この読みと書き方だけを忘れる（設定の一覧の［削除］。中に含まれる、つないで覚えた語は残す）
+    pub exact: bool,
+}
+/// ［元に戻す］で足し直す回数の上限（壊れた行で止まらないように）
+const TIMES_MAX: u64 = 1000;
 fn shell_mark() -> PathBuf {
     paths::learn_dir().join("殻の取り込み.json")
 }
@@ -915,6 +1287,8 @@ fn unread_shell_choices(all: bool) -> anyhow::Result<(Vec<ShellChoice>, Value)> 
         Err(Unread::Broken) => (Value::Null, true),
     };
     let main = paths::shell_learning();
+    let asked = old.get("asked").and_then(Value::as_u64).unwrap_or(0);
+    let mut newest = asked;
     let mut others = Map::new();
     let mut main_at = old.get("bytes").and_then(Value::as_u64).unwrap_or(0);
     let mut out = vec![];
@@ -926,9 +1300,11 @@ fn unread_shell_choices(all: bool) -> anyhow::Result<(Vec<ShellChoice>, Value)> 
         let key = p.to_string_lossy().to_string();
         let from = if is_main { main_at } else { old.get("others").and_then(|o| o.get(&key)).and_then(Value::as_u64).unwrap_or(0) };
         let mut got = vec![];
-        let end = read_choices(&p, from as usize, &mut got) as u64;
+        let end = read_choices(&p, from as usize, asked, &mut got) as u64;
+        // つないだ語の知らせでは進めない（同じ回にいま読めなかったファイルの［削除］を、あとで飛ばさないように）
+        newest = got.iter().filter(|c| !c.once).map(|c| c.asked).fold(newest, u64::max);
         if !lost {
-            out.extend(got.into_iter().map(|(r, c)| (r, c, learn_key.clone())));
+            out.extend(got.into_iter().map(|c| ShellChoice { key: c.key.or_else(|| learn_key.clone()), ..c }));
         }
         if is_main {
             main_at = end;
@@ -936,24 +1312,62 @@ fn unread_shell_choices(all: bool) -> anyhow::Result<(Vec<ShellChoice>, Value)> 
             others.insert(key, Value::from(end));
         }
     }
-    Ok((out, serde_json::json!({"bytes": main_at, "others": others})))
+    let mut mark = serde_json::json!({"bytes": main_at, "others": others});
+    if newest > 0 {
+        mark["asked"] = newest.into();
+    }
+    Ok((out, mark))
 }
 
 /// 1つの learning.jsonl の `from` バイトから、最後の改行までを読む。戻りは読み終えた位置
-fn read_choices(p: &Path, from: usize, out: &mut Vec<(String, String)>) -> usize {
-    let Ok(bytes) = fs::read(p) else { return from };
-    let from = if from > bytes.len() { 0 } else { from };
+/// 3つ目は、忘れた行（Ctrl+Delete の `forget`）か。前は見ておらず、消すたびに「もう1回選んだ」と数えていた
+///
+/// 設定の一覧の［削除］［元に戻す］（D0221）は、エンジンへの頼みを `{"for_engine": {"t", "key", "reading", "text", "forget" か "times"}}` の1行で書く。
+/// 同じときにフロントエンドの側の分を直した行には `not_for_engine` が付くので、ここでは数えない。
+/// 頼みの行は、詰め直し・消去のあとも残る（読む前に無くならないように）。頭から読み直すときは、もう聞いた頼み（`t` が `asked` まで）を飛ばす
+fn read_choices(p: &Path, from: usize, asked: u64, out: &mut Vec<ShellChoice>) -> usize {
+    use std::io::{Read, Seek};
+    let Ok(mut f) = fs::File::open(p) else { return from };
+    // ふだんは前に読んだ所から後ろだけを読む（漢字の語を続けて確定するたびに来る）
+    let at = if f.metadata().is_ok_and(|m| m.len() >= from as u64) { from } else { 0 };
+    let mut bytes = vec![];
+    if f.seek(std::io::SeekFrom::Start(at as u64)).and_then(|_| f.read_to_end(&mut bytes)).is_err() {
+        return from;
+    }
+    // 短くなった：消して作り直したか、フロントエンドが詰め直した（1行目が {"compacted": …}）。詰め直した行（`no_words`・`word`）は
+    // 前に取り込んだ選びなので、もう一度は足さない。そのあとに足された行だけを取る
+    let shrunk = from > at;
+    let packed = shrunk && bytes.starts_with(b"{\"compacted\"");
     // 書きかけの行は次に回す（最後の改行まで）
-    let Some(end) = bytes[from..].iter().rposition(|&b| b == b'\n').map(|i| from + i + 1) else { return from };
-    for line in String::from_utf8_lossy(&bytes[from..end]).lines() {
+    let Some(end) = bytes.iter().rposition(|&b| b == b'\n').map(|i| i + 1) else { return at };
+    for line in String::from_utf8_lossy(&bytes[..end]).lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if packed && v.get("no_words").and_then(Value::as_bool) == Some(true) || v.get("not_for_engine").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        if let Some(e) = v.get("for_engine") {
+            let s = |k: &str| e.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from);
+            let on = |k: &str| e.get(k).and_then(Value::as_bool) == Some(true);
+            let forget = on("forget");
+            // 続けて確定した語をつないだ物（フロントエンドが書く。D0246）。2回で覚える
+            let once = on("once");
+            let times = if once { 1 } else { 0 }.max(e.get("times").and_then(Value::as_u64).unwrap_or(0).min(TIMES_MAX) as u32);
+            let t = e.get("t").and_then(Value::as_u64).unwrap_or(0);
+            if shrunk && t <= asked {
+                continue;
+            }
+            if let (Some(reading), Some(text), Some(key), true) = (s("reading"), s("text"), s("key"), forget || times > 0) {
+                out.push(ShellChoice { reading, text, key: Some(key), forget, once, times, asked: t, joined: on("joined"), exact: on("exact") });
+            }
+            continue;
+        }
         if let (Some(r), Some(c)) = (v.get("reading").and_then(Value::as_str), v.get("chosen").and_then(Value::as_str)) {
             if !r.is_empty() && !c.is_empty() {
-                out.push((r.to_string(), c.to_string()));
+                out.push(ShellChoice { reading: r.to_string(), text: c.to_string(), key: None, forget: v.get("forget").and_then(Value::as_bool) == Some(true), once: v.get("once").and_then(Value::as_bool) == Some(true), times: 1, ..Default::default() });
             }
         }
     }
-    end
+    at + end
 }
 
 /// 「もしかして」（打ち間違いを直した読みの候補）を、作者が元の読みのまま確定した回数。読みごと。
@@ -967,7 +1381,7 @@ pub fn typo_refusals(reading: &str) -> i64 {
 pub fn bump_typo_refusal(reading: &str) -> anyhow::Result<()> {
     let p = typo_refusal_path();
     let _lock = write_lock();
-    let mut o = read_map_to_write(&p)?;
+    let (mut o, _) = read_map_to_write(&p)?;
     let n = o.get(reading).and_then(Value::as_i64).unwrap_or(0) + 1;
     o.insert(reading.to_string(), Value::from(n));
     write_atomic(&p, &serde_json::to_string(&Value::Object(o))?)
@@ -983,10 +1397,9 @@ pub fn uid_aliases() -> HashMap<String, String> {
 
 /// 記録の出来事の作品の欄が、この鍵の作品か（名前で書いた古い出来事も、組で読み替える）
 pub fn same_work(field: &Value, key: &str, aliases: &HashMap<String, String>) -> bool {
-    match field.as_str() {
-        Some(f) => f == key || aliases.get(f).is_some_and(|u| u == key),
-        None => false,
-    }
+    // ファイルの名前の形（`safe_name`）で書かれた出来事も、同じ作品と見る（設定の一覧は、鍵をその形で渡す）
+    let one = |w: &str| safe_name(aliases.get(w).map(String::as_str).unwrap_or(w));
+    field.as_str().is_some_and(|f| f == key || one(f) == one(key))
 }
 
 /// 作品の名前と番号の組を初めて知ったとき：`学習\<名前>.json`・`単語\<名前>.json` を番号の名前へ移す（移す前の控えを `学習\移す前\` に残す）。
@@ -1015,7 +1428,7 @@ pub fn adopt_uid(name: &str, uid: &str) -> usize {
         return 0; // もう1つのエンジンが移している途中かもしれない。途中の物に手を出すと、数を二度足す
     }
     // いま読めないなら何もしない（次に作品が決まったときに、もう一度ここへ来る）
-    let Ok(mut al) = read_map_to_write(&paths::learn_dir().join("作品の番号.json")) else { return 0 };
+    let Ok((mut al, _)) = read_map_to_write(&paths::learn_dir().join("作品の番号.json")) else { return 0 };
     let (mut moved, mut left) = (0, false);
     let keep = paths::learn_dir().join("移す前");
     // 大文字小文字だけの違いや、`_` に替わって同じになる名前は、Windows では同じファイル。合わせると自分を消すので、組だけを書く
@@ -1028,7 +1441,7 @@ pub fn adopt_uid(name: &str, uid: &str) -> usize {
         }
         match adopt_file(&from, &to, &keep.join(format!("{tag}_{}.json", safe_name(name))), if tag == "学習" { Join::Count } else if tag == "文章" { Join::Whole } else { Join::Keep }) {
             Ok(true) => moved += 1,
-            Ok(false) => eprintln!("[novel-ime-core] 作品の名前の{tag}か、番号の{tag}が壊れているので、合わせずに残した"),
+            Ok(false) => eprintln!("[novel-ime-core] 作品の名前の{tag}が壊れているので、合わせずに残した"),
             Err(e) => {
                 eprintln!("[novel-ime-core] 作品の名前の{tag}を、番号へ移せない：{e:#}");
                 left = true;
@@ -1055,7 +1468,7 @@ fn joined(to: &Path) -> PathBuf {
 /// `from` を `to` へ移す。写しを `keep` に残せたときだけ動かす。`to` がもうあれば中身を合わせる。
 /// 順番：合わせた中身を書く → `from` をどける → 合わせた中身を `to` に替える → どけた物を消す。どこで落ちても、合わせるのは1回だけになる
 /// （学習の数は足し算なので、やり直すと増える）。
-/// 戻りは移したか。どちらかの中身が壊れていれば、何も替えずに false（やり直しても直らない）
+/// 戻りは移したか。`from` の中身が壊れていれば、何も替えずに false（やり直しても直らない）。`to` だけが壊れていれば、脇へ残して `from` に替える
 fn adopt_file(from: &Path, to: &Path, keep: &Path, how: Join) -> anyhow::Result<bool> {
     let (tmp, ready) = (moving(from), joined(to));
     if tmp.exists() {
@@ -1083,8 +1496,18 @@ fn adopt_file(from: &Path, to: &Path, keep: &Path, how: Join) -> anyhow::Result<
         Ok(_) | Err(Unread::Broken) => Ok(None),
         Err(e) => Err(anyhow::anyhow!("{e}")),
     };
-    let (Some(mut all), Some(more)) = (read(to)?, read(from)?) else { return Ok(false) };
-    join(&mut all, &more, how);
+    let (all, Some(more)) = (read(to)?, read(from)?) else { return Ok(false) };
+    let all = match all {
+        Some(mut all) => {
+            join(&mut all, &more, how);
+            all
+        }
+        // 番号のほうだけが壊れている：脇へ残して、名前のほうをそのまま使う（組だけ書くと、読める学習が二度と使われない）
+        None => {
+            set_aside(to)?;
+            more
+        }
+    };
     write_atomic(&ready, &serde_json::to_string(&all)?)?;
     let moved = fs::copy(from, &keep).and_then(|_| fs::rename(from, &tmp));
     if let Err(e) = moved {
@@ -1142,6 +1565,63 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// フロントエンドが履歴を詰め直しても、前に取り込んだ選びをもう一度は足さない。消して作り直したときは、頭から読む
+    #[test]
+    fn a_compacted_history_is_not_taken_in_again() {
+        let d = at("packed");
+        let p = d.join("learning.jsonl");
+        let one = "{\"reading\":\"かみ\",\"chosen\":\"神\",\"rejected\":\"紙\"}\n";
+        fs::write(&p, one.repeat(50)).unwrap();
+        let mut got = vec![];
+        let end = read_choices(&p, 0, 0, &mut got);
+        assert_eq!(got.len(), 50);
+        let packed = "{\"compacted\":1}\n{\"reading\":\"かみ\",\"chosen\":\"神\",\"rejected\":\"紙\",\"count\":50,\"no_words\":true}\n{\"count\":2,\"word\":{\"x\":1}}\n";
+        fs::write(&p, format!("{packed}{{\"reading\":\"はし\",\"chosen\":\"橋\",\"rejected\":\"箸\"}}\n")).unwrap();
+        let mut got = vec![];
+        let end = read_choices(&p, end, 0, &mut got);
+        assert_eq!(got, [ShellChoice { reading: "はし".into(), text: "橋".into(), key: None, forget: false, once: false, times: 1, ..Default::default() }]);
+        assert_eq!(end as u64, fs::metadata(&p).unwrap().len());
+        fs::write(&p, one).unwrap();
+        let mut got = vec![];
+        read_choices(&p, end, 0, &mut got);
+        assert_eq!(got.len(), 1, "作り直したファイルは頭から");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// 設定の一覧の［削除］［元に戻す］の行は鍵つきで受け取り、フロントエンドだけの行は数えない
+    #[test]
+    fn the_settings_lines_are_taken_with_their_key() {
+        let d = at("settings");
+        let p = d.join("learning.jsonl");
+        let lines = [
+            r#"{"reading":"かさ","chosen":"笠","forget":true,"not_for_engine":true}"#,
+            r#"{"for_engine":{"t":5,"key":"app-a.exe","reading":"かさ","text":"笠","forget":true}}"#,
+            r#"{"for_engine":{"t":6,"key":"app-a.exe","reading":"かさ","text":"笠","times":3}}"#,
+            r#"{"for_engine":{"key":"app-a.exe","reading":"かさ","text":"笠"}}"#,
+            r#"{"for_engine":{"reading":"かさ","text":"笠","forget":true}}"#,
+        ];
+        fs::write(&p, lines.join("\n") + "\n").unwrap();
+        let mut got = vec![];
+        read_choices(&p, 0, 0, &mut got);
+        let one = |forget, times, asked| ShellChoice { reading: "かさ".into(), text: "笠".into(), key: Some("app-a.exe".into()), forget, once: false, times, asked, ..Default::default() };
+        assert_eq!(got, [one(true, 0, 5), one(false, 3, 6)]);
+        // 詰め直しで短くなって頭から読むとき：もう聞いた頼みは飛ばし、まだの頼みは受け取る
+        let mut got = vec![];
+        read_choices(&p, 99999, 5, &mut got);
+        assert_eq!(got, [one(false, 3, 6)]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// 作品の欄は、番号・前の名前・ファイルの名前の形のどれで書かれていても、同じ作品と見る
+    #[test]
+    fn a_work_is_the_same_under_its_number_its_name_and_its_file_name() {
+        let al = HashMap::from([("春:上".to_string(), "c-1".to_string())]);
+        let v = |s: &str| Value::from(s);
+        assert!(same_work(&v("春:上"), "c-1", &al) && same_work(&v("c-1"), "春:上", &al));
+        assert!(same_work(&v("夏:下"), "夏_下", &al) && same_work(&v("夏_下"), "夏:下", &al));
+        assert!(!same_work(&v("夏:下"), "c-1", &al) && !same_work(&v("app-a.exe"), "app-b.exe", &al) && !same_work(&v(""), "c-1", &al));
     }
 
     /// 書くあいだに学習が消されたら、置き替えずに Err。仮のファイルも残さない
@@ -1236,14 +1716,25 @@ mod tests {
     }
 
     #[test]
-    fn a_broken_file_is_left_where_it_is() {
+    fn a_broken_file_does_not_hide_the_one_that_can_be_read() {
         let d = at("broken");
         let (from, to) = (d.join("名前.json"), d.join("c-1.json"));
         fs::write(&from, r#"{"whole":{"あめ":{"雨":1}}}"#).unwrap();
-        fs::write(&to, "壊れた").unwrap();
+        // 名前のほうが壊れている：何も替えない
+        fs::write(&to, r#"{"whole":{"かみ":{"紙":1}}}"#).unwrap();
+        let good = fs::read_to_string(&from).unwrap();
+        fs::write(&from, "壊れた").unwrap();
         assert!(!adopt_file(&from, &to, &d.join("控え").join("a.json"), Join::Count).unwrap());
-        assert!(from.exists(), "合わせられなければ、名前のほうも消さない");
-        assert_eq!(fs::read_to_string(&to).unwrap(), "壊れた");
+        assert_eq!(fs::read_to_string(&from).unwrap(), "壊れた");
+        assert_eq!(fs::read_to_string(&to).unwrap(), r#"{"whole":{"かみ":{"紙":1}}}"#);
+        // 番号のほうが壊れている：脇へ残して、名前のほうを使う
+        fs::write(&from, &good).unwrap();
+        fs::write(&to, "壊れた").unwrap();
+        assert!(adopt_file(&from, &to, &d.join("控え").join("a.json"), Join::Count).unwrap());
+        assert!(!from.exists());
+        assert_eq!(read_json(&to).unwrap(), serde_json::json!({"whole":{"あめ":{"雨":1}}}));
+        let aside: Vec<_> = fs::read_dir(&d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("壊れた-")).collect();
+        assert_eq!(aside.len(), 1, "壊れていた物も残す");
         let _ = fs::remove_dir_all(&d);
     }
 

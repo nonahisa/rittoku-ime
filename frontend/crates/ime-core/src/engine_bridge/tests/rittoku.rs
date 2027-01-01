@@ -249,7 +249,7 @@ fn a_sensitive_pick_is_neither_learned_nor_recorded() {
     let dir = std::env::temp_dir().join(format!("rittoku-bridge-sensitive-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut bridge, mock) = bridge_with_mock();
-    bridge.set_learning(Some(Learning::at(dir.join("learning.jsonl"), &crate::config::LearningCfg::default())));
+    bridge.set_learning(Some(Learning::at(dir.join("learning.jsonl"), &crate::config::LearningCfg::at_once())));
     type_str(&mut bridge, "pasuwa-do");
     mock.set_result("ぱすわーど", &["ぱすわーど", "パスワード"]);
     bridge.apply_async_result();
@@ -260,7 +260,7 @@ fn a_sensitive_pick_is_neither_learned_nor_recorded() {
     assert!(!written.contains("パスワード"), "学習に書かない：{written}");
     // ふつうの語は今までどおり覚える（同じ学習のファイルで、新しい橋から）
     let (mut bridge, mock) = bridge_with_mock();
-    bridge.set_learning(Some(Learning::at(dir.join("learning.jsonl"), &crate::config::LearningCfg::default())));
+    bridge.set_learning(Some(Learning::at(dir.join("learning.jsonl"), &crate::config::LearningCfg::at_once())));
     type_str(&mut bridge, "kami");
     mock.set_result("かみ", &["神", "紙"]);
     bridge.apply_async_result();
@@ -843,7 +843,7 @@ fn a_slip_put_right_chosen_once_comes_first_after_as_rittoku_reads_it() {
     let model = std::sync::Arc::new(crate::mixed::MixedModel::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/mixed")).unwrap());
     let (mut bridge, mock) = bridge_with_mock();
     bridge.set_mixed(Some(model), &crate::config::default_symbol_map(), crate::mixed::Casing::of(&crate::config::FrontendCfg::default()));
-    bridge.set_learning(Some(Learning::at(dir.join("learning.jsonl"), &crate::config::LearningCfg::default())));
+    bridge.set_learning(Some(Learning::at(dir.join("learning.jsonl"), &crate::config::LearningCfg::at_once())));
     let convert = |bridge: &mut EngineBridge| {
         type_str(bridge, "AIDake");
         let first = mock.dispatched_readings().last().unwrap().clone();
@@ -1720,4 +1720,286 @@ fn an_answer_already_in_is_taken_though_the_engine_is_not_waited_for() {
     type_str(&mut bridge, "kasano");
     assert_eq!(bridge.handle_enter().actions, vec![Action::Commit { text: "傘の".into() }]);
     assert_eq!(mock.state.waits.get(), 1);
+}
+
+/// ［無変換］：見えているとおりに確定する（D0132・D0139）。Enter は今のまま（D0140）
+#[test]
+fn the_nonconvert_key_commits_what_is_shown() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/mixed");
+    let model = std::sync::Arc::new(crate::mixed::MixedModel::load(&dir).unwrap());
+    let run = |before: Option<&str>, keys: &str, enter: bool| {
+        let (mut bridge, _mock) = bridge_with_mock();
+        bridge.set_mixed(Some(model.clone()), &crate::config::default_symbol_map(), crate::mixed::Casing::default());
+        bridge.cfg.live_conversion = true;
+        bridge.set_app_context(before);
+        for c in keys.chars() {
+            if c.is_ascii_uppercase() { bridge.handle_shifted_alpha(c) } else { bridge.handle_char(c) };
+        }
+        let shown = bridge.live_preedit();
+        assert!(bridge.would_consume(&KeyKind::CommitShown));
+        let out = if enter { bridge.handle_enter() } else { bridge.handle_commit_shown() };
+        assert!(out.consumed && !bridge.is_active(), "1回で確定して終わる");
+        assert_eq!(bridge.input_mode(), InputMode::Hiragana, "入力モードは変えない");
+        (shown, commits(&out.actions).concat())
+    };
+    let s = |a: &str, b: &str| (a.to_string(), b.to_string());
+    assert_eq!(run(Some(""), "note", false), s("note", "note"));
+    assert_eq!(run(None, "note", false), s("note", "note"), "前の字を読めない欄");
+    assert_eq!(run(Some(""), "note", true), s("note", "のて"), "Enter は今のまま");
+    assert_eq!(run(Some("彼は"), "note", false), s("のて", "のて"), "のて と見えていれば のて");
+    assert_eq!(run(Some(""), "Note", false), s("Note", "Note"), "大文字は大文字のまま");
+    assert_eq!(run(Some(""), "kekkon", false), s("けっこn", "けっこん"), "終わりの n は ん");
+    // どんな字でも、見えている字と同じ（終わりの n だけは ん）
+    for before in [None, Some(""), Some("　"), Some("彼は"), Some("「"), Some("リリース "), Some("明日")] {
+        for keys in ["note", "Note", "memo", "test", "mode", "made", "ok", "iphone", "genndaibunnmeiok", "kyouhaok", "kan", "k", "openn", "open", "pen", "admin", "watashi", "tte", "windows"] {
+            let (shown, got) = run(before, keys, false);
+            // 英字の語（open など）の終わりの n は n のまま
+            let as_read = shown.strip_suffix('n').filter(|s| !s.ends_with(|c: char| c.is_ascii_alphabetic())).map_or(shown.clone(), |s| format!("{s}ん"));
+            assert!(got == shown || got == as_read, "前 {before:?} {keys}：表示「{shown}」→「{got}」");
+        }
+    }
+}
+
+/// 裏で変換の答えが届いていても、画面にまだ出していない字は入れない（レビュー：「今日はn」で「共犯」、「明日え」で「明日絵」が入った）
+#[test]
+fn the_nonconvert_key_commits_no_conversion_that_is_not_shown_yet() {
+    let (mut bridge, mock) = bridge_with_mock();
+    type_str(&mut bridge, "kyouha");
+    mock.set_result("きょうは", &["今日は"]);
+    bridge.apply_async_result();
+    type_str(&mut bridge, "n");
+    mock.set_result("きょうはん", &["共犯"]);
+    bridge.apply_async_result();
+    assert_eq!(bridge.live_preedit(), "今日はn");
+    assert_eq!(commits(&bridge.handle_commit_shown().actions), ["今日はん"]);
+    let (mut bridge, _) = live_ashitae(&[-0.1, -4.0, -5.0]);
+    assert_eq!(bridge.live_preedit(), "明日え");
+    assert_eq!(commits(&bridge.handle_commit_shown().actions), ["明日え"]);
+    // 見えている変換は、そのまま入る（学習もふつうどおり）
+    let (mut bridge, mock) = bridge_with_mock();
+    type_str(&mut bridge, "kyouha");
+    mock.set_result("きょうは", &["今日は"]);
+    bridge.apply_async_result();
+    assert_eq!(commits(&bridge.handle_commit_shown().actions), ["今日は"]);
+    assert!(told(&mock)[0].1.iter().any(|(_, reading, _)| !reading.is_empty()));
+}
+
+/// 変換を通らない［無変換］の確定は、読みなしで知らせる（学習・予測に「のて → note」を入れない）。候補を選んでいれば、その候補
+#[test]
+fn the_nonconvert_key_learns_nothing_from_letters_and_takes_the_candidate_chosen() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/mixed");
+    let (mut bridge, mock) = bridge_with_mock();
+    bridge.set_mixed(Some(std::sync::Arc::new(crate::mixed::MixedModel::load(&dir).unwrap())), &crate::config::default_symbol_map(), crate::mixed::Casing::default());
+    bridge.set_app_context(Some(""));
+    type_str(&mut bridge, "note");
+    assert_eq!(commits(&bridge.handle_commit_shown().actions), ["note"]);
+    let t = told(&mock);
+    assert_eq!(t.len(), 1);
+    assert_eq!(t[0].0, "note");
+    assert!(t[0].1.iter().all(|(_, reading, _)| reading.is_empty()), "{t:?}");
+    let (mut bridge, mock) = bridge_with_mock();
+    type_str(&mut bridge, "kasa");
+    mock.set_result("かさ", &["傘", "笠"]);
+    bridge.apply_async_result();
+    bridge.handle_space();
+    bridge.handle_down();
+    let Phase::Converting { candidates, selected, .. } = &bridge.phase else { panic!("変換中") };
+    let shown = candidates[*selected].clone();
+    let out = bridge.handle_commit_shown();
+    assert_eq!(commits(&out.actions), [shown]);
+    assert!(out.actions.contains(&Action::HideCandidates));
+    // 何も打っていなければ取らない（直前の確定の選び直しか、アプリへ）
+    assert!(!bridge.would_consume(&KeyKind::CommitShown));
+    // 再変換の途中も、選んでいる候補で確定する（フォーカスが外れたときのように、元の字へは戻さない）
+    let out = bridge.start_reconversion("笠", None).expect("再変換に入る");
+    assert!(out.consumed);
+    let out = bridge.handle_commit_shown();
+    assert!(out.consumed && !bridge.is_active() && commits(&out.actions).len() == 1, "{:?}", out.actions);
+}
+
+/// 英単語と言い切れる打ち方（D0160）：見える字も Enter も英字のまま。Space は空白を打たずに、カタカナとかなを選べる一覧
+#[test]
+fn a_clear_english_word_is_committed_in_letters_and_space_lists_its_katakana_and_kana() {
+    let table = "の\tの\t3.0\tpart\nて\tて\t3.0\tpart\nを\tを\t3.0\tpart\nこの\tこの\t5.0\tpart\nまで\tまで\t6.0\tpart\n野手\tのて\t19.0\tnoun\n";
+    let path = std::env::temp_dir().join(format!("rittoku-clear-space-{}.lexicon", std::process::id()));
+    std::fs::write(&path, crate::lexicon::Lexicon::build(table, None).unwrap()).unwrap();
+    let lexicon = crate::config::LexiconCfg { file: Some(path.to_string_lossy().into_owned()) };
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/mixed");
+    let model = std::sync::Arc::new(crate::mixed::MixedModel::load(&dir).unwrap());
+    let bridge = |before: &str| {
+        let (mut b, mock) = bridge_with_mock();
+        b.set_mixed(Some(model.clone()), &crate::config::default_symbol_map(), crate::mixed::Casing::default());
+        b.set_lexicon(&lexicon);
+        b.set_app_context(Some(before));
+        (b, mock)
+    };
+    for before in ["", "彼は", "歩いた。", "　", "「"] {
+        for (keys, list) in [("note", ["note", "ノート", "のて"]), ("kononote", ["このnote", "このノート", "こののて"])] {
+            let (mut b, _mock) = bridge(before);
+            type_str(&mut b, keys);
+            assert_eq!(b.live_preedit(), list[0], "{before:?}");
+            assert_eq!(commits(&b.handle_enter().actions), [list[0]], "{before:?}");
+            type_str(&mut b, keys);
+            assert_eq!(commits(&b.handle_commit_shown().actions), [list[0]], "［無変換］も同じ {before:?}");
+            b.set_app_context(Some(before));
+            type_str(&mut b, keys);
+            assert_eq!(shown(&b.handle_space().actions).unwrap().0, list, "{before:?}");
+            b.handle_space();
+            assert_eq!(commits(&b.handle_enter().actions), [list[1]], "{before:?}");
+        }
+    }
+    // 英文の途中では、今までどおり空白を打つ
+    let (mut b, _mock) = bridge("This is a ");
+    type_str(&mut b, "note");
+    assert_eq!(preedit(&b.handle_space().actions).as_deref(), Some("note "));
+    // 助詞が続くときは、エンジンの一覧の英字の形の次に、カタカナの形
+    let (mut b, mock) = bridge("彼は");
+    type_str(&mut b, "notewo");
+    mock.set_result("noteを", &["noteを", "の手を"]);
+    b.apply_async_result();
+    assert_eq!(shown(&b.handle_space().actions).unwrap().0[..2], ["noteを", "ノートを"]);
+    drop(b);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// 分けて打った語をつないでエンジンに知らせる（D0246）。かなの混ざる語・離れた所・数字のあとはつながない
+#[test]
+fn words_typed_in_pieces_are_told_to_the_engine_as_one() {
+    let dir = std::env::temp_dir().join(format!("rittoku-joined-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut b, _mock) = bridge_with_mock();
+    b.set_learning(Some(Learning::at(dir.join("learning.jsonl"), &crate::config::LearningCfg::default())));
+    let put = |b: &mut EngineBridge, r: &str, s: &str| {
+        b.record_commit(r, s, vec![]);
+        b.append_context(s);
+    };
+    put(&mut b, "くも", "雲");
+    put(&mut b, "ほ", "歩");
+    put(&mut b, "じゅつ", "術");
+    put(&mut b, "の", "の");
+    put(&mut b, "かさ", "傘");
+    b.forget_context();
+    put(&mut b, "うえ", "上");
+    b.forget_context();
+    b.append_context("3");
+    put(&mut b, "かい", "回");
+    put(&mut b, "め", "目");
+    let told: Vec<String> = std::fs::read_to_string(dir.join("learning.jsonl")).unwrap().lines().map(|l| {
+        let v: serde_json::Value = serde_json::from_str(l).unwrap();
+        assert_eq!(v["for_engine"]["once"], true);
+        format!("{} {}", v["for_engine"]["reading"].as_str().unwrap(), v["for_engine"]["text"].as_str().unwrap())
+    }).collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(told, ["くもほ 雲歩", "ほじゅつ 歩術", "くもほじゅつ 雲歩術"]);
+}
+
+/// 打ち間違いを消して打ち直したら、直したあとの字だけを知らせる。改行の向こう・合い言葉を告げる語のあとはつながない（見直しの指摘）
+#[test]
+fn only_what_stays_in_the_text_is_joined() {
+    let dir = std::env::temp_dir().join(format!("rittoku-joined-stays-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("learning.jsonl");
+    let (mut b, _mock) = bridge_with_mock();
+    b.set_learning(Some(Learning::at(path.clone(), &crate::config::LearningCfg::default())));
+    // `before`：打ち始めにアプリが見せる、カーソルの前の字
+    let mut typed = |before: &str, r: &str, s: &str| {
+        b.set_app_context(Some(before));
+        b.record_commit(r, s, vec![]);
+        b.append_context(s);
+        b.forget_context();
+        let told = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(&path);
+        told.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["for_engine"]["text"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let none: [&str; 0] = [];
+    assert_eq!(typed("彼は", "くも", "雲"), none);
+    assert_eq!(typed("彼は雲", "ほ", "補"), none);
+    assert_eq!(typed("彼は雲", "ほ", "歩"), none, "「補」は消した");
+    assert_eq!(typed("彼は雲歩", "を", "を"), ["雲歩"]);
+    // 改行の向こうとはつながない。改行の前の並びは知らせる
+    assert_eq!(typed("名前\n", "くも", "雲"), none);
+    assert_eq!(typed("名前\n雲\n", "ほ", "歩"), none);
+    assert_eq!(typed("名前\n雲\n歩", "じゅつ", "術"), none);
+    assert_eq!(typed("名前\n雲\n歩術\n", "くも", "雲"), ["歩術"]);
+    // 秘密の字
+    assert_eq!(typed("パスワードは", "くも", "雲"), none);
+    assert_eq!(typed("パスワードは雲", "ほ", "歩"), none);
+    assert_eq!(typed("パスワードは雲歩", "を", "を"), none);
+    assert_eq!(typed("その", "あんしょう", "暗証"), none);
+    assert_eq!(typed("その暗証", "ばんごう", "番号"), none);
+    assert_eq!(typed("その暗証番号", "を", "を"), none);
+    // 字を見せないアプリ：続けて打てば知らせ、キーがアプリへ行ったら知らせない
+    for key_went_to_app in [false, true] {
+        for (r, s) in [("くも", "雲"), ("ほ", "歩")] {
+            b.set_app_context(None);
+            b.record_commit(r, s, vec![]);
+            b.append_context(s);
+        }
+        if key_went_to_app {
+            b.forget_context();
+        }
+        b.set_app_context(None);
+        assert_eq!(std::fs::read_to_string(&path).is_ok_and(|t| t.contains("雲歩")), !key_went_to_app);
+        let _ = std::fs::remove_file(&path);
+        b.forget_context();
+        b.record_commit("を", "を", vec![]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 「〜もの」＋「の手」は、英単語の note にしない（レビューの指摘）
+#[test]
+fn a_hand_of_a_beast_is_not_a_note() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/mixed");
+    let model = crate::mixed::MixedModel::load(&dir).unwrap();
+    let path = std::env::temp_dir().join(format!("rittoku-beast-{}.lexicon", std::process::id()));
+    std::fs::write(&path, crate::lexicon::Lexicon::build("の\tの\t3.0\tpart\nて\tて\t3.0\tpart\n", None).unwrap()).unwrap();
+    let lexicon = crate::lexicon::Lexicon::open(&path).unwrap();
+    let clear = |typed: &str| model.clear_english(&typed.chars().collect::<Vec<_>>(), true, &lexicon).is_some();
+    for typed in ["kemononote", "bakemononotega", "kimononotewo"] {
+        assert!(!clear(typed), "{typed}");
+    }
+    for typed in ["kononote", "kodomononote", "watashinonotewo"] {
+        assert!(clear(typed), "{typed}");
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// 日本語のあとで打った英単語が、崩れた日本語（まいlで・jそんが）にならず英字のまま入る（D0209）。日本語の打ち間違いは英字にしない
+#[test]
+fn an_english_word_after_japanese_is_not_broken_into_kana() {
+    for before in ["彼は", "「", "今日の"] {
+        for (keys, want) in [("mailde", "mailで"), ("jsonga", "JSONが"), ("macwo", "macを"), ("dragonni", "dragonに"), ("kakuninngsuru", "かくにんgする")] {
+            let mut b = real_mixed_bridge();
+            b.set_app_context(Some(before));
+            type_str(&mut b, keys);
+            assert_eq!(commits(&b.handle_enter().actions), [want], "{before} {keys}");
+        }
+    }
+}
+
+/// 英単語の混ぜ打ちの洗い出し（D0209「英単語が苦手な感じですね」）：打つ並びを1行ずつ読み、見える字と Enter で入る字を書く。
+/// `EIGO_IN`＝打つ並び（前の字<TAB>キー）・`EIGO_OUT`＝書く先・`EIGO_LEX`＝読み辞書・`EIGO_MIXED`＝見分けの重み（配る重みは試しの重みと違う）。dev の が流す
+#[test]
+#[ignore]
+fn english_words_typed_in_japanese() {
+    let var = |k: &str| std::env::var(k).unwrap();
+    let lexicon = crate::config::LexiconCfg { file: Some(var("EIGO_LEX")) };
+    let dir = std::env::var_os("EIGO_MIXED").map_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/mixed"), std::path::PathBuf::from);
+    let model = std::sync::Arc::new(crate::mixed::MixedModel::load(&dir).unwrap());
+    let (mut b, _mock) = bridge_with_mock();
+    b.set_mixed(Some(model), &crate::config::default_symbol_map(), crate::mixed::Casing::default());
+    b.set_lexicon(&lexicon);
+    let mut out = String::new();
+    for line in std::fs::read_to_string(var("EIGO_IN")).unwrap().lines() {
+        let (before, keys) = line.split_once('\t').unwrap();
+        b.set_app_context(Some(before));
+        type_str(&mut b, keys);
+        let live = b.live_preedit();
+        let entered = commits(&b.handle_enter().actions).concat();
+        out += &format!("{before}\t{keys}\t{live}\t{entered}\n");
+    }
+    std::fs::write(var("EIGO_OUT"), out).unwrap();
 }

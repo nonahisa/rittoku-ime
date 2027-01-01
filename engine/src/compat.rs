@@ -352,6 +352,9 @@ struct Request {
     /// 設定で「日付・時刻の変換候補」を切ってある（前のフロントエンドは付けない）
     #[serde(default)]
     no_dates: bool,
+    /// 設定で「関西弁の候補」を入れてある（D0207。前のフロントエンドは付けない）
+    #[serde(default)]
+    kansai: bool,
     /// 確定の知らせ（アプリ連動の口の段2。`{"commit":{"text","reading","app","private"}}`）。答えは `{"id":N,"ok":true}` だけ
     #[serde(default)]
     notice: Option<Value>,
@@ -483,7 +486,7 @@ impl Engine {
             self.wake_zenz(need);
         }
         let waited = ms(tw);
-        let ans = self.core.engine_answer_full(&reading, &req.context, req.continue_beam, req.app.as_deref(), req.title.as_deref(), crate::convert::Ask { recheck: req.recheck, reorder: req.reorder, trial: req.trial, no_dates: req.no_dates });
+        let ans = self.core.engine_answer_full(&reading, &req.context, req.continue_beam, req.app.as_deref(), req.title.as_deref(), crate::convert::Ask { recheck: req.recheck, reorder: req.reorder, trial: req.trial, no_dates: req.no_dates, kansai: req.kansai });
         if let Some(p) = &self.req_log {
             let zenz = if self.core.reused {
                 "前の答え"
@@ -529,6 +532,11 @@ impl Engine {
                 // いまの学習の鍵（ファイルの名前に使える形）。フロントエンドは自分の学習をこの名前のファイルに分ける
                 if !reading.is_empty() {
                     o["learn_key"] = json!(crate::data::safe_name(&self.core.last_work));
+                    // この読みに覚えている書き方：候補の窓の「学」の印と、Ctrl+Delete がエンジンだけの覚えにも効くように
+                    let learned = self.core.learned_of(&reading, cands.first().map(String::as_str));
+                    if !learned.is_empty() {
+                        o["learned"] = json!(learned);
+                    }
                 }
                 // 打っている原稿が縦書きか（原稿エディターの新しい知らせがあるときだけ）。フロントエンドは、字の形では縦書きの原稿を見分けられない
                 if let Some(v) = self.core.pick_vertical.filter(|_| !reading.is_empty()) {

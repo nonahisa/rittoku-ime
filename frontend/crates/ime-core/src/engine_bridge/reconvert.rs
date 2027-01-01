@@ -298,6 +298,11 @@ impl EngineBridge {
         self.reconv.request.take()
     }
 
+    /// 再変換している元の字（印ごと）。アプリが変換を終わらせたときに、フロントエンドが戻す
+    pub fn reconversion_original(&self) -> Option<String> {
+        self.reconv.original.clone()
+    }
+
     /// 再変換しているか
     pub fn is_reconverting(&self) -> bool {
         self.reconv.original.is_some()

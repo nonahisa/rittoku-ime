@@ -142,6 +142,8 @@ struct RenderData {
     on_pin: Option<Box<dyn Fn(usize)>>,
     /// 元の右クリックの固定（「固」）の行
     pins: Vec<usize>,
+    /// 覚えた候補（「学」）の行。選んでいるあいだだけ、一覧の下に消し方を出す（D0221）
+    learned: Vec<usize>,
     /// Laid out by `show` (device pixels).
     layout: Layout,
 }
@@ -158,6 +160,8 @@ struct Layout {
     /// 六徳 IME：先読みの1行目の上端と、1行の高さ（先読みが無ければ 0）
     look_top: i32,
     look_h: i32,
+    /// 消し方の行の上端（出さなければ 0）
+    hint_top: i32,
 }
 
 pub struct CandidateWindow {
@@ -193,6 +197,7 @@ impl CandidateWindow {
                 on_select: None,
                 on_pin: None,
                 pins: Vec::new(),
+                learned: Vec::new(),
                 layout: Layout::default(),
             });
             unsafe {
@@ -241,6 +246,12 @@ impl CandidateWindow {
         }
     }
 
+    pub fn set_learned(&mut self, learned: &[usize]) {
+        if let Some(d) = self.data() {
+            d.learned = learned.to_vec();
+        }
+    }
+
     pub fn show(&mut self, candidates: &[String], selected: usize) {
         if let Some(d) = self.data() {
             d.suggest = false;
@@ -259,6 +270,7 @@ impl CandidateWindow {
             d.status.clear();
             d.marks.clear();
             d.pins.clear();
+            d.learned.clear();
             d.lookahead.clear();
         }
         self.render(list, 0);
@@ -279,16 +291,7 @@ impl CandidateWindow {
         let radius = d.cfg.corner_radius.min(24) as i32;
         d.candidates = candidates.to_vec();
         // rittoku: 右の欄は「もしかして」か字の形（notes_for）。元の固定の行は頭に「固」
-        let pins = d.pins.clone();
-        d.notes = notes_for(candidates, &d.marks)
-            .into_iter()
-            .enumerate()
-            .map(|(i, note)| match (pins.contains(&i), note.is_empty()) {
-                (true, true) => "固".to_string(),
-                (true, false) => format!("固 {note}"),
-                (false, _) => note,
-            })
-            .collect();
+        d.notes = notes_with_marks(candidates, &d.marks, &d.pins, &d.learned);
         d.selected = selected.min(candidates.len().saturating_sub(1));
         d.layout = unsafe { layout(hwnd, d) };
         let Layout { width, height, .. } = d.layout;
@@ -507,6 +510,12 @@ fn heading(d: &RenderData) -> String {
     h
 }
 
+/// 覚えた候補を選んでいるあいだだけ出す、消し方（見本のとおり。D0221・D0232）
+const FORGET_HINT: &str = "Ctrl+Delete：学習を取り消す";
+fn hint_shown(d: &RenderData) -> bool {
+    !d.suggest && !d.look_alone && d.learned.contains(&d.selected) && !d.pins.contains(&d.selected)
+}
+
 /// Size the window for `d`'s list: as wide as the widest candidate of the
 /// list with its note (or the line above it), always a full page high.
 unsafe fn layout(hwnd: HWND, d: &RenderData) -> Layout {
@@ -535,6 +544,7 @@ unsafe fn layout(hwnd: HWND, d: &RenderData) -> Layout {
         let mut stm = TEXTMETRICW::default();
         let _ = GetTextMetricsW(hdc, &mut stm);
         let heading_w = text_width(hdc, &heading(d));
+        let hint_w = if hint_shown(d) { text_width(hdc, FORGET_HINT) } else { 0 };
         let look_w = d.lookahead.iter().map(|l| text_width(hdc, l)).max().unwrap_or(0);
         SelectObject(hdc, old);
         let _ = DeleteObject(big);
@@ -546,6 +556,7 @@ unsafe fn layout(hwnd: HWND, d: &RenderData) -> Layout {
         let width = (note_x + note_w + pad_x)
             .max(pad_x + heading_w + pad_x)
             .max(pad_x + look_w + pad_x)
+            .max(pad_x + hint_w + pad_x)
             .max(sc(MIN_WIDTH, s));
         let accent = sc(ACCENT, s);
         let rows_top = accent + sc(PAD_TOP, s) + stm.tmHeight + sc(4, s);
@@ -554,11 +565,10 @@ unsafe fn layout(hwnd: HWND, d: &RenderData) -> Layout {
         // 六徳 IME：先読みの行は、一覧の下に細い線を引いて、その下に小さい字で
         let look_h = if d.lookahead.is_empty() { 0 } else { stm.tmHeight + sc(4, s) };
         let look_top = if d.lookahead.is_empty() { 0 } else { rows_end + sc(8, s) };
-        let height = if d.lookahead.is_empty() {
-            rows_end + sc(PAD_BOTTOM, s)
-        } else {
-            look_top + look_h * d.lookahead.len() as i32 + sc(PAD_BOTTOM, s)
-        };
+        let look_end = if d.lookahead.is_empty() { rows_end } else { look_top + look_h * d.lookahead.len() as i32 };
+        // 覚えた候補を選んでいるとき：消し方の1行（先読みの行があれば、その下）
+        let hint_top = if hint_shown(d) { look_end + sc(8, s) } else { 0 };
+        let height = if hint_top > 0 { hint_top + stm.tmHeight + sc(4, s) } else { look_end } + sc(PAD_BOTTOM, s);
         Layout {
             width,
             height,
@@ -569,6 +579,7 @@ unsafe fn layout(hwnd: HWND, d: &RenderData) -> Layout {
             scale: s,
             look_top,
             look_h,
+            hint_top,
         }
     }
 }
@@ -833,6 +844,14 @@ unsafe fn render(hdc: HDC, d: &RenderData) {
                 draw_text(hdc, line, pad_x, top + sc(2, s), color);
             }
         }
+        if l.hint_top > 0 {
+            let rule = CreateSolidBrush(p.border);
+            let y = l.hint_top - sc(4, s);
+            let _ = FillRect(hdc, &RECT { left: pad_x, top: y, right: l.width - pad_x, bottom: y + 1 }, rule);
+            let _ = DeleteObject(rule);
+            SelectObject(hdc, small);
+            draw_text(hdc, FORGET_HINT, pad_x, l.hint_top + sc(2, s), p.muted);
+        }
         SelectObject(hdc, old);
         let _ = DeleteObject(big);
         let _ = DeleteObject(small);
@@ -920,6 +939,16 @@ mod tests {
             d.selected = 1;
             d.layout = unsafe { layout(hwnd, d) };
             unsafe { save_bmp(d, &out.join(format!("candidate-window-{theme}.bmp"))) };
+            // 覚えた候補を選んでいる形（「学」と、消し方の行）と、ほかの候補を選んでいる形
+            d.learned = vec![0];
+            d.notes = notes_with_marks(&d.candidates, &d.marks, &d.pins, &d.learned);
+            for (selected, name) in [(0, "learned"), (1, "learned-other")] {
+                d.selected = selected;
+                d.layout = unsafe { layout(hwnd, d) };
+                unsafe { save_bmp(d, &out.join(format!("candidate-window-{theme}-{name}.bmp"))) };
+            }
+            d.learned.clear();
+            d.notes = notes_for(&d.candidates, &d.marks);
             // 六徳 IME：先読みの行を付けた形
             d.lookahead = ["今日は雨が降っていた。", "今日は誰にも会わなかった。", "今日はいつもより早く目が覚めた。窓の外はまだ暗く、遠くで犬が鳴いていた。"]
                 .iter()

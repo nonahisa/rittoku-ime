@@ -133,6 +133,15 @@ struct Record {
     /// the Unix epoch), which tells it from the file it replaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compacted: Option<u128>,
+    /// rittoku: 設定の一覧の［削除］［元に戻す］が書いた行。エンジンは、これを見ずに `for_engine` の行を見る（`rittoku::tell_engine`）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    not_for_engine: bool,
+    /// rittoku: エンジンへの頼み（`rittoku::tell_engine`）。フロントエンドの学習には当てず、詰め直しても残す
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    for_engine: Option<serde_json::Value>,
+    /// rittoku: 2回目から効く選び（`LearningCfg::picks`）。付いていない行（前のバージョンの行・覚えた分の詰め直し）は、1回で効く
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    once: bool,
 }
 
 /// A file of fewer lines is not compacted.
@@ -144,6 +153,8 @@ const HEAD: usize = 64;
 struct Entry {
     /// Times this choice was made; 0 once the opposite choice cancelled it.
     count: u32,
+    /// rittoku: 覚えたか（効くか）。1回選んだだけの分は、まだ false
+    sure: bool,
     reading: Vector,
     chosen: Vector,
     rejected: Vector,
@@ -154,7 +165,21 @@ struct Entry {
 struct WordEntry {
     /// As `Entry::count`.
     count: u32,
+    /// As `Entry::sure`.
+    sure: bool,
     word: words::Word,
+}
+
+// rittoku: 効いている選びか
+impl Entry {
+    fn on(&self) -> bool {
+        self.count > 0 && self.sure
+    }
+}
+impl WordEntry {
+    fn on(&self) -> bool {
+        self.count > 0 && self.sure
+    }
 }
 
 /// A learned choice, by index.
@@ -183,6 +208,13 @@ pub struct Learning {
     postings: HashMap<u64, Vec<usize>>,
     words: Vec<WordEntry>,
     word_key: HashMap<words::Word, usize>,
+    /// rittoku: （読み, 書き方）→ その選びの番号と、比べた相手。何と比べて選んだかによらず、2回で覚える
+    pairs: HashMap<(String, String), Vec<(usize, String)>>,
+    /// rittoku: 語の（読み, 書き方）→ `words` の番号。前後の読みが違う文で選んでも、合わせて2回で覚える
+    word_pairs: HashMap<(String, String), Vec<usize>>,
+    picks: u32,
+    /// rittoku: 新しい `for_engine` の行
+    requests: Vec<serde_json::Value>,
     loaded: bool,
 }
 
@@ -248,6 +280,7 @@ impl Learning {
                     rejected: key.2.clone(),
                     count: (d > 1).then_some(d),
                     no_words: true,
+                    once: !other.entries[i].sure,
                     ..Record::default()
                 });
             }
@@ -259,6 +292,7 @@ impl Learning {
                 lines.push(Record {
                     word: Some(w.word.clone()),
                     count: (d > 1).then_some(d),
+                    once: !w.sure,
                     ..Record::default()
                 });
             }
@@ -290,6 +324,10 @@ impl Learning {
             postings: HashMap::new(),
             words: Vec::new(),
             word_key: HashMap::new(),
+            pairs: HashMap::new(),
+            word_pairs: HashMap::new(),
+            picks: cfg.picks,
+            requests: Vec::new(),
             loaded: false,
         }
     }
@@ -301,7 +339,7 @@ impl Learning {
     /// Number of choices in effect.
     pub fn len(&mut self) -> usize {
         self.sync();
-        self.entries.iter().filter(|e| e.count > 0).count()
+        self.entries.iter().filter(|e| e.on()).count()
     }
 
     pub fn is_empty(&mut self) -> bool {
@@ -318,6 +356,9 @@ impl Learning {
         self.postings.clear();
         self.words.clear();
         self.word_key.clear();
+        self.pairs.clear();
+        self.word_pairs.clear();
+        self.requests.clear();
     }
 
     /// Apply the lines appended to the file since the last sync. A file that
@@ -329,6 +370,7 @@ impl Learning {
             self.loaded = true;
             let live = self.entries.iter().filter(|e| e.count > 0).count()
                 + self.words.iter().filter(|w| w.count > 0).count()
+                + self.requests.len()
                 + 1;
             // rittoku: 詰め直しは新しいファイルを書くので、Store 版のアプリの中では
             // アプリの写しができる（crate::shared_file）。そこでは詰め直さない
@@ -431,6 +473,7 @@ impl Learning {
                     rejected: rejected.clone(),
                     count: count(n),
                     no_words: true,
+                    once: !self.entries[i].sure,
                     ..Record::default()
                 })?;
             }
@@ -439,8 +482,13 @@ impl Learning {
             line(&Record {
                 word: Some(w.word.clone()),
                 count: count(w.count),
+                once: !w.sure,
                 ..Record::default()
             })?;
+        }
+        // rittoku: エンジンがまだ読んでいないかもしれない頼みは残す（もう聞いた頼みは、エンジンが時刻で見分ける）
+        for r in &self.requests {
+            line(&Record { for_engine: Some(r.clone()), ..Record::default() })?;
         }
         // under the lock every append takes: another process's line comes
         // after the file is replaced, or before the check that finds it
@@ -464,17 +512,27 @@ impl Learning {
 
     fn apply(&mut self, r: Record) {
         let n = r.count.unwrap_or(1);
+        let sure = !r.once;
         if r.compacted.is_some() || n == 0 {
+            return;
+        }
+        if let Some(q) = r.for_engine {
+            // 続けて確定した語の知らせは1打ごとに増えるので、詰め直しでは残さない（読む前に消えても、数え直すだけ）
+            if q.get("once").is_some() {
+                return;
+            }
+            self.keep_request(q);
             return;
         }
         if let Some(w) = r.word {
             if !crate::date_time::writes_generated(&w.span, &w.chosen) {
-                self.apply_word(w, n);
+                self.apply_word(w, n, sure);
             }
             return;
         }
         if r.forget {
-            for i in self.learned(&r.reading, &r.chosen) {
+            // 1回選んだだけの分も、数え直しにする
+            for i in self.matching(&r.reading, &r.chosen, false) {
                 match i {
                     Learned::Sentence(i) => self.entries[i].count = 0,
                     Learned::Word(i) => self.words[i].count = 0,
@@ -491,40 +549,73 @@ impl Learning {
         }
         if !r.no_words {
             for w in words::derive(&r.reading, &r.chosen, &r.rejected) {
-                self.apply_word(w, n);
+                self.apply_word(w, n, sure);
             }
         }
-        self.apply_sentence(r, n);
+        self.apply_sentence(r, n, sure);
     }
 
     /// Apply a word choice made `n` times.
-    fn apply_word(&mut self, w: words::Word, n: u32) {
-        let opposite = words::Word {
-            chosen: w.rejected.clone(),
-            rejected: w.chosen.clone(),
-            ..w.clone()
-        };
-        if let Some(&i) = self.word_key.get(&opposite) {
-            self.words[i].count = 0;
+    fn apply_word(&mut self, w: words::Word, n: u32, sure: bool) {
+        let pair = (w.span.clone(), w.chosen.clone());
+        let key = w.clone();
+        // rittoku: 反対の選びを取り消すのは、こちらを覚えたとき（1回の選び違いで、前の学習を失わない）
+        match self.word_key.get(&w) {
+            Some(&i) => {
+                let e = &mut self.words[i];
+                e.sure = sure || e.count > 0 && e.sure;
+                e.count = e.count.saturating_add(n);
+            }
+            None => {
+                self.word_key.insert(w.clone(), self.words.len());
+                self.word_pairs.entry(pair.clone()).or_default().push(self.words.len());
+                self.words.push(WordEntry { count: n, sure, word: w });
+            }
         }
-        if let Some(&i) = self.word_key.get(&w) {
-            self.words[i].count = self.words[i].count.saturating_add(n);
+        let all: Vec<usize> = self.word_pairs[&pair].iter().copied().filter(|&i| self.words[i].count > 0).collect();
+        let total = all.iter().map(|&i| self.words[i].count).fold(0, u32::saturating_add);
+        if total < 2 && !all.iter().any(|&i| self.words[i].on()) {
             return;
         }
-        self.word_key.insert(w.clone(), self.words.len());
-        self.words.push(WordEntry { count: n, word: w });
+        for i in all {
+            // 前から覚えていた分は、もう反対の選びを取り消してある
+            if self.words[i].sure && i != self.word_key[&key] {
+                continue;
+            }
+            self.words[i].sure = true;
+            let w = self.words[i].word.clone();
+            let opposite = words::Word { chosen: w.rejected.clone(), rejected: w.chosen.clone(), ..w };
+            if let Some(&o) = self.word_key.get(&opposite) {
+                self.words[o].count = 0;
+            }
+        }
     }
 
     /// Apply a sentence choice made `n` times.
-    fn apply_sentence(&mut self, r: Record, n: u32) {
-        // Choosing back what was rejected cancels the earlier choice.
-        let opposite = (r.reading.clone(), r.rejected.clone(), r.chosen.clone());
-        if let Some(&i) = self.by_key.get(&opposite) {
-            self.entries[i].count = 0;
+    fn apply_sentence(&mut self, r: Record, n: u32, sure: bool) {
+        let pair = (r.reading.clone(), r.chosen.clone());
+        self.count_sentence(r, n, sure);
+        // rittoku: 覚えたら、何と比べて選んだかによらず全部を効かせ、反対の選びを取り消す
+        let all = self.pairs.get(&pair).cloned().unwrap_or_default();
+        let total = all.iter().map(|(i, _)| self.entries[*i].count).fold(0, u32::saturating_add);
+        if total < 2 && !all.iter().any(|(i, _)| self.entries[*i].on()) {
+            return;
         }
+        for (i, rejected) in all.into_iter().filter(|(i, _)| self.entries[*i].count > 0).collect::<Vec<_>>() {
+            self.entries[i].sure = true;
+            // Choosing back what was rejected cancels the earlier choice.
+            if let Some(&o) = self.by_key.get(&(pair.0.clone(), rejected, pair.1.clone())) {
+                self.entries[o].count = 0;
+            }
+        }
+    }
+
+    fn count_sentence(&mut self, r: Record, n: u32, sure: bool) {
         let key = (r.reading, r.chosen, r.rejected);
         if let Some(&i) = self.by_key.get(&key) {
-            self.entries[i].count = self.entries[i].count.saturating_add(n);
+            let e = &mut self.entries[i];
+            e.sure = sure || e.count > 0 && e.sure;
+            e.count = e.count.saturating_add(n);
             return;
         }
         let reading = bigrams(&key.0);
@@ -535,8 +626,10 @@ impl Learning {
         for (k, _) in &reading {
             self.postings.entry(*k).or_default().push(id);
         }
+        self.pairs.entry((key.0.clone(), key.1.clone())).or_default().push((id, key.2.clone()));
         self.entries.push(Entry {
             count: n,
+            sure,
             reading,
             chosen,
             rejected,
@@ -551,11 +644,16 @@ impl Learning {
     /// them): a word learned elsewhere is no part of it (傘 learned before
     /// のし stays when 傘の下 is deleted for かさの).
     fn learned(&self, reading: &str, surface: &str) -> Vec<Learned> {
+        self.matching(reading, surface, true)
+    }
+
+    /// rittoku: `learned` の中身。`sure` が false なら、1回選んだだけの分も
+    fn matching(&self, reading: &str, surface: &str, sure: bool) -> Vec<Learned> {
         let reading_chars: Vec<char> = reading.chars().collect();
         let mut out: Vec<Learned> = self
             .by_key
             .iter()
-            .filter(|((r, c, _), &i)| r == reading && c == surface && self.entries[i].count > 0)
+            .filter(|((r, c, _), &i)| r == reading && c == surface && self.entries[i].count > 0 && (self.entries[i].sure || !sure))
             .map(|(_, &i)| Learned::Sentence(i))
             .collect();
         out.extend(
@@ -564,6 +662,7 @@ impl Learning {
                 .enumerate()
                 .filter(|(_, w)| {
                     w.count > 0
+                        && (w.sure || !sure)
                         && surface.contains(&w.word.chosen)
                         && (words::applies(&w.word, &reading_chars)
                             // the word of a choice of the whole reading,
@@ -581,9 +680,11 @@ impl Learning {
     /// when nothing was.
     pub fn forget(&mut self, reading: &str, surface: &str) -> std::io::Result<bool> {
         self.sync();
-        if reading.is_empty() || surface.is_empty() || self.learned(reading, surface).is_empty() {
+        // rittoku: 1回選んだだけの分も、数え直しにする（覚えていたとは言わない）
+        if reading.is_empty() || surface.is_empty() || self.matching(reading, surface, false).is_empty() {
             return Ok(false);
         }
+        let was = !self.learned(reading, surface).is_empty();
         self.append(&Record {
             reading: reading.to_string(),
             chosen: surface.to_string(),
@@ -591,7 +692,7 @@ impl Learning {
             forget: true,
             ..Record::default()
         })?;
-        Ok(true)
+        Ok(was)
     }
 
     /// Record that the user committed `chosen` for `reading` while `rejected`
@@ -611,6 +712,7 @@ impl Learning {
             reading: reading.to_string(),
             chosen: chosen.to_string(),
             rejected: rejected.to_string(),
+            once: self.picks > 1,
             ..Record::default()
         })
     }
@@ -648,14 +750,14 @@ impl Learning {
         let word_hits: Vec<&WordEntry> = self
             .words
             .iter()
-            .filter(|w| self.use_words && w.count > 0 && words::applies(&w.word, &reading_chars))
+            .filter(|w| self.use_words && w.on() && words::applies(&w.word, &reading_chars))
             .collect();
         let rv = bigrams(reading);
         let mut seen: HashSet<usize> = HashSet::new();
         let mut hits: Vec<(usize, f32)> = Vec::new();
         for (k, _) in &rv {
             for &i in self.postings.get(k).into_iter().flatten() {
-                if !seen.insert(i) || self.entries[i].count == 0 {
+                if !seen.insert(i) || !self.entries[i].on() {
                     continue;
                 }
                 let sim = cosine(&rv, &self.entries[i].reading);
@@ -729,7 +831,7 @@ mod tests {
     }
 
     fn cfg() -> LearningCfg {
-        LearningCfg::default()
+        LearningCfg::at_once()
     }
 
     fn list(items: &[&str]) -> Vec<String> {

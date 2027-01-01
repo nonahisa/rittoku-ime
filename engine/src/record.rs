@@ -1,7 +1,7 @@
 //! 機械ごとの追記の記録（複数の機械で学習と登録した語をそろえる元）。
 //!
 //! - 書くのは自分の機械のファイル `学習/記録/<機械ID>.jsonl` だけ。1行が1つの出来事
-//!   `{"t": ミリ秒, "dev": 機械ID, "n": 通し番号, "op": "選んだ|登録|外した", "作品", "読み", "書き方", "語": [[読み, 書き方], …]}`
+//!   `{"t": ミリ秒, "dev": 機械ID, "n": 通し番号, "op": "選んだ|忘れた|登録|外した", "作品", "読み", "書き方", "語": [[読み, 書き方], …]}`
 //! - ほかの機械の出来事は、受け渡し（`sync-in`）で `学習/記録/<その機械ID>.jsonl` に足す。同じ (dev, n) は2回足さない
 //! - 学習の数は、自分の `学習/<作品>.json`（いままでどおり）に、ほかの機械の「選んだ」を足して使う。登録した語は、いちばん新しい出来事が勝つ
 //! - **決まった欄（`FIELDS`）しか持たない。** 打った文・文脈・アプリの名前・頼みの記録は入れない。読みが長い出来事（`MAX_READING` 字より上）は、
@@ -15,7 +15,8 @@ use std::io::Write;
 use std::path::PathBuf;
 
 pub const FIELDS: [&str; 8] = ["t", "dev", "n", "op", "作品", "読み", "書き方", "語"];
-pub const OPS: [&str; 3] = ["選んだ", "登録", "外した"];
+/// `忘れた`：その読みと書き方の、それまでの「選んだ」を数えない（Ctrl+Delete。。前のバージョンの機械は、この行を読み飛ばす）
+pub const OPS: [&str; 4] = ["選んだ", "忘れた", "登録", "外した"];
 pub const MAX_READING: usize = 16;
 pub const HEAD: &str = "#novel-ime-sync 1";
 
@@ -88,12 +89,18 @@ fn key(v: &Value) -> (u64, String, u64) {
 
 /// 自分の機械の出来事を1つ足す。書けなければ Err（学習を止めるかは呼ぶ側が決める）
 pub fn append(op: &str, work: &str, reading: &str, text: &str, words: Option<&[(String, String)]>) -> std::io::Result<()> {
+    append_times(op, work, reading, text, words, 1)
+}
+/// 同じ出来事を `times` 回分、1回で足す（［元に戻す］）
+pub fn append_times(op: &str, work: &str, reading: &str, text: &str, words: Option<&[(String, String)]>, times: u32) -> std::io::Result<()> {
     // 本物の IME で打つ試し（統合の test/e2e/realIme）の作品は、番号が test- で始まる。ほかの機械へ運ぶ記録には書かない
     if is_test_work(work) {
         return Ok(());
     }
     let p = own_path();
-    let n = read_strict(&p)?.iter().filter_map(|v| v["n"].as_u64()).max().unwrap_or(0) + 1;
+    // 番号は、知らない種類の行（あとのバージョンが書いた物）も数える。飛ばすと番号が重なり、ほかの機械へ届かない
+    let b = crate::data::read_bytes(&p)?.unwrap_or_default();
+    let n = b.split(|c| *c == b'\n').filter_map(|l| serde_json::from_slice::<Value>(l).ok()?["n"].as_u64()).max().unwrap_or(0) + 1;
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
     let mut o = Map::new();
     o.insert("t".into(), t.into());
@@ -106,8 +113,17 @@ pub fn append(op: &str, work: &str, reading: &str, text: &str, words: Option<&[(
     if let Some(w) = words {
         o.insert("語".into(), Value::Array(w.iter().map(|(r, s)| json!([r, s])).collect()));
     }
+    let lines: Vec<String> = (0..u64::from(times))
+        .map(|i| {
+            o.insert("n".into(), (n + i).into());
+            Value::Object(o.clone()).to_string()
+        })
+        .collect();
+    if lines.is_empty() {
+        return Ok(());
+    }
     fs::create_dir_all(dir())?;
-    add_line(&p, &Value::Object(o).to_string())
+    add_line(&p, &lines.join("\n"))
 }
 /// 1行を足す。前の行が書きかけで終わっていたら、改行してから足す（つなげると、足した行まで読めなくなる）
 fn add_line(p: &std::path::Path, line: &str) -> std::io::Result<()> {
@@ -181,11 +197,31 @@ impl Cleared {
         let by_t = v["t"].as_u64().unwrap_or(0) <= self.at;
         !(by_n || by_t && (dev != me || old.is_none()))
     }
-    /// 「選んだ」のうち、消したあとの分だけ
+    /// 「選んだ」のうち、消したあとの分だけ。あとで「忘れた」ものも除く
     pub fn chosen(&self, evs: Vec<Value>) -> Vec<Value> {
         let me = machine_id();
-        evs.into_iter().filter(|v| v["op"] == "選んだ" && self.after(v, &me)).collect()
+        let forgot: Vec<Value> = own().into_iter().chain(foreign()).filter(|v| v["op"] == "忘れた").collect();
+        let evs = evs.into_iter().filter(|v| v["op"] == "選んだ" && self.after(v, &me)).collect();
+        not_forgotten(evs, &forgot)
     }
+}
+
+/// 「選んだ」から、同じ作品・読み・書き方をあとで「忘れた」ものを除く
+fn not_forgotten(evs: Vec<Value>, forgot: &[Value]) -> Vec<Value> {
+    if forgot.is_empty() {
+        return evs;
+    }
+    let al = crate::data::uid_aliases();
+    let gone = |v: &Value| {
+        forgot.iter().any(|f| {
+            f["読み"] == v["読み"]
+                && f["書き方"] == v["書き方"]
+                // 同じ機械の中は通し番号で（時計が戻っても、消したあとに選んだ分を除かない）
+                && if f["dev"] == v["dev"] { f["n"].as_u64() >= v["n"].as_u64() } else { f["t"].as_u64() >= v["t"].as_u64() }
+                && (f["作品"] == v["作品"] || crate::data::same_work(&v["作品"], f["作品"].as_str().unwrap_or(""), &al))
+        })
+    };
+    evs.into_iter().filter(|v| !gone(v)).collect()
 }
 
 /// ほかの機械の出来事（時刻・機械・通し番号の順）
@@ -208,7 +244,7 @@ pub fn word_events(work: &str) -> Vec<Value> {
     let al = crate::data::uid_aliases();
     for e in fs::read_dir(dir()).into_iter().flatten().flatten() {
         if e.file_name().to_string_lossy().ends_with(".jsonl") {
-            v.extend(read(&e.path()).into_iter().filter(|x| crate::data::same_work(&x["作品"], work, &al) && x["op"] != "選んだ"));
+            v.extend(read(&e.path()).into_iter().filter(|x| matches!(x["op"].as_str(), Some("登録" | "外した")) && crate::data::same_work(&x["作品"], work, &al)));
         }
     }
     v.sort_by_key(key);
@@ -368,6 +404,17 @@ mod tests {
         add_line(&p, &line(4)).unwrap();
         assert_eq!(read_strict(&p).unwrap().iter().filter_map(|v| v["n"].as_u64()).collect::<Vec<_>>(), [1, 3, 4]);
         let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    /// 忘れる前の「選んだ」だけが除かれ、忘れたあとに選んだ分・別の書き方・別の作品は残る
+    #[test]
+    fn a_forgotten_choice_is_not_counted_until_it_is_chosen_again() {
+        let ev = |t: u64, op: &str, work: &str, text: &str| json!({"t": t, "dev": "0123456789abcdef", "n": t, "op": op, "作品": work, "読み": "ください", "書き方": text});
+        let evs = vec![ev(1, "選んだ", "a", "くダサい"), ev(2, "選んだ", "a", "ください"), ev(3, "選んだ", "b", "くダサい"), ev(5, "選んだ", "a", "くダサい")];
+        let forgot = [ev(4, "忘れた", "a", "くダサい")];
+        assert!(forgot.iter().all(valid));
+        let left: Vec<u64> = not_forgotten(evs, &forgot).iter().filter_map(|v| v["t"].as_u64()).collect();
+        assert_eq!(left, [2, 3, 5]);
     }
 
     #[test]

@@ -128,7 +128,7 @@ fn a_reading_as_is_is_not_learned_or_told() {
     let dir = std::env::temp_dir().join(format!("rittoku-reconvert-learn-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (mut bridge, mock) = bridge_with_mock();
-    let cfg = crate::config::LearningCfg::default();
+    let cfg = crate::config::LearningCfg::at_once();
     bridge.set_learning(Some(Learning::at(dir.join("learning.jsonl"), &cfg)));
     // 読みが推せない字（解析器なし）：字のまま
     bridge.start_reconversion("鬱金", None).unwrap();
@@ -300,6 +300,24 @@ fn the_marks_do_not_move_to_the_next_word() {
                 assert!(rest.iter().all(|c| !c.contains(['《', '》', '｜'])), "{original} {name}: {rest:?}");
             }
         }
+    }
+}
+
+/// 英数のモードのままでも、再変換は変換になる（空白を打たない）。前は `かさ 《かさ》` になった
+#[test]
+fn a_reconversion_in_an_alphanumeric_mode_converts() {
+    for mode in [crate::engine_bridge::InputMode::HalfAlnum, crate::engine_bridge::InputMode::FullAlnum] {
+        let (mut bridge, mock) = bridge_after_kasa();
+        let _ = bridge.set_input_mode(mode);
+        let out = bridge.start_reconversion("傘《かさ》", Some("かさ")).unwrap();
+        let _ = bridge.guard_reconversion(out.actions);
+        mock.set_result("かさ", &["傘", "笠"]);
+        let shown = bridge.apply_async_result();
+        let _ = bridge.guard_reconversion(shown);
+        assert!(bridge.is_converting(), "{mode:?}");
+        bridge.handle_down();
+        let out = bridge.handle_enter().actions;
+        assert_eq!(commits(&bridge.guard_reconversion(out)), vec!["笠《かさ》"], "{mode:?}");
     }
 }
 

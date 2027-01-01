@@ -441,6 +441,7 @@ impl Session {
             KeyKind::Question => b.handle_punctuation("？"),
             KeyKind::Punctuation(s) => b.handle_punctuation(&s),
             KeyKind::ForgetCandidate => b.handle_forget_candidate(),
+            KeyKind::CommitShown => b.handle_commit_shown(),
         }
     }
 

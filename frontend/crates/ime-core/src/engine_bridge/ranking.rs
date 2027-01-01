@@ -451,6 +451,8 @@ impl EngineBridge {
     /// with mixed input's other candidates, and the rewrite first.
     pub(super) fn shown_list(&mut self, main: Vec<String>) -> Vec<String> {
         let mut list = self.mixed_list(main);
+        // rittoku: noteを の次に ノートを
+        self.add_clear_katakana(&mut list);
         if let Some(text) = self.rewrite_shown() {
             list.retain(|c| *c != text);
             list.insert(0, text);

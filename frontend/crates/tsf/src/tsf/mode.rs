@@ -226,6 +226,40 @@ pub(crate) fn open_settings_with(args: &[String]) {
     setsuna_core::config::scrub_env(&mut cmd);
     if let Err(e) = cmd.spawn() {
         setsuna_core::diagnostics::log(format!("settings: {} did not start: {e}", exe.display()));
+        tell_not_opened();
+    }
+}
+
+/// 設定のアプリが起きなかったことを、窓で知らせる（起こせないアプリの中では、選んでも何も起きないように見える）。
+/// キーの処理の途中から呼ばれることがあるので、別のスレッドで出す。出ているあいだ、この DLL を外させない
+fn tell_not_opened() {
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::LibraryLoader::{FreeLibraryAndExitThread, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS};
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND};
+    static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SHOWN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return; // もう出ている
+    }
+    let mut me = HMODULE::default();
+    let held = unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, PCWSTR(tell_not_opened as *const () as *const u16), &mut me) };
+    if held.is_err() {
+        SHOWN.store(false, std::sync::atomic::Ordering::SeqCst);
+        return;
+    }
+    let me = me.0 as usize;
+    let thread = std::thread::Builder::new().spawn(move || unsafe {
+        MessageBoxW(
+            None,
+            w!("このアプリの中からは、設定の画面を開けませんでした。\nスタートメニューの「Rittoku IME 設定」から開いてください。"),
+            w!("Rittoku IME"),
+            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+        );
+        SHOWN.store(false, std::sync::atomic::Ordering::SeqCst);
+        FreeLibraryAndExitThread(HMODULE(me as *mut _), 0);
+    });
+    if thread.is_err() {
+        SHOWN.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = unsafe { windows::Win32::Foundation::FreeLibrary(HMODULE(me as *mut _)) };
     }
 }
 
