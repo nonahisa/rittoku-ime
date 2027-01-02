@@ -24,7 +24,7 @@
 //! ## 読まないもの
 //!
 //! 学習（learning.jsonl・learning\）・予測（prediction.jsonl）・ユーザー辞書・作品の辞書・作品の一覧・
-//! state.json・頼みの記録.tsv・クリップボード・窓の題名。config.toml は、環境に要る入り切りだけを読む
+//! state.json・頼みの記録.tsv・クリップボード・ページやファイルの名前。config.toml は、環境に要る入り切りだけを読む
 //! （中身そのものは入れない）。
 
 use std::path::{Path, PathBuf};
@@ -77,7 +77,7 @@ pub const BUG_REPORT_CHANNEL_URL: &str =
 
 /// ［Discord 報告］のあとに出す手順（1行に1操作。統合の bugReportSteps の Windows の形）
 pub const DISCORD_STEPS: [&str; 5] = [
-    "1. #不具合報告 で /不具合報告 と打つ",
+    "1. #不具合報告 で /不具合報告 と入力する",
     "2. 「添付」の欄を押す",
     "3. ファイルを選ぶ画面で、名前の欄に Ctrl+V を押して Enter",
     "4. Enter で送り、［入力窓を開く］を押す",
@@ -239,8 +239,9 @@ fn escaped_len(s: &str) -> usize {
 /// 1つの報告の中で伏せ方を通す係
 pub struct Net {
     pub stats: Stats,
-    /// Windows のユーザー名と PC の名前（3字以上のものだけ。短い名前は、ありふれた字まで潰すので見ない）
-    names: Vec<String>,
+    /// Windows のユーザー名と PC の名前（3字以上のものだけ。短い名前は、ありふれた字まで潰すので見ない）。
+    /// 行ごとに組み直すと、7.6万行の記録で20秒を超えたので、始めに1回だけ組む
+    names: Vec<Regex>,
     marks: Vec<String>,
 }
 
@@ -250,6 +251,7 @@ impl Net {
             .iter()
             .map(|n| n.trim().to_string())
             .filter(|n| n.chars().count() >= 3 && !n.chars().all(|c| c.is_ascii_digit()))
+            .filter_map(|n| Regex::new(&format!("(?i){}", regex::escape(&n))).ok())
             .collect();
         Net { stats: Stats::default(), names, marks: Vec::new() }
     }
@@ -280,8 +282,7 @@ impl Net {
     /// 1. Windows のユーザー名・PC の名前（大文字小文字を問わない）
     fn names(&mut self, s: &str) -> String {
         let mut out = s.to_string();
-        for name in self.names.clone() {
-            let Ok(r) = Regex::new(&format!("(?i){}", regex::escape(&name))) else { continue };
+        for r in self.names.clone() {
             let found: Vec<_> = r.find_iter(&out).map(|m| m.range()).collect();
             if found.is_empty() {
                 continue;
@@ -833,16 +834,16 @@ fn guard(doc: &str, own: &[&'static str], names: &[String]) -> Result<(), String
     let rest = leftover(doc, own);
     let left = rest.chars().filter(|c| !c.is_ascii()).count();
     if left > 0 {
-        return Err(format!("決まった文と印のほかの字が {left} 字残ったので、書き出しをやめました"));
+        return Err(format!("伏せられない文字が {left} 文字残ったため、書き出しを中止しました"));
     }
     let lower = doc.to_lowercase();
     for n in names.iter().map(|n| n.trim()).filter(|n| n.chars().count() >= 3) {
         if lower.contains(&n.to_lowercase()) {
-            return Err("ユーザー名か PC の名前が残ったので、書き出しをやめました".into());
+            return Err("ユーザー名または PC 名が残ったため、書き出しを中止しました".into());
         }
     }
     if doc.len() > MAX_BYTES {
-        return Err("記録が 1MB を超えたので、書き出しをやめました".into());
+        return Err("記録が 1MB を超えたため、書き出しを中止しました".into());
     }
     Ok(())
 }
@@ -1521,7 +1522,7 @@ pub fn build(places: &Places, hours: u32, now: NaiveDateTime, id: &str, names: &
     doc.own("# 障害報告用の記録 ").ascii(id).nl().nl();
     doc.own("- このファイル：Discord の /不具合報告 の「添付」に付けると、前半の「要約」で入力窓が埋まる（後半が詳細）").nl();
     doc.own("- 添付しないとき：前半の「要約」を入力窓へ、欄ごとに貼る").nl();
-    doc.own("- 入れていないもの：打った字・学習・予測・辞書・作品の名前・設定の中身・クリップボード・窓の題名").nl();
+    doc.own("- 入れていないもの：打った字・学習・予測・辞書・作品の名前・設定の中身・クリップボード・ページやファイルの名前").nl();
     doc.nl().own("---").nl().nl().own("# 要約").nl().nl();
     doc.own.extend(summary.own.iter().copied());
     doc.net(&summary_text).nl();
@@ -1667,7 +1668,7 @@ impl Session {
             })),
             "report_save" => {
                 let Some(r) = self.shown.as_ref().filter(|r| message["id"].as_str() == Some(r.id.as_str())) else {
-                    return Some(json!({"type": "report_saved", "ok": false, "status": "見せた記録がありません。もう一度［記録書き出し］を押してください"}));
+                    return Some(json!({"type": "report_saved", "ok": false, "status": "表示中の記録がありません。もう一度［記録書き出し］を押してください"}));
                 };
                 Some(match save(places, r) {
                     Ok(p) => {
@@ -1690,7 +1691,7 @@ impl Session {
                     "type": "report_steps",
                     "ok": copied,
                     "steps": DISCORD_STEPS,
-                    "status": if copied { "記録ファイルの場所を写しました" } else { "場所を写せませんでした" },
+                    "status": if copied { "記録ファイルの場所をコピーしました" } else { "場所をコピーできませんでした" },
                 }))
             }
             "report_join" => {
@@ -1700,7 +1701,7 @@ impl Session {
             "report_copy_summary" => {
                 let Some(r) = self.shown.as_ref() else { return None };
                 let ok = clipboard::set(self.hwnd, &r.summary);
-                Some(json!({"type": "report_status", "ok": ok, "status": if ok { "要約を写しました" } else { "写せませんでした" }}))
+                Some(json!({"type": "report_status", "ok": ok, "status": if ok { "要約をコピーしました" } else { "コピーできませんでした" }}))
             }
             "report_folder" => {
                 let _ = std::fs::create_dir_all(&places.out);

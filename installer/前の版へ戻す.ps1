@@ -29,42 +29,42 @@ function Show-End([string]$Text, [bool]$Bad) {
 $state = $null; $work = $null; $swap = $null; $resuming = $false
 trap {
   $why = $_.Exception.Message
-  if ($resuming) { Show-End "前の回が途中で止まったままで、元に戻せませんでした。学習と単語はそのままです。ほかのアプリを閉じてから、インストーラーを開いて入れ直してください。`r`n`r`n$why" $true; exit 5 }
+  if ($resuming) { Show-End "前回の処理が中断されたままで、元に戻せませんでした。学習と単語は変更されていません。ほかのアプリを閉じてから、もう一度インストールしてください。`r`n`r`n$why" $true; exit 5 }
   if (-not $state) {
     foreach ($d in $work, $swap) { if ($d) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue } }
-    Show-End "前のバージョンに戻せませんでした。いまのバージョンのままです。`r`n`r`n$why" $true; exit 1
+    Show-End "前のバージョンに戻せませんでした。現在のバージョンのままです。`r`n`r`n$why" $true; exit 1
   }
   try {
     Restore-State -Root $Root -UserRoot $UserRoot -Roaming $Roaming -From $state
     Remove-State $state
     foreach ($d in $swap, (Join-Path $Root "入れる途中\前の版-移す")) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }
-    Show-End "前のバージョンに戻せませんでした。いまのバージョンのままです。`r`n`r`n$why" $true
+    Show-End "前のバージョンに戻せませんでした。現在のバージョンのままです。`r`n`r`n$why" $true
   } catch {
-    Show-End "前のバージョンに戻す途中で止まりました。学習と単語はそのままです。インストーラーを開いて、入れ直してください。`r`n`r`n$why`r`n$($_.Exception.Message)" $true
+    Show-End "前のバージョンに戻す処理が中断されました。学習と単語は変更されていません。もう一度インストールしてください。`r`n`r`n$why`r`n$($_.Exception.Message)" $true
   }
   exit 1
 }
 $script:StopNothing = $Trial -or $NoStop
 $alone = Enter-Alone -Root $Root
-if (-not $alone) { Show-End "ほかの入れ替えか「前のバージョンに戻す」が動いています。終わってから、もう一度開いてください。" $true; exit 6 }
+if (-not $alone) { Show-End "別のインストール、または「前のバージョンに戻す」を実行中です。終了してから、もう一度開いてください。" $true; exit 6 }
 $resuming = $true
 $did = Resume-State -Root $Root -UserRoot $UserRoot -Roaming $Roaming
 $resuming = $false
-$again = if ($did) { "`r`n止まったあとで変えた設定は、バックアップ（$UserRoot\控え）にあります。" } else { "" }
+$again = if ($did) { "`r`n中断後に変更した設定は、バックアップ（$UserRoot\控え）にあります。" } else { "" }
 # 入れ替えの途中で落ちていたのなら、始める前＝前のバージョンへ戻ったところで終わり（続けると、もう1つ前まで戻る）
 if ($did -eq "入れ替え") {
   $v = Get-InstalledVersion -Root $Root
-  $v = if ($v -match '^\d') { "入れ替える前の $v " } else { "入れる前の状態" }
-  Show-End "入れ替えが途中で止まっていたので、${v}に戻しました。学習と単語はそのままです。$again" $false
+  $v = if ($v -match '^\d') { "インストール前の $v " } else { "インストール前の状態" }
+  Show-End "インストールが中断されていたため、${v}に戻しました。学習と単語は変更されていません。$again" $false
   exit 0
 }
 $prev = Join-Path $Root "前の版"
 $parts = @(Get-InstalledParts -Root $prev)
-if (-not (Test-Path -LiteralPath $prev) -or -not $parts -or -not (Test-WholeInstall -Root $prev)) { Show-End "前のバージョンが残っていないので、戻せません。" $true; exit 1 }
+if (-not (Test-Path -LiteralPath $prev) -or -not $parts -or -not (Test-WholeInstall -Root $prev)) { Show-End "前のバージョンが保存されていないため、戻せません。" $true; exit 1 }
 $to = Get-InstalledVersion -Root $prev
 $now = Get-InstalledVersion -Root $Root
 # 0.7 より前は設定と部品の置き場の形が違い、戻すと変換できなくなる（設定のアプリのボタンと同じ守り。試しでは古い形も通す）
-if (-not $Trial -and "$to" -match '^(\d+)\.(\d+)' -and [int]$Matches[1] -eq 0 -and [int]$Matches[2] -lt 7) { Show-End "前のバージョン（$to）は古い形なので、戻せません。" $true; exit 1 }
+if (-not $Trial -and "$to" -match '^(\d+)\.(\d+)' -and [int]$Matches[1] -eq 0 -and [int]$Matches[2] -lt 7) { Show-End "前のバージョン（$to）は古い形式のため、戻せません。" $true; exit 1 }
 
 # 戻す前のいまの部品を、入れ替えの途中の置き場へ写しておき、戻したあとの「前の版」にする
 $swap = Join-Path $Root "入れる途中\戻す前-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
@@ -87,7 +87,7 @@ if (Test-Path -LiteralPath $prevCfgFile) {
 if (-not $Trial -and -not $NoStop) {
   # 開いたままの設定のアプリで保存すると、前のバージョンが知らない項目が設定に入り、設定が丸ごと読めなくなる。先に閉じてもらう
   # （保存していない直しがあれば、設定のアプリが訊く。答えが無ければ20秒で閉じる。点検）
-  Say "設定のアプリとエンジンを閉じています（20秒ほどかかることがあります）"
+  Say "設定アプリとエンジンを終了しています（20秒ほどかかる場合があります）"
   $open = @(Get-Process rittoku-ime-settings -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$Root*" })
   foreach ($w in $open) { try { $null = $w.CloseMainWindow() } catch {} }
   foreach ($w in $open) { try { if (-not $w.WaitForExit(20000)) { $w.Kill(); $null = $w.WaitForExit(5000) } } catch {} }
@@ -96,7 +96,7 @@ $work = Join-Path $Root "入れる途中\始める前-$(Get-Date -Format 'yyyyMM
 Save-State -Root $Root -UserRoot $UserRoot -Roaming $Roaming -To $work -Kind "戻す" -Version $to -NewParts $parts
 $state = $work
 Stop-Engine -Root $Root -UserRoot $UserRoot
-Say "前のバージョンに戻します（$now → $to）"
+Say "前のバージョンに戻しています（$now → $to）"
 # 台本（.ps1）は戻さず、いまの版のものを残す。前の版の台本は新しい作り（シムの core.txt など）を知らないので、
 # それで「もう一度戻す」と、版は戻っても core.txt が古い本体を指したままになった（通しの試しで見つけた）
 $changed = Install-Parts -From $prev -Root $Root -Parts @($parts | Where-Object { $_ -notlike "*.ps1" })
@@ -112,7 +112,7 @@ $cfgNote = ""
 if (Test-Path -LiteralPath (Join-Path $prev "設定の控え\一覧.json")) {
   $null = Save-ConfigCopies -Roaming $Roaming -To $swap
   $nr = Restore-ConfigCopies -Roaming $Roaming -From $prev
-  if ($nr -gt 0) { $cfgNote = "`r`n設定も、$to を使っていたときのものに戻りました。" }
+  if ($nr -gt 0) { $cfgNote = "`r`n設定も、$to を使用していたときの内容に戻りました。" }
 }
 if ($prevCfg) {
   Write-ModelConfig -Roaming $Roaming -Values $prevCfg; Say "設定のモデルの場所を前のバージョンのものへ戻しました"
@@ -130,5 +130,5 @@ Stop-Engine -Root $Root -UserRoot $UserRoot
 Remove-State $work
 $state = $null
 Say "替えた部品：$($changed.Count) 個"
-Show-End "$to に戻しました。開き直したアプリから $to になります。学習と単語はそのままです。$cfgNote$again" $false
+Show-End "$to に戻しました。アプリを開き直すと $to になります。学習と単語は変更されていません。$cfgNote$again" $false
 exit 0

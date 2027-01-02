@@ -87,6 +87,7 @@ impl EngineBridge {
         if let (Some(k), Some(l)) = (result.learn_key.as_deref(), self.learning.as_mut()) {
             l.set_key(k);
             l.set_engine_learned(&result.reading, result.learned.clone());
+            l.set_engine_unfit(&result.reading, result.unfit.clone());
         }
         // 六徳 IME：打ったあとの答えから、先読みの待つ間を数え直す（並べ直しの答えでは数え直さない）
         if !reordered {

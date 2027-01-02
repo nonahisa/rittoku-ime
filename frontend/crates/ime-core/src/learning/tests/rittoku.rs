@@ -249,6 +249,26 @@ fn a_word_chosen_in_two_sentences_is_learned() {
     assert_eq!(ask(&mut l), "貴社のかばん");
 }
 
+/// 前の文に合わない同音語（エンジンが知らせる。D0301）は、覚えていても1番目へ上げない。ほかの候補の学習は働く
+#[test]
+fn a_homonym_that_does_not_fit_the_context_stays_below() {
+    let t = TempFile::new("unfit");
+    let mut l: Learnings = Learning::at(t.0.clone(), &cfg()).into();
+    l.set_key("app-a.exe");
+    l.record("かんじに", "漢字に", "感じに").unwrap();
+    let cands = list(&["感じに", "漢字に", "かんじに"]);
+    assert_eq!(l.rerank("かんじに", cands.clone())[0], "漢字に");
+    l.set_engine_unfit("かんじに", vec!["漢字に".into()]);
+    assert_eq!(l.rerank("かんじに", cands.clone()), cands, "元の並びのまま");
+    // 前の文が替わって合うようになったら、また上がる
+    l.set_engine_unfit("かんじに", vec![]);
+    assert_eq!(l.rerank("かんじに", cands.clone())[0], "漢字に");
+    // 合わない物がほかの候補の学習を止めない・1番目の物は動かさない
+    l.record("かみをきる", "紙を切る", "髪を切る").unwrap();
+    l.set_engine_unfit("かみをきる", vec!["神を切る".into(), "髪を切る".into()]);
+    assert_eq!(l.rerank("かみをきる", list(&["髪を切る", "神を切る", "紙を切る"])), list(&["紙を切る", "髪を切る", "神を切る"]));
+}
+
 /// 「学」の印：読み全体の覚え・エンジンだけの覚え・語の覚えで1番目に来た候補。Ctrl+Delete は、エンジンだけの覚えにも効く
 #[test]
 fn learned_candidates_are_marked_and_the_engines_own_are_forgotten_too() {

@@ -2227,6 +2227,8 @@ impl EngineBridge {
         let text = format!("{text}{tail}");
         self.invalidate_engine_results();
         self.clear_composition();
+        // rittoku: 知らせない確定（外の辞書の語・英字の形）でも、消した直後の打ち直しはここで終わる（D0304）
+        self.end_erase();
         if !text.is_empty() {
             self.append_context(&text);
             // rittoku: 再変換なら、ルビと傍点の印を戻す（文脈・学習・知らせには字だけ）

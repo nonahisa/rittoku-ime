@@ -146,6 +146,30 @@ begin
   Result := ShellExec('runas', Exe, Args, '', SW_HIDE, ewWaitUntilTerminated, Code);
 end;
 
+// 登録したシムを通して、core.txt の本体が起きるか。出力は 本体の確かめ.txt に残す（共通.ps1 の Test-CoreComesUp と同じ名前）。
+// PC が混んでいると良い本体も落ちることがあるので、落ちたら少し待ってもう1回だけ確かめる（入れ直し）
+function CoreComesUp(const Root: String): Boolean;
+var
+  Name: AnsiString;
+  N, Code: Integer;
+  Log: String;
+begin
+  Result := False;
+  if not LoadStringFromFile(Root + '\core.txt', Name) or (Trim(Name) = '') then
+    Exit;
+  Log := '\本体の確かめ.txt';
+  for N := 1 to 2 do begin
+    if Exec(ExpandConstant('{cmd}'), '/d /s /c ""' + Root + '\setsuna-tsf-check.exe" "' + Trim(Name) + '" > "' + Root + Log + '" 2>&1"', Root, SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) then begin
+      Result := True;
+      Exit;
+    end;
+    if N = 1 then begin
+      CopyFile(Root + Log, Root + '\本体の確かめ_1回目.txt', False);
+      Sleep(3000);
+    end;
+  end;
+end;
+
 // IME の登録が指している DLL（無ければ空）
 function RegisteredDll: String;
 begin
@@ -195,7 +219,7 @@ end;
 procedure InitializeWizard;
 begin
   DefaultPage := CreateInputOptionPage(wpWelcome, '既定の入力', 'Rittoku IME を既定の入力にしますか？',
-    '既定にすると、Windows を起動し直したあとも Rittoku IME で始まります。あとから Windows の「設定」で変えられます。', True, False);
+    '既定にすると、Windows の再起動後も Rittoku IME で始まります。あとから Windows の「設定」で変更できます。', True, False);
   DefaultPage.Add('既定にする');
   DefaultPage.Add('既定にしない（使うときに、Windows キーと Space で切り替える）');
   DefaultPage.SelectedValueIndex := 0;
@@ -244,13 +268,13 @@ var
   D: String;
 begin
   // 初めて入れるときは、前のバージョンが無い
-  if FileExists(MachineDir('') + '\版.txt') or FileExists(RootDir('') + '\版.txt') then Result := '前のバージョンのまま動きます。' else Result := '';
+  if FileExists(MachineDir('') + '\版.txt') or FileExists(RootDir('') + '\版.txt') then Result := '現在のバージョンを引き続き使用できます。' else Result := '';
   D := MachineDir('') + '\入れる途中\';
   if FindFirst(D + '始める前-*', F) then
     try
       repeat
         if FileExists(D + F.Name + '\そろった.txt') then
-          Result := '前の入れ替えが途中で止まったままです。学習と単語はそのままです。';
+          Result := '前回のインストールが中断されたままです。学習と単語は変更されていません。';
       until not FindNext(F);
     finally
       FindClose(F);
@@ -260,7 +284,7 @@ end;
 procedure CurPageChanged(CurPageID: Integer);
 begin
   if (CurPageID = wpFinished) and (Failure <> '') then begin
-    WizardForm.FinishedHeadingLabel.Caption := 'Rittoku IME を入れられませんでした';
+    WizardForm.FinishedHeadingLabel.Caption := 'Rittoku IME をインストールできませんでした';
     WizardForm.FinishedLabel.Caption := Failure;
   end;
 end;
@@ -301,7 +325,6 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Root, Dll, Args, Icon, Cur: String;
-  CoreName: AnsiString;
   Code, Show: Integer;
 begin
   if CurStep <> ssPostInstall then Exit;
@@ -328,42 +351,42 @@ begin
   Code := RunPs(ExpandConstant('{app}\部品を取る.ps1'), Args, Show);
   TrialNote('モデルと辞書：' + IntToStr(Code));
   if Code = 3 then begin
-    Fail('Store 版のアプリの中から開かれたため、入れられませんでした。インストーラーをエクスプローラーから開き直してください。');
+    Fail('Microsoft Store 版のアプリから起動されたため、インストールできませんでした。エクスプローラーからインストーラーを開いてください。');
     Exit;
   end;
   if Code <> 0 then begin
-    Fail('モデルと辞書を取れませんでした。' + StillText + 'つながりを確かめてから、インストーラーをもう一度開いてください。');
+    Fail('変換モデルと辞書をダウンロードできませんでした。' + StillText + 'インターネット接続を確認してから、インストーラーをもう一度開いてください。');
     Exit;
   end;
   // 2. 部品と設定のモデルの道を入れ替える
   Code := RunPs(ExpandConstant('{app}\入れ替え.ps1'), '-From "' + ExpandConstant('{app}') + '" -Version "{#RVer}"' + TrialArgs, SW_HIDE);
   TrialNote('入れ替え：' + IntToStr(Code));
   if Code = 3 then begin
-    Fail('Store 版のアプリの中から開かれたため、入れられませんでした。インストーラーをエクスプローラーから開き直してください。');
+    Fail('Microsoft Store 版のアプリから起動されたため、インストールできませんでした。エクスプローラーからインストーラーを開いてください。');
     Exit;
   end;
   // 5：部品を替えたあとで止まった。前のままではないので、そう言わない
   if Code = 5 then begin
-    Fail('入れ替えの途中で止まりました。学習と単語はそのままです。ほかのアプリを閉じてから、インストーラーをもう一度開いて、入れ直してください。');
+    Fail('インストールが中断されました。学習と単語は変更されていません。ほかのアプリを閉じてから、もう一度インストールしてください。');
     Exit;
   end;
   // 4：新しい本体が起きなかったので、全部を始める前へ戻した（前は部品だけ新しいまま終わっていた）
   if Code = 4 then begin
-    Fail('新しいバージョンの、文字を打つ部分が動くことを確かめられませんでした。前のバージョンに戻したので、そのまま使えます。');
+    Fail('新しいバージョンで文字を入力できることを確認できませんでした。前のバージョンに戻したため、引き続き使用できます。');
     Exit;
   end;
   if Code = 6 then begin
-    Fail('ほかの入れ替えか「前のバージョンに戻す」が動いています。終わってから、インストーラーをもう一度開いてください。');
+    Fail('別のインストール、または「前のバージョンに戻す」を実行中です。終了してから、インストーラーをもう一度開いてください。');
     Exit;
   end;
   if (Code <> 0) and (Code <> 2) then begin
-    Fail('部品を入れ替えられませんでした（' + IntToStr(Code) + '）。' + StillText);
+    Fail('ファイルを更新できませんでした（' + IntToStr(Code) + '）。' + StillText);
     Exit;
   end;
   // バックアップに写せなかった物があれば伝える（入れ替え.ps1 が書く。無ければ何も言わない）
   if FileExists(RootDir('') + '\控え\写せなかった物.txt') then begin
     TrialNote('バックアップに写せなかった物がある');
-    SuppressibleMsgBox('学習や設定のうち、使用中でバックアップに写せなかったものがあります（元のファイルはそのままです）。一覧：' + RootDir('') + '\控え\写せなかった物.txt', mbInformation, MB_OK, IDOK);
+    SuppressibleMsgBox('学習や設定のうち、使用中のためバックアップできなかったファイルがあります（元のファイルは変更されていません）。一覧：' + RootDir('') + '\控え\写せなかった物.txt', mbInformation, MB_OK, IDOK);
   end;
   // 3. IME の登録（初めて入れるとき、または登録が別の DLL を指しているときだけ）
   if (Code = 2) and IsTrial then
@@ -372,15 +395,14 @@ begin
     // インストーラーはもう管理者として動いているので、ここで確認は出ない
     // regsvr32 が起きただけでは、登録できたとは言えない。登録が指す DLL を読み直して見る
     if not RunElevated(ExpandConstant('{sys}\regsvr32.exe'), '/s "' + Dll + '"') or (CompareText(RegisteredDll, Dll) <> 0) then
-      Fail('IME を登録できませんでした。インストーラーをもう一度開くと、登録からやり直します。')
+      Fail('IME を登録できませんでした。インストーラーをもう一度開くと、登録を再試行します。')
     else if ExtractFileName(Dll) = 'rittoku_ime_tsf_shim.dll' then begin
       // 登録したシムを通して、core.txt の本体が起きるかを確かめる。起きなければ、本体の DLL を直に登録する形へ戻す
-      if not LoadStringFromFile(Root + '\core.txt', CoreName) then CoreName := '';
-      if (CoreName = '') or not Exec(Root + '\setsuna-tsf-check.exe', Trim(CoreName), Root, SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then begin
-        SuppressibleMsgBox('新しい仕組み（シム）で IME が起きませんでした。前と同じ形（本体の DLL を直に登録）にします。', mbError, MB_OK, IDOK);
+      if not CoreComesUp(Root) then begin
+        SuppressibleMsgBox('新しい登録方式（シム）で IME を起動できませんでした。以前の登録方式（本体の DLL を直接登録）に変更します。', mbError, MB_OK, IDOK);
         RunElevated(ExpandConstant('{sys}\regsvr32.exe'), '/s "' + Root + '\rittoku_ime_tsf.dll"');
         if CompareText(RegisteredDll, Root + '\rittoku_ime_tsf.dll') <> 0 then
-          Fail('IME を登録できませんでした。インストーラーをもう一度開くと、登録からやり直します。');
+          Fail('IME を登録できませんでした。インストーラーをもう一度開くと、登録を再試行します。');
       end;
     end;
   end;
@@ -414,9 +436,9 @@ begin
     if (Code = 0) or (Code = 2) then begin
       SaveStringToFile(ListMark,GetDateTimeString('yyyy-mm-dd hh:nn:ss', '-', ':') + #13#10, False);
       if Code = 2 then
-        SuppressibleMsgBox('Rittoku IME を既定の入力にできませんでした。Windows の「設定」→「時刻と言語」→「入力」→「キーボードの詳細設定」から選べます。', mbError, MB_OK, IDOK);
+        SuppressibleMsgBox('Rittoku IME を既定の入力にできませんでした。Windows の「設定」→「時刻と言語」→「入力」→「キーボードの詳細設定」で変更できます。', mbError, MB_OK, IDOK);
     end else
-      SuppressibleMsgBox('Rittoku IME を入力の一覧に足せませんでした（' + IntToStr(Code) + '）。Windows の「設定」の「時刻と言語」から足せます。', mbError, MB_OK, IDOK);
+      SuppressibleMsgBox('Rittoku IME を入力方式の一覧に追加できませんでした（' + IntToStr(Code) + '）。Windows の「設定」→「時刻と言語」で追加できます。', mbError, MB_OK, IDOK);
   end;
   // 5. フロントエンドの共通の学習を、エンジンの学習と突き合わせて作品・アプリごとへ振り分ける（初めの1回だけ。
   //    エンジンが learning.jsonl.before-split-<時刻> の控えを置いてから書く。試しでは数えるだけ）
@@ -447,7 +469,7 @@ begin
   Dll := RegisteredDll;
   // 登録がこの置き場の DLL を指していなければ、外す登録は無い
   if (Dll = '') or (Pos(Lowercase(Root + '\'), Lowercase(Dll)) <> 1) then Exit;
-  if MsgBox('IME の登録を外します。学習・設定・バックアップは残ります。', mbConfirmation, MB_OKCANCEL) <> IDOK then begin
+  if MsgBox('IME の登録を解除します。学習・設定・バックアップは削除されません。', mbConfirmation, MB_OKCANCEL) <> IDOK then begin
     Result := False;
     Exit;
   end;
@@ -458,13 +480,13 @@ begin
     // 一覧から外れていれば印は消す（残すと、入れ直しても一覧に足されない）。2：既定だけ残った
     if (Code = 0) or (Code = 2) then DeleteFile(ListMark);
     if Code = 2 then
-      SuppressibleMsgBox('Rittoku IME が既定の入力に残っています。Windows の「設定」→「時刻と言語」→「入力」→「キーボードの詳細設定」から変えてください。', mbError, MB_OK, IDOK)
+      SuppressibleMsgBox('Rittoku IME が既定の入力方式に設定されたままです。Windows の「設定」→「時刻と言語」→「入力」→「キーボードの詳細設定」で変更してください。', mbError, MB_OK, IDOK)
     else if Code <> 0 then
-      SuppressibleMsgBox('Rittoku IME を入力の一覧から外せませんでした。Windows の「設定」の「時刻と言語」から外してください。', mbError, MB_OK, IDOK);
+      SuppressibleMsgBox('Rittoku IME を入力方式の一覧から削除できませんでした。Windows の「設定」→「時刻と言語」で削除してください。', mbError, MB_OK, IDOK);
   end;
   RunElevated(ExpandConstant('{sys}\regsvr32.exe'), '/u /s "' + Dll + '"');
   if RegisteredDll <> '' then begin
-    SuppressibleMsgBox('IME の登録を外せなかったので、外すのをやめました（部品はそのまま残っています）。もう一度「アプリと機能」から外してください。', mbError, MB_OK, IDOK);
+    SuppressibleMsgBox('IME の登録を解除できなかったため、アンインストールを中止しました（ファイルは削除されていません）。「アプリと機能」から、もう一度アンインストールしてください。', mbError, MB_OK, IDOK);
     Result := False;
   end;
 end;
@@ -476,5 +498,5 @@ begin
   if CurUninstallStep <> usUninstall then Exit;
   Root := ExpandConstant('{commonpf64}\rittoku-ime');
   if RunPs(Root + '\外す.ps1', '', SW_HIDE) <> 0 then
-    SuppressibleMsgBox('部品の一部を消せませんでした。残った部品は ' + Root + ' にあります。学習・設定・バックアップは残っています。', mbError, MB_OK, IDOK);
+    SuppressibleMsgBox('一部のファイルを削除できませんでした。残ったファイルは ' + Root + ' にあります。学習・設定・バックアップは削除されていません。', mbError, MB_OK, IDOK);
 end;

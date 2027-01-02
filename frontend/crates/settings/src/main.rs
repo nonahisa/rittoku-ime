@@ -351,7 +351,7 @@ fn main() -> wry::Result<()> {
         if let (Some(r), Some(path)) = (&request, request_file()) {
             if std::fs::write(path, r.to_string()).is_err() {
                 show_open_window();
-                tell("開いている設定の画面に、頼みを渡せませんでした。設定の画面をいちど閉じてから、もう一度選んでください。");
+                tell("開いている設定画面に要求を渡せませんでした。設定画面を閉じてから、もう一度選択してください。");
                 return Ok(());
             }
         }
@@ -515,7 +515,7 @@ fn main() -> wry::Result<()> {
                                 let now = chrono::Local::now().naive_local();
                                 report::build(&p, hours, now, &report::make_id(now), &report::machine_names())
                             }
-                            None => Err("記録のフォルダーが分かりません".into()),
+                            None => Err("記録のフォルダーが見つかりません".into()),
                         };
                         let _ = proxy.send_event(UserEvent::Report(r));
                     });
@@ -526,6 +526,22 @@ fn main() -> wry::Result<()> {
                 } else if action == "copy" {
                     let text = message["text"].as_str().unwrap_or_default();
                     Some(json!({"type": "copied", "ok": !text.is_empty() && report::clipboard::set(report_session.hwnd, text)}))
+                } else if action == "dict_export" {
+                    // 保存先を訊く窓は、画面の動きを止めないように別のスレッドで出す
+                    let (proxy, hwnd) = (text_proxy.clone(), report_session.hwnd);
+                    std::thread::spawn(move || {
+                        let reply = setsuna_settings::nothing_to_export().or_else(|| {
+                            let name = format!("RittokuIME_辞書_{}.txt", chrono::Local::now().format("%Y%m%d"));
+                            match ask_where_to_save(hwnd, &name) {
+                                Ok(to) => to.map(|p| setsuna_settings::export_dictionary(&p)),
+                                Err(e) => Some(json!({"type": "dict", "failed": true, "status": format!("保存先の選択画面を表示できませんでした: {e}")})),
+                            }
+                        });
+                        if let Some(reply) = reply {
+                            let _ = proxy.send_event(UserEvent::Reply(reply));
+                        }
+                    });
+                    None
                 } else if action == "about_open" {
                     about_open(&message);
                     None
@@ -588,6 +604,46 @@ fn main() -> wry::Result<()> {
             let _ = webview.evaluate_script(&format!("setsuna.receive({reply})"));
         }
     });
+}
+
+/// 名前を付けて保存の窓で、保存先を訊く（やめたら None）。呼ぶスレッドは、ほかに使っていないもの
+#[cfg(windows)]
+fn ask_where_to_save(hwnd: isize, name: &str) -> Result<Option<PathBuf>, String> {
+    use windows::core::{w, HSTRING};
+    use windows::Win32::Foundation::{ERROR_CANCELLED, HANDLE, HWND};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{Common::COMDLG_FILTERSPEC, FOLDERID_Documents, FileSaveDialog, IFileSaveDialog, IShellItem, SHGetKnownFolderItem, FOS_FORCEFILESYSTEM, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH};
+    let ask = || -> windows::core::Result<Option<PathBuf>> {
+        unsafe {
+            let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+            d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("テキスト"), pszSpec: w!("*.txt") }])?;
+            d.SetDefaultExtension(w!("txt"))?;
+            d.SetFileName(&HSTRING::from(name))?;
+            // 前に保存した所が無いときの初めの場所。決めないと、起こした所（System32 など、書けないフォルダー）が開く
+            if let Ok(documents) = SHGetKnownFolderItem::<_, IShellItem>(&FOLDERID_Documents, KF_FLAG_DEFAULT, HANDLE::default()) {
+                let _ = d.SetDefaultFolder(&documents);
+            }
+            d.SetOptions(d.GetOptions()? | FOS_FORCEFILESYSTEM)?;
+            match d.Show(HWND(hwnd as *mut core::ffi::c_void)) {
+                Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => return Ok(None),
+                r => r?,
+            }
+            let p = d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = p.to_hstring().map(|s| PathBuf::from(s.to_os_string()));
+            CoTaskMemFree(Some(p.0 as *const _));
+            path.map(Some)
+        }
+    };
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().map_err(|e| e.message())?;
+        let r = ask().map_err(|e| e.message());
+        CoUninitialize();
+        r
+    }
+}
+#[cfg(not(windows))]
+fn ask_where_to_save(_: isize, _: &str) -> Result<Option<PathBuf>, String> {
+    Err("この OS には対応していません".into())
 }
 
 /// 六徳 IME の置き場（エンジンの state.json と同じフォルダー）のうち、あるもの。新しい名前（rittoku-ime）が先、
@@ -655,7 +711,7 @@ fn unreadable(p: &std::path::Path, ok: impl Fn(&Value) -> bool) -> bool {
 /// （空で出すと、次の保存で前の分が全部消える。点検）
 fn refused(kind: &str, p: &std::path::Path) -> Value {
     json!({"type": kind, "available": true, "unreadable": true, "failed": true,
-        "status": format!("前の設定のファイルを読めないので、触らずに止めました。直らないときは、このファイルの名前を替えると、新しく作り直せます: {}", p.display())})
+        "status": format!("以前の設定ファイルを読み込めないため、変更せずに中止しました。解決しない場合は、このファイルの名前を変更すると新しく作成されます: {}", p.display())})
 }
 /// 書けなかったときの答え。画面は、直した分を残す
 fn not_saved(kind: &str, e: &std::io::Error) -> Value {
@@ -703,7 +759,7 @@ fn works_in(dirs: &[PathBuf], action: &str, message: &Value) -> Value {
         if let Err(e) = put(&rules_path, &body) {
             return not_saved("works", &e);
         }
-        status = Some("作品の辞書の決まりを保存しました。次に打つときから効きます。".into());
+        status = Some("作品の辞書の設定を保存しました。次の入力から反映されます。".into());
     }
     let mut apps: Vec<String> = newer_file(dirs, "typed-apps.json").and_then(|p| read_v1(&p))
         .and_then(|v| v["apps"].as_object().map(|m| m.keys().cloned().collect()))
@@ -809,7 +865,7 @@ fn links_in(dirs: &[PathBuf], action: &str, message: &Value) -> Value {
         if let Err(e) = put(&dir.join("連携").join("許す.json"), &all) {
             return not_saved("links", &e);
         }
-        status = Some("アプリ連動の許しを保存しました。次に確定したときから効きます。".to_string());
+        status = Some("確定文字の送り先の設定を保存しました。次に確定した文字から反映されます。".to_string());
     }
     let list: Vec<Value> = apps
         .iter()
@@ -857,7 +913,7 @@ fn saki_in(p: &std::path::Path, action: &str, message: &Value) -> Value {
         if let Err(e) = put(p, &v) {
             return not_saved("saki", &e);
         }
-        status = Some("先読みの設定を保存しました。次にアプリで打ち始めたときから効きます。".to_string());
+        status = Some("先読みの設定を保存しました。次にアプリで入力を始めたときから反映されます。".to_string());
     }
     json!({
         "type": "saki",

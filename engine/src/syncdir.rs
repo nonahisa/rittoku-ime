@@ -77,7 +77,7 @@ fn ready(d: &Path, dev: &str) -> Result<String, &'static str> {
     }
     let text = String::from_utf8(body).map_err(|_| "UTF-8 でない")?;
     let first = text.trim_start_matches('\u{feff}').lines().next().unwrap_or("");
-    if !first.starts_with(record::HEAD) || !first.split(' ').any(|w| w == format!("dev={dev}")) {
+    if !record::is_head(first) || !first.split(' ').any(|w| w == format!("dev={dev}")) {
         return Err("頭の行が違う");
     }
     if !text.lines().any(|l| l.trim() .starts_with(&format!("#end dev={dev} "))) {
@@ -108,9 +108,10 @@ pub fn receive(root: &Path) -> anyhow::Result<Vec<Value>> {
             }
         };
         // その機械の置き場には、その機械の出来事しか認めない（ほかの機械の通し番号を先に取られないように）
-        let mut keep = format!("{} dev={dev}\n", record::HEAD);
+        let head = if text.trim_start_matches('\u{feff}').starts_with(record::HEAD_DAY) { record::HEAD_DAY } else { record::HEAD };
+        let mut keep = format!("{head} dev={dev}\n");
         let mut foreign_dev = 0;
-        for l in event_lines(&text) {
+        for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && (!l.starts_with('#') || l.starts_with(record::DAY_NOTE))) {
             match serde_json::from_str::<Value>(l) {
                 Ok(v) if v["dev"].as_str().is_some_and(|x| x != dev) => foreign_dev += 1,
                 _ => {

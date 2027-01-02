@@ -111,7 +111,7 @@ pub fn hidden_path() -> PathBuf {
 /// いま隠している（読み, 字）
 fn hidden_pairs() -> Result<Vec<(String, String)>, String> {
     let mut v: Vec<(String, String)> = vec![];
-    let b = data::read_bytes(&hidden_path()).map_err(|e| format!("隠した候補を読めない：{e}"))?.unwrap_or_default();
+    let b = data::read_bytes(&hidden_path()).map_err(|e| format!("非表示の候補を読み込めません：{e}"))?.unwrap_or_default();
     for l in b.split(|c| *c == b'\n') {
         let Ok(x) = serde_json::from_slice::<Value>(l) else { continue };
         let (Some(r), Some(s)) = (x["reading"].as_str(), x["surface"].as_str()) else { continue };
@@ -369,14 +369,14 @@ fn measure(args: &Value, core: &mut crate::convert::Core) -> Result<Value, Strin
     // 漢字かカタカナを含む区切りを、本文の全体から均して選ぶ
     let pool: Vec<(String, String, String)> = segs.into_iter().filter(|(t, _, _)| has_kanji(t) || t.chars().any(|c| ('ァ'..='ヺ').contains(&c))).collect();
     if pool.is_empty() {
-        return Err("測れる区切りが無い".into());
+        return Err("測定できる文章がありません".into());
     }
     let step = (pool.len() as f64 / max as f64).max(1.0);
     let pick: Vec<(String, String, String)> = (0..max.min(pool.len())).map(|i| pool[((i as f64) * step) as usize].clone()).collect();
     let (n, before) = hit_rate(core, work, &pick);
     let mut out = json!({"work": work, "segments": n, "before": before, "before_rate": before as f64 / n as f64});
     if let Some(id) = args["proposal"].as_str().filter(|s| !s.is_empty()) {
-        let p = read_proposals()?.into_iter().find(|p| p["id"] == id).ok_or(format!("案が無い：{id}"))?;
+        let p = read_proposals()?.into_iter().find(|p| p["id"] == id).ok_or(format!("案が見つかりません：{id}"))?;
         let changes: Vec<Value> = p["changes"].as_array().cloned().unwrap_or_default().iter().map(check_change).collect::<Result<_, _>>()?;
         // 仮の置き場へ写して、そこへ当てる（試しの身なり：本物の学習・登録した語・記録・優先には書かない）
         let sim = std::env::temp_dir().join(format!("rittoku-measure-{}-{}", std::process::id(), chrono::Local::now().format("%H%M%S%3f")));
@@ -404,7 +404,7 @@ fn measure(args: &Value, core: &mut crate::convert::Core) -> Result<Value, Strin
             // 替わったかを確かめる：どれか1つでも仮の置き場の下でなければ、当てずにやめる（本物へ書かない）
             for (what, got) in [("登録した語", paths::words_dir()), ("学習", paths::learn_dir()), ("チューニング", tune_dir()), ("隠した候補", hidden_path())] {
                 if !got.starts_with(&sim) {
-                    return Err(format!("測るためのフォルダーへ切り替えられなかった（{what}：{}）。当てずにやめました", got.display()));
+                    return Err(format!("測定用のフォルダーに切り替えられなかったため、測定を中止しました（{what}：{}）", got.display()));
                 }
             }
             let mut skipped = 0;
@@ -437,13 +437,13 @@ fn measure(args: &Value, core: &mut crate::convert::Core) -> Result<Value, Strin
 
 /// 設定のアプリの口（`dict-measure <案>`）：案の作品で、当てる前と当てたつもりの当たり
 pub fn measure_proposal(id: &str, core: &mut crate::convert::Core) -> Result<Value, String> {
-    let p = read_proposals()?.into_iter().find(|p| p["id"] == id).ok_or(format!("案が無い：{id}"))?;
+    let p = read_proposals()?.into_iter().find(|p| p["id"] == id).ok_or(format!("案が見つかりません：{id}"))?;
     let work = p["changes"]
         .as_array()
         .into_iter()
         .flatten()
         .find_map(|c| c["work"].as_str().filter(|w| !w.is_empty()).map(String::from))
-        .ok_or("この案には作品が無い（表示しない候補だけの案は測れない）")?;
+        .ok_or("この案には作品が含まれていません（非表示の候補だけの案は測定できません）")?;
     measure(&json!({"work": work, "proposal": id}), core)
 }
 
@@ -931,11 +931,11 @@ fn undo(effects: &[Value]) -> Result<usize, String> {
 /// 案を当てる。当てる前に控えを置き、途中で失敗したら、それまでに変えた分を逆にして戻す。戻り：当てた変更の数と控え
 pub fn apply(id: &str) -> Result<Value, String> {
     let mut all = read_proposals()?;
-    let i = all.iter().position(|p| p["id"] == id).ok_or(format!("案が無い：{id}"))?;
+    let i = all.iter().position(|p| p["id"] == id).ok_or(format!("案が見つかりません：{id}"))?;
     match all[i]["status"].as_str() {
         Some("待ち") => {}
-        Some(s) => return Err(format!("この案は「{s}」なので当てない")),
-        None => return Err("案の形が違う".into()),
+        Some(s) => return Err(format!("この案は「{s}」のため、適用できません")),
+        None => return Err("案の形式が正しくありません".into()),
     }
     let changes: Vec<Value> = all[i]["changes"].as_array().cloned().unwrap_or_default();
     // 当てる前に、もう一度確かめる（壊れた辞書・形の違う変更は当てない）
@@ -947,17 +947,17 @@ pub fn apply(id: &str) -> Result<Value, String> {
             do_change(c, &mut effects)?;
         }
         // 当てたあとに確かめる：登録した語・優先は読めるか
-        read_priority().map_err(|e| format!("当てたあとに優先.json が読めない：{e}"))?;
+        read_priority().map_err(|e| format!("適用後の確認で、優先.json を読み込めませんでした：{e}"))?;
         for c in changes.iter().filter(|c| c["op"].as_str().is_some_and(|o| o.starts_with("word_"))) {
             if let Some(w) = c["work"].as_str() {
-                words_of(w).map_err(|e| format!("当てたあとに {w} が読めない：{e}"))?;
+                words_of(w).map_err(|e| format!("適用後の確認で、{w} を読み込めませんでした：{e}"))?;
             }
         }
         Ok(())
     })();
     if let Err(e) = r {
-        let back = undo(&effects).map(|n| format!("変えた {n} 件を戻しました")).unwrap_or_else(|e2| format!("戻すのにも失敗：{e2}。バックアップ {} を見てください", dir.display()));
-        return Err(format!("当てられませんでした：{e}（{back}）"));
+        let back = undo(&effects).map(|n| format!("変更した {n} 件を元に戻しました")).unwrap_or_else(|e2| format!("元に戻すこともできませんでした：{e2}。バックアップ {} を確認してください", dir.display()));
+        return Err(format!("適用できませんでした：{e}（{back}）"));
     }
     all[i]["status"] = json!("当てた");
     all[i]["applied_at"] = json!(chrono::Local::now().to_rfc3339());
@@ -965,8 +965,8 @@ pub fn apply(id: &str) -> Result<Value, String> {
     all[i]["effects"] = json!(effects);
     // 当てたことを書けないと、辞書は変わったのに取り消せない。書けなければ、変えた分を逆にして戻す（点検）
     if let Err(e) = save_proposal(&all[i]) {
-        let back = undo(&effects).map(|n| format!("変えた {n} 件を戻しました")).unwrap_or_else(|e2| format!("戻すのにも失敗：{e2}。バックアップ {} を見てください", dir.display()));
-        return Err(format!("当てたことを記録できませんでした：{e}（{back}）"));
+        let back = undo(&effects).map(|n| format!("変更した {n} 件を元に戻しました")).unwrap_or_else(|e2| format!("元に戻すこともできませんでした：{e2}。バックアップ {} を確認してください", dir.display()));
+        return Err(format!("適用した記録を保存できませんでした：{e}（{back}）"));
     }
     Ok(json!({"applied": changes.len(), "changed": effects.len(), "backup": dir.display().to_string()}))
 }
@@ -997,9 +997,9 @@ pub fn all_proposals() -> Result<Value, String> {
 
 pub fn reject(id: &str) -> Result<Value, String> {
     let mut all = read_proposals()?;
-    let i = all.iter().position(|p| p["id"] == id).ok_or(format!("案が無い：{id}"))?;
+    let i = all.iter().position(|p| p["id"] == id).ok_or(format!("案が見つかりません：{id}"))?;
     if all[i]["status"] != "待ち" {
-        return Err(format!("この案は「{}」", all[i]["status"].as_str().unwrap_or("")));
+        return Err(format!("この案は「{}」のため、変更できません", all[i]["status"].as_str().unwrap_or("")));
     }
     all[i]["status"] = json!("断った");
     save_proposal(&all[i])?;
@@ -1010,17 +1010,17 @@ pub fn reject(id: &str) -> Result<Value, String> {
 /// 当てたあとに作者が登録した語・隠した候補・別の案の分は残す）。取り消す前にも、いまの控えを置く。登録した語は記録にも出来事を書く
 pub fn restore(name: &str) -> Result<Value, String> {
     if name.contains(['/', '\\']) || name.contains("..") {
-        return Err("バックアップの名前が違う".into());
+        return Err("バックアップの名前が正しくありません".into());
     }
     let dir = backups_dir().join(name);
-    let m = read_file_json(&dir.join("控え.json"))?.ok_or(format!("バックアップが無い：{name}"))?;
-    let id = m["id"].as_str().ok_or("バックアップに案の id が無い")?.to_string();
+    let m = read_file_json(&dir.join("控え.json"))?.ok_or(format!("バックアップがありません：{name}"))?;
+    let id = m["id"].as_str().ok_or("バックアップに案の番号がありません")?.to_string();
     let mut all = read_proposals()?;
-    let i = all.iter().position(|p| p["id"] == id).ok_or(format!("案が無い：{id}"))?;
+    let i = all.iter().position(|p| p["id"] == id).ok_or(format!("案が見つかりません：{id}"))?;
     if all[i]["status"] != "当てた" {
-        return Err(format!("この案は「{}」なので取り消さない", all[i]["status"].as_str().unwrap_or("")));
+        return Err(format!("この案は「{}」のため、取り消せません", all[i]["status"].as_str().unwrap_or("")));
     }
-    let effects: Vec<Value> = all[i]["effects"].as_array().cloned().ok_or("この案には、変えたものの記録が無い")?;
+    let effects: Vec<Value> = all[i]["effects"].as_array().cloned().ok_or("この案には、変更内容の記録がありません")?;
     // 取り消す前の控え（取り消しそのものも、あとで見直せるように）
     let touched: Vec<Value> = effects.iter().map(|e| json!({"op": match e["kind"].as_str() { Some("hidden") => "hide", Some("priority") => "raise", _ => "word_add" }, "work": e["work"]})).collect();
     let before = backup(&touched, &format!("{id}-取り消す前"))?;

@@ -355,6 +355,9 @@ struct Request {
     /// 設定で「関西弁の候補」を入れてある（D0207。前のフロントエンドは付けない）
     #[serde(default)]
     kansai: bool,
+    /// 確定した字を Backspace で消した直後の打ち始め（D0304。前のフロントエンドは付けない）
+    #[serde(default)]
+    erased: bool,
     /// 確定の知らせ（アプリ連動の口の段2。`{"commit":{"text","reading","app","private"}}`）。答えは `{"id":N,"ok":true}` だけ
     #[serde(default)]
     notice: Option<Value>,
@@ -407,7 +410,8 @@ impl Engine {
                 sent = targets.iter().map(|t| links.send(t, &line, o.retract)).sum::<usize>();
             }
         }
-        if let Some(p) = &self.req_log {
+        // 消した数だけの知らせは、打鍵ごとに来るので記録に書かない
+        if let Some(p) = self.req_log.as_ref().filter(|_| n.get("erased").is_none()) {
             let row = format!(
                 "{}\t知らせ\t0\t\t0\t\t0.0\t{sent}\t{:.1}\t0\t\t\t{}\t{}",
                 chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
@@ -486,7 +490,7 @@ impl Engine {
             self.wake_zenz(need);
         }
         let waited = ms(tw);
-        let ans = self.core.engine_answer_full(&reading, &req.context, req.continue_beam, req.app.as_deref(), req.title.as_deref(), crate::convert::Ask { recheck: req.recheck, reorder: req.reorder, trial: req.trial, no_dates: req.no_dates, kansai: req.kansai });
+        let ans = self.core.engine_answer_full(&reading, &req.context, req.continue_beam, req.app.as_deref(), req.title.as_deref(), crate::convert::Ask { recheck: req.recheck, reorder: req.reorder, trial: req.trial, no_dates: req.no_dates, kansai: req.kansai, erased: req.erased });
         if let Some(p) = &self.req_log {
             let zenz = if self.core.reused {
                 "前の答え"
@@ -536,6 +540,11 @@ impl Engine {
                     let learned = self.core.learned_of(&reading, cands.first().map(String::as_str));
                     if !learned.is_empty() {
                         o["learned"] = json!(learned);
+                    }
+                    // 前の文に合わない同音語：フロントエンドの学習が1番目へ上げないように（D0301）
+                    let unfit = self.core.unfit_of(&reading, &cands);
+                    if !unfit.is_empty() {
+                        o["unfit"] = json!(unfit);
                     }
                 }
                 // 打っている原稿が縦書きか（原稿エディターの新しい知らせがあるときだけ）。フロントエンドは、字の形では縦書きの原稿を見分けられない

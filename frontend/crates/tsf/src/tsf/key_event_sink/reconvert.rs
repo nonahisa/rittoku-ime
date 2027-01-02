@@ -169,6 +169,14 @@ impl SetsunaTextService_Impl {
             return;
         }
         let Some(context) = pic else { return };
+        // 語の途中まで消した直後かを見るため（D0304）。消し始めに、いまのカーソルの前の字を読む
+        let wants = self.inner.try_borrow().ok().filter(|i| i.enabled && i.engine.wants_erase_text()).map(|i| i.client_id);
+        if let Some(client_id) = wants {
+            let (text, _) = super::text_before_caret(context, client_id);
+            if let Ok(mut inner) = self.inner.try_borrow_mut() {
+                inner.engine.set_erase_text(text);
+            }
+        }
         let Some((client_id, text)) = self
             .inner
             .try_borrow()

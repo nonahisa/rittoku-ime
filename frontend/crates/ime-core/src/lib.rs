@@ -17,6 +17,7 @@ pub mod child_daemon;
 pub mod composing_text;
 pub mod config;
 mod daemon_io;
+pub mod dakuten;
 mod data_file;
 pub mod date_time;
 pub mod diagnostics;

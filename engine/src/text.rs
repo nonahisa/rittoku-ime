@@ -186,6 +186,53 @@ pub fn put_guessed(words: &[Word], terms: &[(String, String)], ok: &mut dyn FnMu
 }
 
 /// 候補を語に切ったもので、語の境目から境目までの所が、もう辞書の語（表記と読み）と同じか
+/// 前の文で決まる同音語の組（`homonyms.tsv`）：（送りがなを除いた読み, 送りがなを除いた語の並び）
+fn homonyms() -> &'static [(String, Vec<String>)] {
+    static T: std::sync::OnceLock<Vec<(String, Vec<String>)>> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let hira = |c: char| ('ぁ'..='ん').contains(&c);
+        include_str!("homonyms.tsv")
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| {
+                let mut q = l.split('\t');
+                let r = q.next().filter(|r| !r.is_empty())?;
+                let ws: Vec<&str> = q.collect();
+                // 送りがなは、組の全部で同じ終わりのかな（感じ・漢字のように片方だけなら、語の一部と見る）
+                let tail: String = ws.first()?.chars().rev().take_while(|c| hira(*c)).collect::<Vec<_>>().into_iter().rev().collect();
+                let tail = if ws.iter().all(|w| w.ends_with(&tail)) { tail } else { String::new() };
+                Some((r.strip_suffix(&tail)?.to_string(), ws.iter().filter_map(|w| w.strip_suffix(&tail)).map(String::from).collect()))
+            })
+            .collect()
+    })
+}
+/// 同音語の組の語か：（組, 語）。送りがなは字と読みで同じでなければならない（会っ／合っ は組、会議 は違う）
+fn homonym_of(surf: &str, reading: &str) -> impl Iterator<Item = (usize, usize)> {
+    let (surf, reading) = (surf.to_string(), reading.to_string());
+    homonyms().iter().enumerate().filter_map(move |(g, (r, hs))| {
+        let rest = reading.strip_prefix(r.as_str())?;
+        hs.iter().position(|h| surf.strip_prefix(h.as_str()) == Some(rest)).map(|i| (g, i))
+    })
+}
+/// 読みの中に、組の読みがあるか（無ければ、候補を語に分けて比べるまでもない）
+pub fn has_homonym_reading(reading: &str) -> bool {
+    homonyms().iter().any(|(r, _)| reading.contains(r.as_str()))
+}
+pub fn is_homonym(surf: &str, reading: &str) -> bool {
+    homonym_of(surf, reading).next().is_some()
+}
+/// 2つの候補が、同じ所で同じ組の別の語を使っているか
+pub fn homonyms_differ(a: &[Word], b: &[Word]) -> bool {
+    let at = |ws: &[Word]| {
+        let mut n = 0;
+        ws.iter().map(|w| { let i = n; n += clen(&w.r); (i, w.clone()) }).collect::<Vec<_>>()
+    };
+    let b = at(b);
+    at(a).iter().any(|(i, x)| {
+        b.iter().any(|(j, y)| i == j && x.r == y.r && x.s != y.s && homonym_of(&x.s, &x.r).any(|(g, k)| homonym_of(&y.s, &y.r).any(|(h, l)| g == h && k != l)))
+    })
+}
+
 pub fn has_term(cand_words: &[Word], terms: &[(String, String)]) -> bool {
     let n = cand_words.len();
     (0..n).any(|i| {
@@ -239,6 +286,19 @@ mod tests {
         assert_eq!(substitute_all(&c, &terms), None);
         // 辞書の語が無ければ None
         assert_eq!(substitute_all(&[w("雪", "ゆき")], &terms), None);
+    }
+    #[test]
+    fn homonyms_differ_only_within_a_group_at_the_same_place() {
+        let ws = |v: &[(&str, &str)]| v.iter().map(|(s, r)| Word { s: s.to_string(), r: r.to_string() }).collect::<Vec<_>>();
+        assert!(homonyms_differ(&ws(&[("感じ", "かんじ"), ("が", "が")]), &ws(&[("漢字", "かんじ"), ("が", "が")])));
+        assert!(homonyms_differ(&ws(&[("と", "と"), ("会っ", "あっ"), ("た", "た")]), &ws(&[("と", "と"), ("合っ", "あっ"), ("た", "た")])), "活用した形も");
+        assert!(!homonyms_differ(&ws(&[("漢字", "かんじ")]), &ws(&[("漢字", "かんじ")])), "同じ語");
+        assert!(!homonyms_differ(&ws(&[("幹事", "かんじ")]), &ws(&[("漢字", "かんじ")])), "組に無い語");
+        assert!(!homonyms_differ(&ws(&[("の", "の"), ("感じ", "かんじ")]), &ws(&[("漢字", "かんじ"), ("の", "の")])), "別の所");
+        assert!(is_homonym("機械", "きかい") && !is_homonym("機械", "からくり") && !is_homonym("会議", "かいぎ"));
+        // 表の行は全部読める（2つ以上の語・漢字で始まる）
+        assert!(homonyms().iter().all(|(r, hs)| !r.is_empty() && hs.len() >= 2 && hs.iter().all(|h| !h.is_empty())));
+        assert_eq!(homonyms().len(), include_str!("homonyms.tsv").lines().filter(|l| !l.starts_with('#') && !l.is_empty()).count());
     }
     #[test]
     fn has_term_sees_a_span_already_spelled_like_the_term() {

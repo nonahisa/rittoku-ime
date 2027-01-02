@@ -1416,6 +1416,8 @@ impl ITfThreadMgrEventSink_Impl for SetsunaTextService_Impl {
             setsuna_core::diagnostics::log("thread mgr OnSetFocus: forget context");
             if let Ok(mut inner) = self.inner.try_borrow_mut() {
                 inner.engine.forget_context();
+                // rittoku: 前の欄で消したことを、移った先の打ち直しと見ないように（D0304）
+                inner.engine.end_erase();
                 // rittoku: 待っている先読みが、移ったあとに出ないように
                 inner.engine.forget_saki();
             }

@@ -56,6 +56,21 @@ pub fn set_kansai(on: bool) {
     KANSAI.store(on, Ordering::SeqCst);
 }
 
+thread_local! {
+    /// Rittoku IME：語の途中まで消した直後か（ブリッジの `after_erase`。頼みの `erased`。D0304）。頼みを出すときに、頼みごとに写す。
+    /// 窓ごと（UI スレッドごと）に分ける：別の窓で消した印が、ほかの窓の変換に付かないように
+    static ERASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Rittoku IME：`ERASED` を置く
+pub fn set_erased(on: bool) {
+    ERASED.set(on);
+}
+
+pub(crate) fn erased() -> bool {
+    ERASED.get()
+}
+
 /// 六徳 IME：溜めておく確定の知らせの数（エンジンが答えないあいだに増えた分は、古いものから捨てる）
 pub(crate) const NOTICES: usize = 16;
 
@@ -68,10 +83,17 @@ impl Shared {
         let id = self.next_notice.fetch_add(1, Ordering::SeqCst);
         {
             let mut st = self.state.lock().unwrap();
+            // Backspace を押し続けた分は1つにまとめる（溢れて、確定の知らせを押し出さないように）
+            use crate::engine_client::AppNotice::Erased;
+            if let (Erased { chars: new }, Some(Erased { chars: old })) = (&notice, st.notices.back_mut().and_then(|p| p.notice.as_mut())) {
+                *old = old.zip(*new).map(|(a, b)| a + b);
+                return;
+            }
             if st.notices.len() >= NOTICES {
                 st.notices.pop_front();
             }
             st.notices.push_back(Pending {
+                erased: false,
                 req_id: id,
                 context: String::new(),
                 reading: String::new(),

@@ -76,7 +76,7 @@ impl MixedModel {
                 if a > 0 && HEAD_ONLY.contains(&word) || left && !fin && after.is_empty() {
                     continue;
                 }
-                if after.is_empty() || follows(word, after, fin) && !longer_japanese(lexicon, rest, word) {
+                if after.is_empty() || follows(word, after, fin || left) && !longer_japanese(lexicon, rest, word) {
                     return Some(ClearWord { start: a, end: a + word.len(), katakana });
                 }
             }
@@ -105,8 +105,8 @@ impl MixedModel {
     }
 }
 
-/// `after` が助詞で始まるか、打っている途中の助詞の頭の子音か
-fn follows(word: &str, after: &str, fin: bool) -> bool {
+/// `after` が助詞で始まるか、打っている途中の助詞の頭の子音か（読み残る英単語は `whole` で呼び、子音だけでは英字にしない。hitsuyou 必要・hairyo 配慮 の途中）
+fn follows(word: &str, after: &str, whole: bool) -> bool {
     // hit + to は ひっと（ヒット）。n で終わる語のあとの母音・y は、な行の続き
     // 句読点・数字（note, ・note2）。長音（のてー）は日本語
     if !after.starts_with(|c: char| c.is_ascii_alphabetic() || c == '-') {
@@ -115,7 +115,7 @@ fn follows(word: &str, after: &str, fin: bool) -> bool {
     if after.as_bytes()[0] == *word.as_bytes().last().unwrap() && !word.ends_with('n') {
         return false;
     }
-    if !fin && AFTER.iter().any(|p| p.len() > after.len() && p.starts_with(after)) {
+    if !whole && AFTER.iter().any(|p| p.len() > after.len() && p.starts_with(after)) {
         return true;
     }
     AFTER.iter().any(|p| after.starts_with(p))
@@ -189,6 +189,10 @@ mod tests {
                 }
             }
             assert_eq!(shown("gamen", true), "がめん", "{before:?}");
+            // 打っている途中の 必要・配慮 が、一瞬でも英単語に見えない
+            for typed in ["hits", "hitsu", "hairy", "hairyo", "tabet"] {
+                assert!(!["hit", "hair", "tab"].iter().any(|w| shown(typed, false).contains(w)), "{before:?} {typed}: {}", shown(typed, false));
+            }
             // 読み残る英単語は、打ち終えてから
             assert_eq!(shown("tab", true), "tab", "{before:?}");
             assert_eq!(shown("hit", true), "hit", "{before:?}");

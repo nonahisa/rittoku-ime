@@ -125,7 +125,7 @@ pub fn answer(message: &Value) -> Value {
     } else if typed.chars().any(|c| c.is_ascii_alphabetic()) {
         match setsuna_core::user_dict::normalize_reading(typed) {
             Some(r) => r,
-            None => return json!({"type": "kanji", "rows": [], "status": "読みとして読めません。"}),
+            None => return json!({"type": "kanji", "rows": [], "status": "読みとして認識できません。"}),
         }
     } else {
         to_hira(typed)

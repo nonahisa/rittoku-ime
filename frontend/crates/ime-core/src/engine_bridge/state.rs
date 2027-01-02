@@ -279,6 +279,18 @@ pub(super) struct ContextState {
     pub(super) committed: Option<(u64, String)>,
     /// rittoku: いまアプリへ通している Backspace のあとの `committed`（`forget_context` で移す）
     pub(super) committed_after: Option<(u64, String)>,
+    /// rittoku: 知らせた確定のうち、消したことをまだ知らせていない字の数（エンジンが覚える 80 字まで。0 なら知らせない）
+    pub(super) erasable: usize,
+    /// rittoku: いまアプリへ通している Backspace は `Retract` で知らせた（`Erased` で重ねて知らせない）
+    pub(super) retracted: bool,
+    /// rittoku: Backspace で消していくあいだの、カーソルの前の字の見込み（消した字がかなかを見るためだけ。メモリーだけ）
+    pub(super) erase_tail: String,
+    /// rittoku: 消す前にアプリから読んだ、カーソルの前の字（`set_erase_text`。次の `note_erase` で使う）
+    pub(super) erase_read: Option<String>,
+    /// rittoku: 最後に Backspace を通した時。続けて押しているあいだは、アプリの字を読み直さない
+    pub(super) erase_at: Option<std::time::Instant>,
+    /// rittoku: 語の途中まで消した直後か（最後に消した字がかなか、分からない。D0304）。次の確定・カーソルの動き・改行で切れる
+    pub(super) after_erase: bool,
     /// rittoku: 知らせを、字が本文に入るまで控える（TSF だけ。`flush_notices`）
     pub(super) hold_notices: bool,
     pub(super) held: Vec<crate::engine_client::AppNotice>,

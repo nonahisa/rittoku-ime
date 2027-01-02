@@ -306,6 +306,7 @@ impl EngineBridge {
 
     /// 文節の組つき。つないだ字か読みが合わない組は付けない（誤った組を渡すより、付けないほうを取る）
     pub(crate) fn tell_commit_parts(&mut self, reading: &str, text: &str, parts: Vec<NoticeSegment>) {
+        self.end_erase();
         let follows = self.ctx.last_notice.take();
         self.ctx.committed = None;
         self.ctx.committed_after = None;
@@ -317,6 +318,7 @@ impl EngineBridge {
         let id = next_notice_id();
         self.ctx.last_notice = Some(id);
         self.ctx.committed = Some((id, text.to_string()));
+        self.ctx.erasable = (self.ctx.erasable + text.chars().count()).min(80);
         self.send_notice(AppNotice::Commit {
             text: text.to_string(),
             reading: reading.to_string(),
@@ -373,6 +375,8 @@ impl EngineBridge {
             return;
         }
         self.send_notice(AppNotice::Retract { id, left: left.clone() });
+        self.ctx.retracted = true;
+        self.ctx.erasable = self.ctx.erasable.saturating_sub(1);
         if !left.is_empty() {
             self.ctx.committed = Some((id, left.clone()));
             self.ctx.committed_after = Some((id, left));
@@ -382,6 +386,83 @@ impl EngineBridge {
     /// Backspace を IME が受けた（括弧の対を消した）ので、アプリへは行かない
     pub fn backspace_eaten(&mut self) {
         self.ctx.committed_after = None;
+        self.ctx.retracted = false;
+        // 括弧の対を消したときは、覚えている字とずれるので、次の Backspace で読み直す
+        self.ctx.erase_read = None;
+        self.ctx.erase_at = None;
+    }
+}
+
+impl EngineBridge {
+    /// アプリへ通したキーで、カーソルの前の字が替わった（`one`：Backspace で1字消えた。false：カーソルが動いた・まとめて消えた）。
+    /// 字を見せないアプリ（LINE など）で、消した字をエンジンが次の変換の文脈の代わりに使わないように知らせる
+    pub fn passed_edit(&mut self, one: bool) {
+        let told = std::mem::take(&mut self.ctx.retracted);
+        if !self.is_active() {
+            self.note_erase(one);
+        }
+        if self.is_active() || self.ctx.private_field || self.ctx.erasable == 0 || (one && told) {
+            return;
+        }
+        self.ctx.erasable = if one { self.ctx.erasable - 1 } else { 0 };
+        self.send_notice(AppNotice::Erased { chars: one.then_some(1) });
+        self.flush_notices(true);
+    }
+
+    /// 消した直後の打ち直しか（D0304）。最後に消した字が漢字やカタカナだと分かるときは、語を丸ごと替えているので、そう見ない
+    fn note_erase(&mut self, one: bool) {
+        if !one || self.ctx.private_field {
+            return self.end_erase();
+        }
+        // マウスで動いたことは知らせが来ないので、覚えている字（`raw_context`）は前の所の字かもしれない。読めた字を先に使う
+        if let Some(read) = self.ctx.erase_read.take() {
+            self.ctx.erase_tail = read;
+        } else if !self.ctx.raw_context.is_empty() {
+            self.ctx.erase_tail = self.ctx.raw_context.clone();
+        }
+        self.ctx.erase_at = Some(std::time::Instant::now());
+        let gone = self.ctx.erase_tail.pop();
+        self.set_after_erase(gone.is_none_or(|c| matches!(c, 'ぁ'..='ん' | 'ー')));
+    }
+
+    /// 消したあとの続きがここで切れた（確定した・カーソルが動いた・改行や字がアプリへ行った）
+    pub fn end_erase(&mut self) {
+        self.ctx.erase_tail.clear();
+        self.ctx.erase_read = None;
+        self.ctx.erase_at = None;
+        self.set_after_erase(false);
+    }
+
+    /// Backspace をアプリへ通す前に、カーソルの前の字を読んでほしいか（打っている字が無い・パスワード欄でない・押し始め）
+    pub fn wants_erase_text(&self) -> bool {
+        const HELD: std::time::Duration = std::time::Duration::from_millis(500);
+        !self.is_active() && !self.ctx.private_field && self.ctx.erase_at.is_none_or(|t| t.elapsed() > HELD)
+    }
+
+    /// 消す前の、カーソルの前の字（読めないアプリでは None）
+    pub fn set_erase_text(&mut self, text: Option<String>) {
+        self.ctx.erase_read = text;
+    }
+
+    /// 打ち始めに、消した所にまだいるかを見る。マウスで動いたことは知らせが来ないので、残っているはずの字とアプリの字を比べる。行の頭も切る
+    pub(super) fn check_erase_place(&mut self, text: Option<&str>) {
+        let (true, Some(text)) = (self.ctx.after_erase, text) else { return };
+        let end = |s: &str, n: usize| -> Vec<char> { s.chars().rev().filter(|&c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}' | '\u{FFFC}')).take(n).collect() };
+        let tail = end(&self.ctx.erase_tail, 8);
+        let here = end(text, tail.len());
+        if tail != here || text.ends_with(['\n', '\r', '\u{2028}', '\u{2029}']) {
+            self.end_erase();
+        }
+    }
+
+    fn set_after_erase(&mut self, on: bool) {
+        self.ctx.after_erase = on;
+        crate::child_daemon::set_erased(on);
+    }
+
+    /// 語の途中まで消した直後か
+    pub fn after_erase(&self) -> bool {
+        self.ctx.after_erase
     }
 }
 

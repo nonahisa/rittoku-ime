@@ -39,6 +39,8 @@ pub struct EngineResult {
     pub learn_key: Option<String>,
     /// Rittoku IME：エンジンが、いまの作品・アプリで `reading` に覚えている書き方（候補の窓の「学」の印）
     pub learned: Vec<String>,
+    /// Rittoku IME：前の文に合わない同音語の候補（感じ／漢字 など）。学習で1番目へ上げない（`Learnings::rerank`）
+    pub unfit: Vec<String>,
     /// Rittoku IME：打っている原稿が縦書きか（統合の小説エディターなどの知らせ。知らせが無い・古い・ほかのアプリなら None）
     pub vertical: Option<bool>,
     /// The engine's reading corrector's reading, when it changed `reading`:
@@ -202,6 +204,9 @@ pub enum AppNotice {
     },
     /// 確定した字を、すぐあとの Backspace で消した。`left` は残った字
     Retract { id: u64, left: String },
+    /// アプリへ通したキーで、カーソルの前の字が消えた数（`None`：カーソルが動いた・まとめて消えたなどで、もう分からない）。
+    /// 字を見せないアプリで、エンジンが文脈の代わりに覚えた字から引くためだけの物。連携アプリへは渡らない
+    Erased { chars: Option<usize> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -227,6 +232,8 @@ impl AppNotice {
                 serde_json::json!({ "commit": c })
             }
             AppNotice::Retract { id, left } => serde_json::json!({"retract": {"id": id, "left": left, "app": app, "private": false}}),
+            AppNotice::Erased { chars: Some(n) } => serde_json::json!({"erased": {"chars": n, "app": app}}),
+            AppNotice::Erased { chars: None } => serde_json::json!({"erased": {"all": true, "app": app}}),
         }
     }
 }

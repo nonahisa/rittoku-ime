@@ -634,6 +634,9 @@ impl EngineBridge {
         if let Some(dict) = self.user_dict() {
             list = dict.apply(reading, list, self.lexicon.as_deref());
         }
+        // rittoku: くっつく濁点（え゛→え゙）。学習の前に足す：選べば、ほかの候補と同じに覚える
+        let original = self.reconv.original.as_deref().filter(|_| rerank && self.reconv.reading == reading).map(|o| super::reconvert::marks_of(o).map_or(o, |(_, base, _)| base));
+        list = crate::dakuten::insert(reading, original, list);
         if rerank {
             list = self.rerank_learned(reading, list);
         }

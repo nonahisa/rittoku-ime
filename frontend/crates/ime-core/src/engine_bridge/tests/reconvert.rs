@@ -183,6 +183,50 @@ fn reconverting() -> (EngineBridge, MockClient) {
     (bridge, mock)
 }
 
+/// 「え゛」を選んで変換すると、くっつく濁点の形も候補に出る（D0311）。元の形は1番目に残り、やめれば元のまま
+#[test]
+fn a_loose_dakuten_reconverts_to_the_joined_one() {
+    for choose in [true, false] {
+        let (mut bridge, mock) = bridge_after_kasa();
+        let out = bridge.start_reconversion("え゛", None).unwrap();
+        let _ = bridge.guard_reconversion(out.actions);
+        mock.set_result("え゛", &["え゛", "エ゛"]);
+        let shown = bridge.apply_async_result();
+        let _ = bridge.guard_reconversion(shown);
+        let out = if choose {
+            bridge.handle_down();
+            bridge.handle_enter().actions
+        } else {
+            bridge.cancel()
+        };
+        let out = bridge.guard_reconversion(out);
+        assert_eq!(commits(&out), vec![if choose { "え\u{3099}" } else { "え゛" }]);
+    }
+}
+
+/// 選んだあとで打ち足したら、元の字とその濁点の形は足さない（選ぶと、打ち足した字が消える）
+#[test]
+fn a_reconversion_typed_further_does_not_offer_the_old_text() {
+    let (mut bridge, mock) = bridge_after_kasa();
+    let out = bridge.start_reconversion("彼のエ゛", Some("かれのえ゛")).unwrap();
+    let _ = bridge.guard_reconversion(out.actions);
+    mock.set_result("かれのえ゛", &["枯れの絵"]);
+    let list = |a: &[Action]| a.iter().find_map(|a| if let Action::ShowCandidates { list, .. } = a { Some(list.clone()) } else { None }).unwrap_or_default();
+    assert_eq!(list(&bridge.apply_async_result())[1..3], ["彼のエ\u{3099}", "彼のエ゛"]);
+    bridge.handle_backspace();
+    bridge.handle_char('k');
+    bridge.handle_char('a');
+    let out = bridge.handle_space();
+    let reading = bridge.composing.full_reading();
+    assert_ne!(reading, "かれのえ゛");
+    mock.set_result(&reading, &["枯れの絵か"]);
+    let mut shown = list(&bridge.apply_async_result());
+    if shown.is_empty() {
+        shown = list(&out.actions);
+    }
+    assert!(!shown.is_empty() && !shown.iter().any(|c| c.contains("彼のエ")), "{shown:?}");
+}
+
 /// どの出口でも元の字が戻り、確定の知らせは増えない
 #[test]
 fn every_way_out_without_a_choice_puts_the_text_back() {

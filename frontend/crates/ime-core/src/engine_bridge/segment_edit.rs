@@ -245,11 +245,14 @@ impl EngineBridge {
         let context = format!("{}{}", self.ctx.context, s.text_before(k));
         if let Some(client) = &self.client {
             let req_id = self.next_req_id();
+            // rittoku: 2つ目からの文節の前の字は、前の文節の字。消した直後の打ち直しではない（D0304）
+            crate::child_daemon::set_erased(self.ctx.after_erase && k == 0);
             if more == 0 {
                 client.dispatch(req_id, &context, &reading);
             } else {
                 client.dispatch_more(req_id, &context, &reading, more);
             }
+            crate::child_daemon::set_erased(self.ctx.after_erase);
             self.comp.seg_requests.push((req_id, k, more, false));
         }
     }
@@ -268,7 +271,9 @@ impl EngineBridge {
         let context = format!("{}{}", self.ctx.context, s.text_before(k));
         if let (Some(kana), Some(client)) = (kana, &self.client) {
             let req_id = self.next_req_id();
+            crate::child_daemon::set_erased(self.ctx.after_erase && k == 0);
             client.dispatch(req_id, &context, &kana);
+            crate::child_daemon::set_erased(self.ctx.after_erase);
             self.comp.seg_requests.push((req_id, k, 0, true));
         }
         if let Phase::Converting { seg: Some(s), .. } = &mut self.phase {
@@ -393,7 +398,7 @@ impl EngineBridge {
             } else {
                 chosen
             };
-            list.retain(|c| dates.contains(c) || crate::segments::fits(&reading, &chosen, c));
+            list.retain(|c| dates.contains(c) || crate::dakuten::spells(&reading, c) || crate::segments::fits(&reading, &chosen, c));
         }
         let mut again = false;
         let mut fresh = false;

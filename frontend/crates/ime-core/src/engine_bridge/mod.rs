@@ -315,6 +315,8 @@ impl EngineBridge {
             english_punctuation: frontend.english_punctuation,
             reconv: reconvert::Reconv::default(),
         };
+        // rittoku: 作り直したら、消した直後の印も初めから
+        crate::child_daemon::set_erased(false);
         if let Err(e) = crate::romaji_table::configure(&frontend.romaji_table) {
             crate::diagnostics::log(format!("romaji table: {e}"));
         }
@@ -790,6 +792,7 @@ impl EngineBridge {
         self.composing.reset();
         self.clear_composition();
         self.forget_context();
+        self.end_erase();
         // rittoku: アプリが終わらせた・捨てた再変換は、見えていた字がアプリに残る
         self.reconv.original = None;
         self.reconv.marks = None;
@@ -892,6 +895,7 @@ impl EngineBridge {
             return;
         }
         self.set_brackets(text);
+        self.check_erase_place(text);
         let Some(text) = text else {
             self.ctx.at_word_start = None;
             // rittoku: アプリが字を見せないときは、自分の確定した字で見る（キーがアプリへ行っていれば空）
@@ -926,6 +930,7 @@ impl EngineBridge {
         if private {
             self.ctx.run.clear();
             self.forget_context();
+            self.end_erase();
         }
     }
 

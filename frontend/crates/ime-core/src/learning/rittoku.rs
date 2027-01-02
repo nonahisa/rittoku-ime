@@ -34,6 +34,8 @@ pub struct Learnings {
     place: Option<(String, Learning)>,
     /// エンジンが答えで知らせた、覚えている書き方（鍵, 読み, 書き方）。新しい順に少しだけ持つ（文節ごとに読みが違う）
     engine: std::collections::VecDeque<(String, String, Vec<String>)>,
+    /// 前の文に合わない同音語（読み, 候補の字）。新しい順
+    unfit: std::collections::VecDeque<(String, Vec<String>)>,
 }
 const ENGINE_KEPT: usize = 32;
 
@@ -177,7 +179,7 @@ pub fn keyed_path(common: &Path, key: &str) -> Option<PathBuf> {
 
 impl From<Learning> for Learnings {
     fn from(common: Learning) -> Self {
-        Self { common, place: None, engine: Default::default() }
+        Self { common, place: None, engine: Default::default(), unfit: Default::default() }
     }
 }
 
@@ -199,10 +201,17 @@ impl Learnings {
         self.place.as_ref().map(|(k, _)| k.as_str())
     }
     pub fn rerank(&mut self, reading: &str, candidates: Vec<String>) -> Vec<String> {
+        let was = self.unfit.iter().any(|(r, _)| r == reading).then(|| candidates.clone());
         let list = self.common.rerank(reading, candidates);
-        match self.place.as_mut() {
+        let list = match self.place.as_mut() {
             Some((_, l)) => l.rerank(reading, list),
             None => list,
+        };
+        // 前の文に合わない同音語が1番目へ来たら、元の並びのまま（覚えた「漢字」が「接続する感じ」の上へ出ないように。その候補だけを外して
+        // 並べ直すと、「感じ」を選ばなかった覚えが残り、かなの「かんじ」などが先に出る）
+        match was {
+            Some(w) if list.first() != w.first() && self.unfit.iter().any(|(r, t)| r == reading && t.contains(&list[0])) => w,
+            _ => list,
         }
     }
     /// 書くのは鍵のものだけ。Store 版のアプリの中で鍵のファイルがまだ無いとき（そこでは作れない。`crate::shared_file`）は共通へ
@@ -242,6 +251,14 @@ impl Learnings {
             tell_engine(&self.common.path, if key.is_empty() { "共通" } else { &key }, reading, surface, None, None)?;
         }
         Ok(a || b || c)
+    }
+    /// エンジンが答えで知らせた、前の文に合わない同音語（D0301）。同じ読みは、新しい答えの分に替える（前の文が替われば替わる）
+    pub fn set_engine_unfit(&mut self, reading: &str, texts: Vec<String>) {
+        self.unfit.retain(|(r, _)| r != reading);
+        if !texts.is_empty() {
+            self.unfit.push_front((reading.to_string(), texts));
+            self.unfit.truncate(ENGINE_KEPT);
+        }
     }
     /// エンジンが答えで知らせた、この読みに覚えている書き方（`set_key` のあとに呼ぶ）
     pub fn set_engine_learned(&mut self, reading: &str, texts: Vec<String>) {

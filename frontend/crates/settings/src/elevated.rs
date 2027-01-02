@@ -15,7 +15,7 @@ pub fn refuse(elevated: bool, action: &str) -> Option<Refusal> {
     if !elevated {
         return None;
     }
-    let save = "管理者として実行中は保存できません。設定のアプリを閉じて、ふつうに開き直してください。";
+    let save = "管理者として実行中は保存できません。設定アプリを閉じて、通常の権限で開き直してください。";
     Some(match action {
         "works_save" => Refusal::Show("works_load", save),
         "saki_save" => Refusal::Show("saki_load", save),
@@ -24,12 +24,12 @@ pub fn refuse(elevated: bool, action: &str) -> Option<Refusal> {
         _ if action.starts_with("text_") => Refusal::Reply(json!({"type": "text", "available": false})),
         _ if action.starts_with("update_") => Refusal::Show(
             "update_state",
-            "管理者として実行中は、更新の確かめも導入もできません。設定のアプリを閉じて、ふつうに開き直してください。",
+            "管理者として実行中は、更新の確認とインストールはできません。設定アプリを閉じて、通常の権限で開き直してください。",
         ),
         "report_save" => Refusal::Reply(json!({"type": "report_saved", "ok": false, "status": save})),
         "sign_in" | "sign_out" | "set_api_key" | "ack_plan_notice" => Refusal::Show(
             "rewriter_state",
-            "管理者として実行中は、サインインと API キーの保存ができません。設定のアプリを閉じて、ふつうに開き直してください。",
+            "管理者として実行中は、サインインと API キーの保存ができません。設定アプリを閉じて、通常の権限で開き直してください。",
         ),
         _ => return None,
     })

@@ -27,7 +27,7 @@ New-Item -ItemType Directory -Force $models | Out-Null
 $gotList = Join-Path $models "取った物.txt"
 $got = @(if (Test-Path -LiteralPath $gotList) { Get-Content -LiteralPath $gotList -Encoding UTF8 | Where-Object { $_.Trim() } })
 $total = ($items | Measure-Object bytes -Sum).Sum
-Say ("モデルと辞書を確かめます（{0} 個、合わせて {1:N0} MB）" -f $items.Count, ($total / 1MB))
+Say ("変換モデルと辞書を確認しています（{0} 個、合計 {1:N0} MB）" -f $items.Count, ($total / 1MB))
 $n = 0
 foreach ($i in $items) {
   $n++
@@ -36,7 +36,7 @@ foreach ($i in $items) {
   if ((Test-Path -LiteralPath $dst) -and (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash -ieq $i.sha256) {
     # 一覧と同じもの（取り直せるもの）なので、外すときに消してよいものとして書く
     if ($got -notcontains $rel) { $got += $rel }
-    Say "  $n. $($i.name)：もうあります"; continue
+    Say "  $n. $($i.name)：ダウンロード済みです"; continue
   }
   New-Item -ItemType Directory -Force (Split-Path -Parent $dst) | Out-Null
   $old = if ($CopyFrom) { Join-Path $CopyFrom $rel } else { "" }
@@ -47,24 +47,24 @@ foreach ($i in $items) {
       if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force }
       Rename-Item -LiteralPath $tmp -NewName (Split-Path -Leaf $dst)
       if ($got -notcontains $rel) { $got += $rel }
-      Say "  $n. $($i.name)：前の置き場から写しました"; continue
+      Say "  $n. $($i.name)：以前の保存先からコピーしました"; continue
     }
     Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
   }
   $url = if ($BaseUrl) { $BaseUrl.TrimEnd('/') + '/' + $i.name } else { $i.url }
   $tmp = "$dst.取っている途中"
-  Say ("  $n. $($i.name)：取ります（{0:N1} MB）" -f ($i.bytes / 1MB))
+  Say ("  $n. $($i.name)：ダウンロードしています（{0:N1} MB）" -f ($i.bytes / 1MB))
   try { Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing -UserAgent "rittoku-ime-setup" }
-  catch { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; Say "  取れませんでした：$($i.name)。つながりを確かめてから、もう一度インストーラーを動かしてください"; exit 1 }
+  catch { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; Say "  ダウンロードできませんでした：$($i.name)。インターネット接続を確認してから、インストーラーをもう一度開いてください"; exit 1 }
   $h = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash
   if ($h -ine $i.sha256 -or (Get-Item -LiteralPath $tmp).Length -ne $i.bytes) {
     Remove-Item -LiteralPath $tmp -Force
-    Say "  SHA-256 が一覧と合いません：$($i.name)（置きませんでした）。少し時間をおいて、もう一度インストーラーを動かしてください"; exit 1
+    Say "  ダウンロードしたファイルの内容が正しくないため、保存しませんでした（SHA-256 の不一致）：$($i.name)。しばらく待ってから、インストーラーをもう一度開いてください"; exit 1
   }
   if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force }
   Rename-Item -LiteralPath $tmp -NewName (Split-Path -Leaf $dst)
   if ($got -notcontains $rel) { $got += $rel }
 }
 Set-Content -LiteralPath $gotList -Value $got -Encoding UTF8
-Say "モデルと辞書はそろっています"
+Say "変換モデルと辞書の準備が完了しました"
 exit 0

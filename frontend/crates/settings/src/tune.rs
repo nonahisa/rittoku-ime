@@ -17,20 +17,20 @@ pub fn describe(c: &Value) -> String {
     let at = if work.is_empty() { String::new() } else { format!("［{work}］") };
     match c["op"].as_str().unwrap_or("") {
         "word_add" => format!("{at}登録する：{}", w(s("text"), s("reading"))),
-        "word_remove" => format!("{at}登録を外す：{}", w(s("text"), s("reading"))),
-        "word_fix" => format!("{at}直す：{} → {}", w(s("text"), s("reading")), w(s("to_text"), s("to_reading"))),
+        "word_remove" => format!("{at}登録を解除する：{}", w(s("text"), s("reading"))),
+        "word_fix" => format!("{at}変更する：{} → {}", w(s("text"), s("reading")), w(s("to_text"), s("to_reading"))),
         "hide" => format!("表示しない：{}", w(s("text"), s("reading"))),
         "unhide" => format!("表示に戻す：{}", w(s("text"), s("reading"))),
         "raise" | "lower" | "unprioritize" => {
             let at = if work.is_empty() { "［共通］".to_string() } else { at };
             let how = match c["op"].as_str() {
-                Some("raise") => "候補で上げる",
-                Some("lower") => "候補で下げる",
-                _ => "上げ下げをやめる",
+                Some("raise") => "候補の順位を上げる",
+                Some("lower") => "候補の順位を下げる",
+                _ => "候補の順位の変更を解除する",
             };
             format!("{at}{how}：{}", w(s("text"), s("reading")))
         }
-        op => format!("（知らない操作 {op}）"),
+        op => format!("（不明な操作 {op}）"),
     }
 }
 
@@ -71,7 +71,7 @@ fn state(exe: &Path, status: Option<String>) -> Value {
 /// 測った答えを、作者に読める1行に
 pub fn measured_line(v: &Value) -> String {
     if let Some(e) = v["error"].as_str() {
-        return format!("測れませんでした：{e}");
+        return format!("測定できませんでした：{e}");
     }
     let n = v["segments"].as_u64().unwrap_or(0);
     let pct = |k: &str| v[k].as_f64().map(|x| format!("{:.1}%", x * 100.0)).unwrap_or_else(|| "—".into());
@@ -80,7 +80,7 @@ pub fn measured_line(v: &Value) -> String {
         (Some(b), Some(a)) if a > b => "（上がる）",
         _ => "（変わらない）",
     };
-    format!("1位の当たり {} → {}{mark}（本文の {n} 区切り）", pct("before_rate"), pct("after_rate"))
+    format!("第1候補の正解率 {} → {}{mark}（本文の {n} か所）", pct("before_rate"), pct("after_rate"))
 }
 
 pub fn handle(dirs: &[PathBuf], action: &str, message: &Value, proxy: &tao::event_loop::EventLoopProxy<crate::UserEvent>) -> Option<Value> {
@@ -107,12 +107,12 @@ pub fn handle(dirs: &[PathBuf], action: &str, message: &Value, proxy: &tao::even
         match run_json(&exe, &args, None) {
             Ok(v) if v.get("error").is_some() => {
                 failed.set(true);
-                format!("できませんでした：{}", v["error"].as_str().unwrap_or(""))
+                format!("実行できませんでした：{}", v["error"].as_str().unwrap_or(""))
             }
             // 取り消しは、あとで同じ所が変わっていると1件も戻らないことがある
             Ok(v) if args[0] == "dict-restore" && v["changed"] == 0 => {
                 failed.set(true);
-                "取り消せるものがありませんでした（あとで変わったか、もう戻っています）。".to_string()
+                "取り消せる変更がありませんでした（後から変更されたか、すでに元に戻っています）。".to_string()
             }
             Ok(_) => ok.to_string(),
             Err(e) => {
@@ -126,12 +126,12 @@ pub fn handle(dirs: &[PathBuf], action: &str, message: &Value, proxy: &tao::even
             let on = message["enabled"].as_bool().unwrap_or(false);
             Some(run(
                 vec!["dict-config".into(), if on { "on" } else { "off" }.into()],
-                if on { "辞書チューニングを入れました。つないだ AI が辞書を読めるようになります。" } else { "辞書チューニングを切りました。" },
+                if on { "辞書チューニングを有効にしました。接続した AI が辞書を読み取れるようになります。" } else { "辞書チューニングを無効にしました。" },
             ))
         }
-        "tune_apply" => Some(run(vec!["dict-apply".into(), arg("id")], "認めた案を当てました（当てる前の状態をバックアップしました）。次に打つときから効きます。")),
-        "tune_reject" => Some(run(vec!["dict-reject".into(), arg("id")], "案を断りました。")),
-        "tune_restore" => Some(run(vec!["dict-restore".into(), arg("name")], "案を取り消しました（その案が変えた分だけ。あとで足した語は残ります）。")),
+        "tune_apply" => Some(run(vec!["dict-apply".into(), arg("id")], "案を適用しました（適用前の状態をバックアップしました）。次の入力から反映されます。")),
+        "tune_reject" => Some(run(vec!["dict-reject".into(), arg("id")], "案を却下しました。")),
+        "tune_restore" => Some(run(vec!["dict-restore".into(), arg("name")], "案の適用を取り消しました（対象はその案による変更に限ります。後から追加した語は残ります）。")),
         _ => None,
     };
     // 案の一覧を読めないのを「案なし」に見せない
@@ -139,7 +139,7 @@ pub fn handle(dirs: &[PathBuf], action: &str, message: &Value, proxy: &tao::even
     let status = match (status, unread) {
         (None, Some(e)) => {
             failed.set(true);
-            Some(format!("案の一覧を読めませんでした：{e}"))
+            Some(format!("案の一覧を読み込めませんでした：{e}"))
         }
         (s, _) => s,
     };
@@ -155,18 +155,18 @@ mod tests {
     #[test]
     fn each_change_reads_as_one_line_for_the_author() {
         assert_eq!(describe(&json!({"op": "word_add", "work": "作品", "text": "叡智", "reading": "えいち"})), "［作品］登録する：叡智（えいち）");
-        assert_eq!(describe(&json!({"op": "word_fix", "work": "作品", "text": "名前 空白", "reading": "なまえ", "to_text": "名前", "to_reading": "なまえ"})), "［作品］直す：名前 空白（なまえ） → 名前（なまえ）");
+        assert_eq!(describe(&json!({"op": "word_fix", "work": "作品", "text": "名前 空白", "reading": "なまえ", "to_text": "名前", "to_reading": "なまえ"})), "［作品］変更する：名前 空白（なまえ） → 名前（なまえ）");
         assert_eq!(describe(&json!({"op": "hide", "text": "愛宇", "reading": "あいう"})), "表示しない：愛宇（あいう）");
-        assert_eq!(describe(&json!({"op": "raise", "work": "作品", "text": "叡智", "reading": "えいち"})), "［作品］候補で上げる：叡智（えいち）");
-        assert_eq!(describe(&json!({"op": "lower", "work": "", "text": "記者", "reading": "きしゃ"})), "［共通］候補で下げる：記者（きしゃ）");
-        assert_eq!(describe(&json!({"op": "nuke"})), "（知らない操作 nuke）");
+        assert_eq!(describe(&json!({"op": "raise", "work": "作品", "text": "叡智", "reading": "えいち"})), "［作品］候補の順位を上げる：叡智（えいち）");
+        assert_eq!(describe(&json!({"op": "lower", "work": "", "text": "記者", "reading": "きしゃ"})), "［共通］候補の順位を下げる：記者（きしゃ）");
+        assert_eq!(describe(&json!({"op": "nuke"})), "（不明な操作 nuke）");
     }
 
     #[test]
     fn a_measurement_reads_as_one_line_and_marks_a_drop() {
-        assert_eq!(measured_line(&json!({"segments": 33, "before": 12, "after": 19, "before_rate": 0.3636, "after_rate": 0.5757})), "1位の当たり 36.4% → 57.6%（上がる）（本文の 33 区切り）");
-        assert_eq!(measured_line(&json!({"segments": 10, "before": 5, "after": 4, "before_rate": 0.5, "after_rate": 0.4})), "1位の当たり 50.0% → 40.0%（下がる）（本文の 10 区切り）");
-        assert_eq!(measured_line(&json!({"error": "案が無い"})), "測れませんでした：案が無い");
+        assert_eq!(measured_line(&json!({"segments": 33, "before": 12, "after": 19, "before_rate": 0.3636, "after_rate": 0.5757})), "第1候補の正解率 36.4% → 57.6%（上がる）（本文の 33 か所）");
+        assert_eq!(measured_line(&json!({"segments": 10, "before": 5, "after": 4, "before_rate": 0.5, "after_rate": 0.4})), "第1候補の正解率 50.0% → 40.0%（下がる）（本文の 10 か所）");
+        assert_eq!(measured_line(&json!({"error": "案が無い"})), "測定できませんでした：案が無い");
     }
 
     #[test]
@@ -210,13 +210,13 @@ mod tests {
         std::fs::create_dir_all(props.parent().unwrap()).unwrap();
         std::fs::write(&props, r#"[{"id":"p1","status":"待ち","reason":"ゆれ","changes":[{"op":"word_remove","work":"仮","text":"英知","reading":"えいち"}]}]"#).unwrap();
         let r = handle(&dirs, "tune_load", &json!({}));
-        assert_eq!(r["proposals"][0]["lines"][0], "［仮］登録を外す：英知（えいち）");
+        assert_eq!(r["proposals"][0]["lines"][0], "［仮］登録を解除する：英知（えいち）");
         let r = handle(&dirs, "tune_apply", &json!({"id": "p1"}));
-        assert!(r["status"].as_str().unwrap().starts_with("認めた案を当てました"), "{r}");
+        assert!(r["status"].as_str().unwrap().starts_with("案を適用しました"), "{r}");
         assert_eq!(std::fs::read_to_string(tmp.join("単語").join("仮.json")).unwrap().trim(), "{}");
         let name = r["proposals"][0]["backup"].as_str().unwrap().to_string();
         let r = handle(&dirs, "tune_restore", &json!({"name": name}));
-        assert!(r["status"].as_str().unwrap().starts_with("案を取り消しました"), "{r}");
+        assert!(r["status"].as_str().unwrap().starts_with("案の適用を取り消しました"), "{r}");
         assert!(std::fs::read_to_string(tmp.join("単語").join("仮.json")).unwrap().contains("英知"));
         let _ = std::fs::remove_dir_all(&tmp);
     }

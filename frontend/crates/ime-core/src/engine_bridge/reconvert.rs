@@ -26,6 +26,8 @@ const RECONVERT_ANALYSIS_WAIT: Duration = super::state::ANALYSIS_WAIT;
 pub(crate) struct Reconv {
     /// 再変換している元の字（再変換していなければ None）
     pub(crate) original: Option<String>,
+    /// 再変換を始めたときの読み（打ち足した・消したあとの一覧には、元の字を足さないため）
+    pub(crate) reading: String,
     /// このブリッジで確定した（字, 読み）。新しいものが後ろ
     pub(crate) pairs: std::collections::VecDeque<(String, String)>,
     /// 読みが推せず字のままで再変換している（その確定は予測・学習・確定の知らせに書かない：読みが漢字のため）
@@ -150,7 +152,10 @@ impl EngineBridge {
         self.reconv.as_is = from == ReadingFrom::AsIs;
         self.ctx.passing = false;
         self.composing.reset();
+        // 選んだ字の変換で、消した直後の打ち直しではない（D0304）
+        self.end_erase();
         self.composing.insert_reading(&reading);
+        self.reconv.reading = self.composing.full_reading();
         let candidates = self.dispatch_live();
         self.phase = Phase::Composing { candidates };
         self.reconv.original = Some(original.to_string());

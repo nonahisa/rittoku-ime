@@ -252,6 +252,15 @@ mod run {
         pump(Duration::from_millis(1500));
 
         let loaded = |p: &Path| GetModuleHandleW(&HSTRING::from(p.as_os_str())).is_ok();
+        // rittoku: 混んだ PC では、Windows の読み込みが 1.5 秒より後になることがある。待たずに直に起こすと、あとから来た Windows の分と
+        // 二重になって断られる（EVENT_E_ALL_SUBSCRIBERS_FAILED）。読み込みを見たら、起き終わるまで少し待つ
+        let end = Instant::now() + Duration::from_millis(2500);
+        while !loaded(shim) && Instant::now() < end {
+            pump(Duration::from_millis(100));
+            if loaded(shim) {
+                pump(Duration::from_millis(1000));
+            }
+        }
         // rittoku: Windows がこのスレッドで入力方式の DLL を読み込まなかった。本体の良し悪しではないので、直に起こして確かめる
         if !loaded(shim) {
             println!("TSF did not load the text service here; activating the shim directly");

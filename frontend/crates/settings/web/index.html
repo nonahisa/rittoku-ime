@@ -90,7 +90,7 @@ h2 { font-size: 15px; font-weight: 600; margin: 28px 0 8px; }
 main { padding: 28px 32px 96px; max-width: 880px; width: 100%; }
 #page_title { margin-bottom: 18px; }
 .page:not(.shown) { display: none; }
-.page > .card:first-child, .page > .group:first-child > h2 { margin-top: 0; }
+.page > .card:first-child, .page > .group:first-child > h2:first-child, #works_head[hidden] ~ #saki_head { margin-top: 0; }
 .meta.foot { display: none; margin-top: 28px; }
 .banner {
   margin-top: 16px; padding: 12px 16px; border-radius: 6px;
@@ -184,6 +184,15 @@ input[type=range] { width: 180px; accent-color: var(--accent); }
 .rep.app { flex-wrap: wrap; }
 .app-field { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--ink-2); }
 .rep input[type=text] { flex: 1; min-width: 0; }
+/* rittoku: 漢字の検索は、欄が多くて題が縦に折れるので、題を上の段に置く */
+.kanji-row { flex-wrap: wrap; }
+.kanji-row .text { flex: 1 1 100%; }
+/* rittoku: 作品の決まりは、欄の字が切れないよう2段に並べる（1段目：アプリと名前の語、2段目：使う作品と［削除］） */
+.works-default { padding: 14px 18px 0; }
+#works_rows .rep { flex-wrap: wrap; }
+#works_rows .rep input[type=text] { flex: 1 1 150px; }
+#works_rows .rep input[type=text] + input[type=text] { flex: 2 1 300px; }
+#works_rows .rep select { flex: 1 1 260px; min-width: 0; }
 .rep .arrow { color: var(--ink-3); }
 .reps .empty { color: var(--ink-3); padding: 8px 0; }
 .rep.text-learn { padding: 6px 18px; }
@@ -295,6 +304,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   .row .control { flex-wrap: wrap; max-width: 100%; }
   .row .control input[type=text] { flex: 1 1 140px; min-width: 0; }
   .reps { padding: 6px 14px 12px; }
+  .works-default { padding: 14px 14px 0; }
   .rep { flex-wrap: wrap; }
   .rep input[type=text] { flex: 1 1 40%; }
   .segmented button { padding: 4px 10px; }
@@ -492,7 +502,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   <!-- rittoku：変換中の字の線の形（IME-F-19） -->
   <div class="row" data-windows>
     <div class="text">
-      <div class="title">変換中の文字の線</div>
+      <div class="title">変換中の文字の下線</div>
       <div class="desc">「標準」は、入力中が点線、選択中の変換が太い実線です。「なし」では、選択中の文節の目印も消えます。</div>
     </div>
     <div class="control"><div class="segmented" id="preedit_line"></div></div>
@@ -501,7 +511,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   <div class="row">
     <div class="text">
       <div class="title">記号で文節を区切る</div>
-      <div class="desc">（ や【 の前、！ や ？ の後、～ や ％ の前後で文節を区切ります。← / → で文節を移るときの区切りが変わります。変換される字は変わりません。</div>
+      <div class="desc">（ や【 の前、！ や ？ の後、～ や ％ の前後で文節を区切ります。← / → で文節を移るときの区切りが変わります。変換結果は変わりません。</div>
     </div>
     <div class="control" data-switch="frontend.symbol_segments"></div>
   </div>
@@ -567,7 +577,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   <div class="row">
     <div class="text">
       <div class="title">関西弁の変換候補</div>
-      <div class="desc">「おおきに」「あかん」「〜へん」「〜やねん」などの言い回しを候補に足します。1番目の候補は変わりません。</div>
+      <div class="desc">「おおきに」「あかん」「〜へん」「〜やねん」などの言い回しを候補に追加します。1番目の候補は変わりません。</div>
     </div>
     <div class="control" data-switch="frontend.kansai_candidates"></div>
   </div>
@@ -672,7 +682,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
 <h2 id="works_head" hidden>作品の辞書</h2>
 <div class="card" id="works_card" hidden>
   <div class="rep works-default">
-    <span class="works-app">決めていないアプリ</span>
+    <span class="works-app">設定のないアプリ</span>
     <select id="works_default"></select>
   </div>
   <div class="reps" id="works_rows"></div>
@@ -688,7 +698,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
 <h2 id="saki_head" hidden>先読み（非推奨）</h2>
 <div class="card" id="saki_card" hidden>
   <div class="row">
-    <div class="text"><div class="title">手元の AI に続きの文を頼む</div><div class="desc">非推奨の機能です。はじめは切れています。入れると、文字を打つあいだ、手元の AI がメモリーを使い続けます。</div></div>
+    <div class="text"><div class="title">手元の AI による続きの提案</div><div class="desc">非推奨の機能です。初期設定はオフです。オンにすると、入力中は手元の AI がメモリーを使い続けます。</div></div>
     <div class="control" id="saki_switch"></div>
   </div>
   <div class="row">
@@ -696,7 +706,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
     <div class="control"><input type="text" id="saki_model" placeholder="gemma4:e4b"></div>
   </div>
   <div class="row">
-    <div class="text"><div class="title">出し方</div></div>
+    <div class="text"><div class="title">表示形式</div></div>
     <div class="control"><select id="saki_mode"><option value="words">次の語（確率の高い順）</option><option value="lines">続きの文</option></select></div>
   </div>
   <div class="row" id="saki_words_row">
@@ -704,15 +714,15 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
     <div class="control"><select id="saki_words"><option value="3">3</option><option value="4">4</option><option value="5">5</option></select></div>
   </div>
   <div class="row" id="saki_lines_row">
-    <div class="text"><div class="title">本数</div></div>
+    <div class="text"><div class="title">表示する件数</div></div>
     <div class="control"><select id="saki_lines"><option value="2">2</option><option value="3">3</option></select></div>
   </div>
   <div class="row">
-    <div class="text"><div class="title">入力中の小窓表示</div><div class="desc">候補の窓が無いとき（ライブ変換で打っている間）も、先読みの行だけの小さな窓を変換中の字の下に出します。</div></div>
+    <div class="text"><div class="title">入力中の小ウィンドウ表示</div><div class="desc">候補ウィンドウが表示されていないとき（ライブ変換での入力中）も、先読みだけの小さなウィンドウを変換中の文字の下に表示します。</div></div>
     <div class="control" id="saki_typing_switch"></div>
   </div>
   <div class="row">
-    <div class="text"><div class="title">手が止まってから頼むまで（秒）</div></div>
+    <div class="text"><div class="title">入力停止から提案までの時間（秒）</div></div>
     <div class="control"><input type="number" id="saki_wait" min="0.3" max="5" step="0.1"></div>
   </div>
   <div class="row">
@@ -750,10 +760,12 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   <div class="row">
     <div class="text">
       <div class="desc">Google 日本語入力 / Mozc、Microsoft IME、ATOK、Gboard からエクスポートした辞書ファイルをインポートできます。</div>
+      <div class="desc" data-desktop>エクスポートしたファイルには、短縮よみ（メールアドレスや住所など）も含まれます。</div>
     </div>
     <div class="control">
       <input type="file" id="dict_file" accept=".txt,.tsv,.csv" hidden>
       <button id="dict_import">インポート…</button>
+      <button id="dict_export" data-desktop>エクスポート…</button>
       <button id="dict_save" class="primary">辞書保存</button>
     </div>
   </div>
@@ -777,7 +789,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
 <div class="card">
   <div class="row">
     <div class="text">
-      <div class="title">読みで辞書を引く</div>
+      <div class="title">読みで辞書を検索</div>
       <div class="desc">読み辞書・ユーザー辞書・外部辞書に登録されている語を、読みを指定して表示します（読み取り専用）。コストは読み辞書に格納された単語コスト（小さいほど使われやすい）で、前後の語との接続や学習を含めた実際の候補順位とは一致しません。列の見出しをクリックすると並べ替えます。</div>
     </div>
     <div class="control">
@@ -795,11 +807,11 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
 </div>
 <!-- rittoku: 字を探す -->
 <div class="group">
-<h2>字を探す</h2>
+<h2>漢字の検索</h2>
 <div class="card">
-  <div class="row">
+  <div class="row kanji-row">
     <div class="text">
-      <div class="title">音か訓と、習う学年で常用漢字を探す</div>
+      <div class="title">音訓と学年で常用漢字を検索</div>
     </div>
     <div class="control">
       <input type="text" id="kanji_yomi" placeholder="せい">
@@ -822,7 +834,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
         <option value="6">6年</option>
         <option value="7" selected>中学以降</option>
       </select>
-      <button id="kanji_go">探す</button>
+      <button id="kanji_go">検索</button>
     </div>
   </div>
   <div class="reps" id="kanji_rows"></div>
@@ -833,7 +845,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
 <h2 id="tune_head" hidden>辞書チューニング</h2>
 <div class="card" id="tune_card" hidden>
   <div class="row">
-    <div class="text"><div class="title">外の AI に辞書を整理させる（MCP）</div><div class="desc">入れると、つないだ AI（クラウドならその会社）に、登録した語・表示しない候補・学習・作品辞書が渡ります。学習には直前の語（本文のかけら）と、チャットやブラウザなど作品の外で打った語も入っています。鍵や URL・パスワードのような字は渡しません。</div></div>
+    <div class="text"><div class="title">外部 AI による辞書の整理（MCP）</div><div class="desc">オンにすると、接続した AI（クラウドの場合はその提供会社）に、登録した語・非表示の候補・学習・作品辞書が送信されます。学習には直前の語（本文の一部）と、チャットやブラウザなど作品以外で入力した語も含まれます。鍵・URL・パスワードのような文字列は送信されません。</div></div>
     <div class="control" id="tune_switch"></div>
   </div>
   <div class="row" id="tune_register_row" hidden>
@@ -922,7 +934,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
 <h2 id="recent_head" hidden>最近の学習</h2>
 <div class="card" id="recent_card" hidden>
   <div class="recent-find">
-    <input type="text" id="recent_find" placeholder="入力か変換で探す" aria-label="最近の学習を探す">
+    <input type="text" id="recent_find" placeholder="入力または変換で検索" aria-label="最近の学習を検索">
     <select id="recent_where" aria-label="アプリで絞る"></select>
   </div>
   <table class="recent" id="recent_table">
@@ -1071,7 +1083,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
     </div>
   </div>
   <div class="row">
-    <div class="text"><div class="title">新しいバージョンを確かめる（1日に1回まで）</div></div>
+    <div class="text"><div class="title">新しいバージョンを自動で確認する（1日1回まで）</div></div>
     <div class="control" id="update_switch"></div>
   </div>
 </div>
@@ -1130,14 +1142,14 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   </div>
   <div class="row">
     <div class="text">
-      <div class="title">変換のモデル・読みの直し役</div>
-      <div class="desc">Diphylleia-v1.1-flash・Nandina-v1.0-tiny（Apache-2.0、huggingface.co/esehe）。入れるときに取ってくる</div>
+      <div class="title">変換モデル・読み補正モデル</div>
+      <div class="desc">Diphylleia-v1.1-flash・Nandina-v1.0-tiny（Apache-2.0、huggingface.co/esehe）。インストール時にダウンロードします</div>
     </div>
   </div>
   <div class="row">
     <div class="text">
       <div class="title">読みの辞書・解析器</div>
-      <div class="desc">setsuna-ime-dict（CC BY-SA 4.0、huggingface.co/esehe/setsuna-ime-dict。SudachiDict・Mozc・UniDic・JMdict から作られた辞書）。入れるときに取ってくる</div>
+      <div class="desc">setsuna-ime-dict（CC BY-SA 4.0、huggingface.co/esehe/setsuna-ime-dict。SudachiDict・Mozc・UniDic・JMdict から作られた辞書）。インストール時にダウンロードします</div>
     </div>
   </div>
   <div class="row">
@@ -1148,7 +1160,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   </div>
   <div class="row">
     <div class="text">
-      <div class="title">ほかに使っているもの</div>
+      <div class="title">その他の使用データ</div>
       <div class="desc">英日混在のモデルのデータ（ODC-By 1.0）・常用漢字表（告示）など</div>
     </div>
     <button id="about_notices">許諾一覧</button>
@@ -1187,7 +1199,7 @@ button.chatgpt:hover:not(:disabled) { background: #2a2a2a; }
   <div class="row">
     <div class="text">
       <div class="title">読み補正モデル</div>
-      <div class="desc">打ち間違えた読みを補正して変換し、補正前の読みの候補も出します。</div>
+      <div class="desc">入力ミスのある読みを補正して変換し、補正前の読みの候補も表示します。</div>
     </div>
     <div class="control" data-switch="engine.corrector"></div>
   </div>
@@ -1792,9 +1804,9 @@ $("add_app").addEventListener("click", () => {
 let works = { apps: [], works: [], rules: [], default: "app" };
 function worksChoices(withFollow) {
   const c = [];
-  if (withFollow) c.push(["follow", "アプリのとおり"]);
+  if (withFollow) c.push(["follow", "アプリの指定に従う"]);
   // rittoku: 窓の題名に入っている作品の名前で当てる（投稿サイトの本文のページ。当たらなければ最後の作品）
-  if (withFollow) c.push(["titled", "題名の作品"]);
+  if (withFollow) c.push(["titled", "ページやファイルの名前から作品を判定"]);
   c.push(["last", "最後の作品"]);
   for (const w of works.works) c.push([`work:${w.workUid}`, w.title || w.workUid]);
   c.push(["app", "作品の語なし"]);
@@ -1819,7 +1831,7 @@ function renderWorks() {
     name.setAttribute("list", "works_apps"); // `list` は読むだけの欄で、el に渡すと描けずに止まる（2026-12-26 まで、行が1つも出なかった）
     name.addEventListener("input", () => { r.app = name.value; });
     // rittoku: 題名の言葉は空白で区切って並べられる（全部が題名に入っているときに合う。カクヨム 編集）
-    const title = el("input", { type: "text", value: Array.isArray(r.title) ? r.title.join(" ") : (r.title ?? ""), placeholder: "窓の題名の言葉" });
+    const title = el("input", { type: "text", value: Array.isArray(r.title) ? r.title.join(" ") : (r.title ?? ""), placeholder: "ページやファイルの名前に含まれる語" });
     title.addEventListener("input", () => {
       const words = title.value.split(/[\s　]+/).filter((w) => w);
       if (words.length > 1) r.title = words; else if (words.length === 1) r.title = words[0]; else delete r.title;
@@ -1843,14 +1855,14 @@ $("saki_mode").addEventListener("change", sakiRows);
 const updateNote = (text, bad = false) => { $("update_note").textContent = text; $("update_note").classList.toggle("bad", bad); say(text, bad); };
 $("update_check").addEventListener("click", () => {
   $("update_check").disabled = true; // 答えが来るまで
-  updateNote("確かめています…");
+  updateNote("確認しています…");
   send({ type: "update_check" });
 });
 const INSTALL = ["update_install", "news_install"].map($);
 let updateSeq = 0;
 for (const b of INSTALL) b.addEventListener("click", () => {
   for (const x of INSTALL) x.disabled = true; // 答えが来るまで、2つ目を取りに行かせない
-  say("インストーラーを取ってきて照らしています…");
+  say("インストーラーをダウンロードして検証しています…");
   send({ type: "update_install" });
 });
 // 新しいバージョンの帯。［あとで］は、開いているあいだ帯だけを閉じる（印とページの中の行は残る）
@@ -1903,7 +1915,7 @@ let textBusy = false;
 let textForget = null;
 let textPasted = null;
 function textTargets() {
-  const c = [["", "いまの作品"]];
+  const c = [["", "現在の作品"]];
   for (const w of works.works) c.push([w.workUid, w.title || w.workUid]);
   for (const a of works.apps) c.push([`app-${a.toLowerCase()}`, a]);
   return c;
@@ -1920,7 +1932,7 @@ function renderText() {
     const when = x.at ? new Date(x.at).toLocaleString("ja-JP", { month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
     // 消すと戻せない（取り消すには、同じ文章を渡し直す）ので、もう一度押して消す
     const buttons = textForget === x.tag
-      ? [el("button", { textContent: "覚えた分を消す", className: "danger" }), el("button", { textContent: "キャンセル" })]
+      ? [el("button", { textContent: "学習した内容を削除", className: "danger" }), el("button", { textContent: "キャンセル" })]
       : [el("button", { textContent: "削除", className: "danger" })];
     buttons[0].addEventListener("click", () => {
       if (textForget !== x.tag) { textForget = x.tag; renderText(); return; }
@@ -1932,7 +1944,7 @@ function renderText() {
       el("span", { className: "text-size", textContent: `${x.chars} 字` }), el("span", { className: "text-when", textContent: when }), ...buttons);
   }));
 }
-function textLearn(items, none = "覚える文章がありません。") {
+function textLearn(items, none = "学習する文章がありません。") {
   items = items.filter((i) => i.text.trim());
   if (!items.length) { say(none, true); return; }
   // 別のフォルダーの同じ名前のファイルを一緒に渡したとき、後のほうが前を消さないように
@@ -1944,7 +1956,7 @@ function textLearn(items, none = "覚える文章がありません。") {
   }
   textBusy = true;
   renderText();
-  say(`${items.length} 件を覚えています…`);
+  say(`${items.length} 件を学習しています…`);
   send({ type: "text_learn", target: $("text_target").value, items });
 }
 async function textFiles(input) {
@@ -1956,7 +1968,7 @@ async function textFiles(input) {
   }
   input.value = "";
   if (bad.length) {
-    say(`読めないファイルがあるので、覚えていません：${bad.slice(0, 3).join("、")}${bad.length > 3 ? ` など ${bad.length} 件` : ""}`, true);
+    say(`読み込めないファイルがあるため、学習していません：${bad.slice(0, 3).join("、")}${bad.length > 3 ? ` など ${bad.length} 件` : ""}`, true);
     return;
   }
   textLearn(items, "文章のファイル（.txt・.md）がありません。");
@@ -1983,11 +1995,11 @@ function renderTune() {
   $("tune_register").textContent = tune.register ?? "";
   const waiting = tune.proposals.filter((p) => p.status === "待ち");
   $("tune_rows").replaceChildren(...waiting.map((p) => {
-    const ok = el("button", { textContent: "認める", className: "primary" });
+    const ok = el("button", { textContent: "承認", className: "primary" });
     ok.addEventListener("click", () => send({ type: "tune_apply", id: p.id }));
-    const no = el("button", { textContent: "断る" });
+    const no = el("button", { textContent: "却下" });
     no.addEventListener("click", () => send({ type: "tune_reject", id: p.id }));
-    const test = el("button", { textContent: tuneMeasuring === p.id ? "測っています…" : "測る", disabled: !!tuneMeasuring });
+    const test = el("button", { textContent: tuneMeasuring === p.id ? "測定しています…" : "効果を測定", disabled: !!tuneMeasuring });
     test.addEventListener("click", () => { tuneMeasuring = p.id; renderTune(); send({ type: "tune_measure", id: p.id }); });
     const body = el("div", { className: "text" },
       el("div", { className: "title", textContent: p.reason || "（理由なし）" }),
@@ -2001,7 +2013,7 @@ function renderTune() {
     const back = el("button", { textContent: "取り消す" });
     back.addEventListener("click", () => send({ type: "tune_restore", name: p.backup }));
     return el("div", { className: "rep" },
-      el("div", { className: "text" }, el("div", { className: "title", textContent: `当てた案：${p.reason || "（理由なし）"}` }),
+      el("div", { className: "text" }, el("div", { className: "title", textContent: `適用した案：${p.reason || "（理由なし）"}` }),
         ...p.lines.map((l) => el("div", { className: "desc", textContent: l }))), back);
   }));
 }
@@ -2038,6 +2050,11 @@ $("dict_add").addEventListener("click", () => {
 });
 $("dict_save").addEventListener("click", () => saveOrRead("dict", () => send({ type: "dict_save", entries: dict })));
 $("dict_import").addEventListener("click", () => $("dict_file").click());
+// rittoku: 書き出すのは保存してある単語（2027-01-01 作者 D0331）
+$("dict_export").addEventListener("click", () => saveOrRead("dict", () => {
+  if (JSON.stringify(dict) !== loaded.dict) say("保存していない変更があります。先に［辞書保存］を押してください。", true);
+  else send({ type: "dict_export" });
+}));
 // rittoku: 文章から覚えるほうでも使う（前は UTF-8 とだけ決めていて、Shift_JIS の原稿を化けたまま覚えていた）
 async function fileText(file) {
   const bytes = new Uint8Array(await file.arrayBuffer());
@@ -2117,7 +2134,7 @@ let chosen = 0;
 let chosenFiles = 0; // 壊れていて数えられないファイルだけでも、消せるように
 let confirmChosen = false;
 function renderChosen() {
-  $("chosen_count").textContent = confirmChosen ? "登録した単語と、文章から覚えた分は残ります。" : `学習済み: ${chosen} 件`;
+  $("chosen_count").textContent = confirmChosen ? "登録した単語と、文章から学習した内容は残ります。" : `学習済み: ${chosen} 件`;
   const box = $("chosen_controls");
   if (confirmChosen) {
     const yes = el("button", { textContent: "消去", className: "danger" });
@@ -2168,7 +2185,9 @@ function renderRecent() {
       renderRecent();
       send({ type: gone ? "text_learned_restore" : "text_learned_forget", key: x.key, reading: x.reading, text: x.text, times: x.times, engine: x.engine, joined: x.joined });
     });
-    const when = x.t ? new Date(x.t).toLocaleString("ja-JP", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
+    // ほかの機械から届いた分は、日付だけを持つ（UTC の日付に、前後を残す小さな数が足してある）
+    const dayOnly = x.t % 86400000 < 60000;
+    const when = x.t ? new Date(x.t).toLocaleString("ja-JP", { month: "numeric", day: "numeric", ...(dayOnly ? { timeZone: "UTC" } : { hour: "2-digit", minute: "2-digit" }) }) : "";
     const text = el("td", { title: x.text }, x.text);
     if (x.times > 1) text.append(el("span", { className: "times", textContent: `${x.times}回` }));
     return el("tr", { className: gone ? "gone" : "" }, el("td", { textContent: x.reading, title: x.reading }), text,
@@ -2219,7 +2238,7 @@ const now_of = {
 const loaded = {};
 const unsaved = () => [
   ["設定", configDirty() || keyboardDirty()],
-  ...[["辞書", "dict"], ["作品の辞書の決まり", "works"], ["アプリ連動", "links"], ["先読み", "saki"]]
+  ...[["辞書", "dict"], ["作品の辞書の設定", "works"], ["アプリ連動", "links"], ["先読み", "saki"]]
     .map(([name, k]) => [name, k in loaded ? loaded[k] !== now_of[k]() : k === "dict" && dict.length > 0]),
 ].filter(([, dirty]) => dirty).map(([name]) => name);
 // 読めなかった・書けなかった答えでは、画面にある物を残す
@@ -2227,7 +2246,7 @@ const keeps = (msg) => !!(msg.unreadable || msg.keep);
 // 一度も読めていないうちは、保存の代わりに読み直す（空のまま保存して、前の分を消さないように）
 function saveOrRead(k, save) {
   if (k in loaded) save();
-  else { say("読み直しています…"); send({ type: `${k}_load`, again: true }); }
+  else { say("再度読み込んでいます…"); send({ type: `${k}_load`, again: true }); }
 }
 $("closing_ok").addEventListener("click", () => send({ type: "close_ok" }));
 $("closing_back").addEventListener("click", () => {
@@ -2426,7 +2445,7 @@ $("report_make").addEventListener("click", () => {
   $("report_make").disabled = true;
   $("report_shown").hidden = true;
   $("report_saved").hidden = true;
-  say("記録を読んで、打った字を伏せています…");
+  say("記録を読み込み、入力した文字を伏せています…");
   send({ type: "report_make", hours: Number($("report_range").value) || 24 });
 });
 $("report_save").addEventListener("click", () => { if (reportShown) send({ type: "report_save", id: reportShown }); });
@@ -2452,14 +2471,14 @@ function reportReceive(msg) {
     if (!msg.ok) { reportShown = null; say(msg.status ?? "", failed(msg)); return; }
     reportShown = msg.id;
     const s = msg.stats ?? {};
-    $("report_counts").textContent = msg.file + "　伏せたもの：打った字 " + (s.typed ?? 0) + "・値 " + (s.values ?? 0)
-      + "・ほかの字 " + (s.chars ?? 0) + "・フォルダー " + (s.folders ?? 0) + "・名前 " + (s.names ?? 0)
+    $("report_counts").textContent = msg.file + "　伏せたもの：入力した文字 " + (s.typed ?? 0) + "・値 " + (s.values ?? 0)
+      + "・ほかの文字 " + (s.chars ?? 0) + "・フォルダー " + (s.folders ?? 0) + "・名前 " + (s.names ?? 0)
       + "・URL " + (s.urls ?? 0) + "・鍵 " + (s.secrets ?? 0);
     $("report_preview").textContent = msg.document ?? "";
     $("report_preview").scrollTop = 0;
     $("report_shown").hidden = false;
     $("report_saved").hidden = true;
-    say("中身を見てから［保存］を押してください");
+    say("内容を確認してから［保存］を押してください");
   } else if (msg.type === "report_saved") {
     say(msg.status ?? "", failed(msg));
     if (!msg.ok) return;
@@ -2548,7 +2567,7 @@ function openRequest(r) {
     const row = $("dict_rows").firstElementChild;
     row?.scrollIntoView({ block: "center" });
     row?.querySelector("input")?.focus();
-    say("読みを確かめて［辞書保存］を押すと、登録します");
+    say("読みを確認して［辞書保存］を押すと、登録されます");
   } else if (r.kind === "report") {
     showPage("about");
     $("report_head").scrollIntoView({ block: "start" });
@@ -2558,7 +2577,7 @@ function openRequest(r) {
     $("text_paste").value = r.text ?? "";
     $("text_paste").scrollIntoView({ block: "center" });
     $("text_paste").focus();
-    say("［学習］を押すと、この文から覚えます");
+    say("［学習］を押すと、この文から学習します");
   }
 }
 
@@ -2618,7 +2637,7 @@ window.setsuna = {
       $("update_head").hidden = !show;
       $("update_card").hidden = !show;
       if (show) {
-        $("update_installed").textContent = "いまのバージョン " + (msg.installed ?? "");
+        $("update_installed").textContent = "現在のバージョン " + (msg.installed ?? "");
         // rittoku: いちばん上の版の行にも Rittoku IME の版を（元の版の数 0.3.0 だけだと、入れ替わったか分からない。2026-11-21 作者「設定画面は0.33.0のままですね」）
         // 2026-12-09：開いたときの state で exe の隣の 版.txt が読めていれば、そちらを取る（読めなかったときだけ、ここで埋める）
         if (!rittokuVersion || rittokuVersion === "前の入れ方") rittokuVersion = msg.installed ?? "";
@@ -2779,7 +2798,7 @@ window.setsuna = {
         const added = "dict" in loaded ? [] : dict;
         loaded.dict = JSON.stringify(msg.entries);
         dict = [...added, ...msg.entries];
-        if (added.length) say("前の単語を読めました。［辞書保存］を押すと、足した分も保存します。");
+        if (added.length) say("以前の単語を読み込みました。［辞書保存］を押すと、追加した単語も保存されます。");
       } else if (msg.bad) {
         // rittoku: 直し損ねた行を見せる
         $("dict_search").value = msg.bad;

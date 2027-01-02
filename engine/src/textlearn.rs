@@ -32,8 +32,8 @@ fn read_to_write(p: &Path) -> anyhow::Result<Map<String, Value>> {
     match crate::data::read_strict(p) {
         Ok(None) => Ok(Map::new()),
         Ok(Some(Value::Object(o))) => Ok(o),
-        Ok(Some(_)) => anyhow::bail!("文章から覚えた語のファイルの形が違うので、書かずに止めた"),
-        Err(e) => anyhow::bail!("文章から覚えた語のファイルが{e}ので、書かずに止めた"),
+        Ok(Some(_)) => anyhow::bail!("文章から学習した語のファイルの形式が正しくないため、処理を中止しました"),
+        Err(e) => anyhow::bail!("文章から学習した語のファイルが{e}ため、処理を中止しました"),
     }
 }
 fn write(p: &Path, o: &Map<String, Value>) -> anyhow::Result<()> {

@@ -124,7 +124,7 @@ fn dictionary(files: &Files, elevated: bool, action: &str, message: &Value) -> V
             Ok(v) => v,
             Err(e) => {
                 return json!({"type": "dict", "unreadable": true, "failed": true,
-                    "status": format!("登録した単語のファイルを読めないので、触らずに止めました（{e}）: {}", path.display())});
+                    "status": format!("登録した単語のファイルを読み込めないため、変更せずに中止しました（{e}）: {}", path.display())});
             }
         },
     };
@@ -220,6 +220,48 @@ fn dictionary(files: &Files, elevated: bool, action: &str, message: &Value) -> V
         _ => {
             json!({"type": "dict", "entries": as_json(&kept), "path": path.display().to_string()})
         }
+    }
+}
+
+/// rittoku: 登録した単語を、手渡しのファイルへ書き出す（D0331）。形は `user_dictionary.txt` と同じで、［インポート…］とスマホ（Rittoku IME のモバイル版）で読める。
+/// 書くのは保存してある単語だけ（語として読めない行は入れない）。戻り：画面への答え
+pub fn export_dictionary(to: &std::path::Path) -> Value {
+    export_dictionary_from(user_dict::path().as_deref(), to)
+}
+/// 書き出せる単語があるか（無ければ、保存先を訊く前に断る）
+pub fn nothing_to_export() -> Option<Value> {
+    exportable(user_dict::path().as_deref()).err()
+}
+fn exportable(from: Option<&std::path::Path>) -> Result<Vec<Entry>, Value> {
+    let no = |why: String| json!({"type": "dict", "failed": true, "status": why});
+    let from = from.ok_or_else(|| no("設定ディレクトリが見つかりません。".into()))?;
+    let (entries, _) = user_dict::load_whole(from).map_err(|e| no(format!("登録した単語のファイルを読み込めないため、エクスポートできませんでした（{e}）")))?;
+    if entries.is_empty() {
+        return Err(no("登録した単語がありません。".into()));
+    }
+    Ok(entries)
+}
+/// 同じフォルダーの仮の名前に書いてから、名前を替える（途中で失敗しても、前にエクスポートしたファイルが残る）
+fn write_whole(to: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let mut tmp = to.as_os_str().to_os_string();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let done = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, to));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+fn export_dictionary_from(from: Option<&std::path::Path>, to: &std::path::Path) -> Value {
+    let entries = match exportable(from) {
+        Ok(v) => v,
+        Err(reply) => return reply,
+    };
+    // いま使っている辞書そのものへは書かない（語として読めない行が消える）
+    let same = from.and_then(|f| f.canonicalize().ok()).is_some_and(|f| to.canonicalize().is_ok_and(|t| t == f));
+    let done = if same { Err("使用中の辞書ファイルにはエクスポートできません".to_string()) } else { write_whole(to, &user_dict::to_text(&entries)).map_err(|e| e.to_string()) };
+    match done {
+        Ok(()) => json!({"type": "dict", "failed": false, "status": format!("{} 件の単語をエクスポートしました: {}", entries.len(), to.display())}),
+        Err(e) => json!({"type": "dict", "failed": true, "status": format!("エクスポートできませんでした: {e}")}),
     }
 }
 
@@ -334,7 +376,7 @@ impl Settings {
             return json!({"type": "lookup", "rows": [], "status": "管理者として実行中は辞書を検索できません。"});
         }
         let Some(reading) = user_dict::normalize_reading(typed) else {
-            return json!({"type": "lookup", "rows": [], "status": "読みとして読めません。"});
+            return json!({"type": "lookup", "rows": [], "status": "読みとして認識できません。"});
         };
         let mut rows = Vec::new();
         let installed = setsuna_core::config::install_dir()
@@ -528,7 +570,7 @@ impl Settings {
         Ok(if bad.is_empty() {
             "設定を保存しました。次の入力から反映されます。".into()
         } else {
-            format!("設定を保存しました。読めない外部辞書があります: {}", bad.join("、"))
+            format!("設定を保存しました。読み込めない外部辞書があります: {}", bad.join("、"))
         })
     }
 
@@ -887,6 +929,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// rittoku: 書き出したファイルは、読み込むと同じ単語になる（短縮よみ・抑制単語も）。辞書そのものには触れない
+    #[test]
+    fn an_exported_dictionary_reads_back_the_same() {
+        let dir = scratch("export");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (own, to) = (dir.join("user_dictionary.txt"), dir.join("RittokuIME_辞書_20270101.txt"));
+        assert_eq!(export_dictionary_from(Some(&own), &to)["failed"], true, "単語が無い");
+        assert!(!to.exists());
+        let text = "# 手で書いた注釈\nきょう\t今日\t名詞\tメモ\nめーる\ta@example.com\t短縮よみ\n\t嫌な語\t抑制単語\n#\t＃\t記号\n";
+        std::fs::write(&own, text).unwrap();
+        let reply = export_dictionary_from(Some(&own), &to);
+        assert!(reply["failed"] == false && reply["status"].as_str().unwrap().starts_with("4 件の単語をエクスポートしました"), "{reply}");
+        let out = std::fs::read_to_string(&to).unwrap();
+        let (back, skipped) = user_dict::parse(&out);
+        assert_eq!(back, user_dict::parse(text).0);
+        assert!(skipped.is_empty() && !out.contains("手で書いた注釈"), "{out}");
+        assert_eq!(export_dictionary_from(Some(&own), &own)["failed"], true, "辞書そのものへは書かない");
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), text);
+        assert_eq!(export_dictionary_from(Some(&own), &dir.join("無い/先.txt"))["failed"], true);
+        // 上書きできる。失敗しても、仮のファイルを残さない
+        std::fs::write(&to, "前のエクスポート").unwrap();
+        assert_eq!(export_dictionary_from(Some(&own), &to)["failed"], false);
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), out);
+        std::fs::create_dir(dir.join("フォルダー")).unwrap();
+        assert_eq!(export_dictionary_from(Some(&own), &dir.join("フォルダー"))["failed"], true);
+        assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|f| !f.file_name().to_string_lossy().ends_with(".tmp")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// rittoku: UTF-8 でない単語のファイルは、空に見せず、保存でも上書きしない
     #[test]
     fn a_user_dictionary_that_cannot_be_read_is_left_alone() {
@@ -1021,7 +1092,7 @@ mod tests {
         let mut cfg = page.handle(&json!({"type": "init"})).unwrap()["config"].clone();
         cfg["frontend"]["external_dictionaries"] = json!([{"name": "医学", "path": dir.join("無い.txt").display().to_string(), "enabled": true}]);
         let reply = page.handle(&json!({"type": "save", "config": cfg})).unwrap();
-        assert!(reply["ok"] == true && reply["status"].as_str().unwrap().contains("読めない外部辞書があります: 「医学」"), "{reply}");
+        assert!(reply["ok"] == true && reply["status"].as_str().unwrap().contains("読み込めない外部辞書があります: 「医学」"), "{reply}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1048,7 +1119,7 @@ mod tests {
             .unwrap();
         assert_eq!(reply["type"], "lookup");
         assert_eq!(reply["rows"], json!([]));
-        assert_eq!(reply["status"], "読みとして読めません。");
+        assert_eq!(reply["status"], "読みとして認識できません。");
         let reply = page
             .handle(&json!({"type": "lookup", "reading": "セツナ"}))
             .unwrap();

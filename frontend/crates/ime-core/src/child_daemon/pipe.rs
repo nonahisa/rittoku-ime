@@ -239,6 +239,7 @@ impl EngineClient for PipeEngineClient {
             crate::diagnostics::text_field("reading", reading)
         ));
         lock(&self.shared.state).pending = Some(Pending {
+            erased: super::erased(),
             notice: None,
             req_id,
             context: context.to_string(),
@@ -476,7 +477,10 @@ fn give_up(shared: &Shared, fallback: &Fallback, target: &PipeTarget, e: &io::Er
                 st.pending.take()
             };
             if let Some(p) = queued {
+                // ここは別のスレッドなので、頼みの印を写してから渡し直す
+                super::set_erased(p.erased);
                 c.dispatch_more(p.req_id, &p.context, &p.reading, p.continue_beam);
+                super::set_erased(false);
             }
             *child = Some(c);
             // who waits for a result of the pipe's waits for nothing now

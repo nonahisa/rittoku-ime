@@ -221,7 +221,7 @@ fn the_dictionary_page_has_the_kanji_search() {
     let i = INDEX.find("<section class=\"page\" data-page=\"dict\">").expect("辞書のページ");
     let j = i + INDEX[i..].find("</section>").expect("辞書のページの終わり");
     let dict = &INDEX[i..j];
-    for want in ["<h2>字を探す</h2>", "id=\"kanji_yomi\"", "id=\"kanji_min\"", "id=\"kanji_max\"", "id=\"kanji_go\"", "id=\"kanji_rows\""] {
+    for want in ["<h2>漢字の検索</h2>", "id=\"kanji_yomi\"", "id=\"kanji_min\"", "id=\"kanji_max\"", "id=\"kanji_go\"", "id=\"kanji_rows\""] {
         assert!(dict.contains(want), "{want}");
     }
     assert!(INDEX.contains("type: \"kanji\""));
@@ -251,7 +251,7 @@ fn the_convert_page_has_the_preedit_line() {
 fn the_page_copies_through_the_app() {
     let page = include_str!("../../web/index.html");
     assert!(!page.contains("navigator.clipboard"), "画面からは写せない");
-    assert_eq!(page.matches("copyText(").count(), 3, "作り1つと、字を探す・辞書チューニングの2つ");
+    assert_eq!(page.matches("copyText(").count(), 3, "作り1つと、漢字の検索・辞書チューニングの2つ");
     assert!(page.contains(r#"send({ type: "copy", text })"#));
     assert!(include_str!("../main.rs").contains(r#"action == "copy""#));
 }

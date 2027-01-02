@@ -9,6 +9,7 @@ fn commit_notices_go_after_the_conversion_and_their_answers_go_nowhere() {
     let commit = |text: &str, reading: &str, id: u64| AppNotice::Commit { text: text.into(), reading: reading.into(), segments: Vec::new(), id, follows: None };
     let shared = Shared::new(&EngineCfg::default());
     let seg = |s: &str, r: &str, picked| NoticeSegment { surface: s.into(), reading: r.into(), picked };
+    let typed = Instant::now();
     shared.notice(AppNotice::Commit {
         text: "傘の".into(),
         reading: "かさの".into(),
@@ -17,19 +18,20 @@ fn commit_notices_go_after_the_conversion_and_their_answers_go_nowhere() {
         follows: Some(11),
     });
     shared.state.lock().unwrap().pending = Some(Pending {
+        erased: false,
         notice: None,
         req_id: 7,
         context: String::new(),
         reading: "きょう".into(),
         continue_beam: 0,
         analyze: Vec::new(),
-        dispatched_at: Instant::now(),
+        dispatched_at: typed,
         translate: None,
         ahead: false,
         async_translate: false,
     });
     let first = next_request(&shared).unwrap();
-    assert_eq!(first.req_id, 7, "変換の頼みが先");
+    assert_eq!(first.req_id, 7, "先に置いてあった変換の頼みが先");
     assert!(take_response(&shared, r#"{"id":7,"candidates":["今日"]}"#).is_some());
     let n = next_request(&shared).unwrap();
     let line = request_line(&shared, &n).unwrap();
@@ -52,6 +54,57 @@ fn commit_notices_go_after_the_conversion_and_their_answers_go_nowhere() {
     let st = shared.state.lock().unwrap();
     assert_eq!(st.notices.len(), NOTICES);
     assert_eq!(st.notices.front().and_then(|p| p.notice.as_ref()), Some(&commit("5", "", 1)), "古いものから捨てる");
+}
+
+/// 頼みより先にあった確定の知らせは、頼みに追い越されない（前の字をくれないアプリでは、エンジンがいまの確定を知らずに変換していた。12-25 のレビュー）
+#[test]
+fn a_commit_notice_made_before_the_request_goes_first() {
+    use crate::engine_client::AppNotice;
+    let shared = Shared::new(&EngineCfg::default());
+    let ask = |id: u64| Pending {
+        erased: false,
+        notice: None,
+        req_id: id,
+        context: String::new(),
+        reading: "きょう".into(),
+        continue_beam: 0,
+        analyze: Vec::new(),
+        dispatched_at: Instant::now(),
+        translate: None,
+        ahead: false,
+        async_translate: false,
+    };
+    for i in 0..2 {
+        shared.notice(AppNotice::Commit { text: "傘".into(), reading: "かさ".into(), segments: Vec::new(), id: i, follows: None });
+    }
+    shared.state.lock().unwrap().pending = Some(ask(7));
+    for _ in 0..2 {
+        let n = next_request(&shared).unwrap();
+        assert!(n.notice.is_some(), "先にあった知らせが先");
+        take_response(&shared, &format!(r#"{{"id":{},"ok":true}}"#, n.req_id));
+    }
+    assert_eq!(next_request(&shared).unwrap().req_id, 7);
+}
+
+/// Backspace を押し続けた分は1つの知らせにまとまり、確定の知らせを押し出さない
+#[test]
+fn a_held_backspace_is_one_notice() {
+    use crate::engine_client::AppNotice;
+    let shared = Shared::new(&EngineCfg::default());
+    let commit = |id| AppNotice::Commit { text: "傘".into(), reading: "かさ".into(), segments: Vec::new(), id, follows: None };
+    let waiting = || shared.state.lock().unwrap().notices.iter().map(|p| p.notice.clone().unwrap()).collect::<Vec<_>>();
+    shared.notice(commit(1));
+    for _ in 0..30 {
+        shared.notice(AppNotice::Erased { chars: Some(1) });
+    }
+    assert_eq!(waiting(), vec![commit(1), AppNotice::Erased { chars: Some(30) }]);
+    shared.notice(AppNotice::Erased { chars: None });
+    shared.notice(AppNotice::Erased { chars: Some(1) });
+    shared.notice(commit(2));
+    shared.notice(AppNotice::Erased { chars: Some(1) });
+    assert_eq!(waiting(), vec![commit(1), AppNotice::Erased { chars: None }, commit(2), AppNotice::Erased { chars: Some(1) }]);
+    assert_eq!(AppNotice::Erased { chars: Some(2) }.to_json("LINE.exe"), serde_json::json!({"erased": {"chars": 2, "app": "LINE.exe"}}));
+    assert_eq!(AppNotice::Erased { chars: None }.to_json("LINE.exe"), serde_json::json!({"erased": {"all": true, "app": "LINE.exe"}}));
 }
 
 #[test]
@@ -80,6 +133,7 @@ fn a_request_the_engine_never_answers_does_not_hold_up_typing() {
     let t = Instant::now();
     for id in 1..=100u64 {
         shared.state.lock().unwrap().pending = Some(Pending {
+            erased: false,
             notice: None,
             req_id: id,
             context: String::new(),

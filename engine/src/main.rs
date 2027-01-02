@@ -370,6 +370,29 @@ fn main() -> Result<()> {
         //   sync-in <ファイル>：ほかの機械から受け取った文字を足す（同じ行は2回足さない。動いている核は次の頼みで読み直す）
         //   sync-info：この機械の ID と、記録の数
         //   sync-out --all [--file <先>]：この機械の出来事の全部の写し（拡張機能が運ぶ物。上限なし・印は動かさない）。--file なら先へ書く（書き終えてから名前を替える）
+        //   sync-out --work <作品の番号>｜--all --day [--file <先>]：時刻を日付に丸めた写し（頭の行は `#novel-ime-sync 2`。0.13.0 までのエンジンは断る）。--work はその作品の分だけ
+        //   sync-in --work <作品の番号> <ファイル>：作品の分の写しから、その作品の行だけを足す
+        Some("sync-out") if args.iter().any(|a| a == "--work" || a == "--day") => {
+            let after = |k: &str| args.iter().position(|a| a == k).map(|i| args.get(i + 1).cloned().unwrap_or_default());
+            let (work, file) = (after("--work"), after("--file"));
+            if work.is_none() && !args.iter().any(|a| a == "--all") || file.as_deref() == Some("") {
+                eprintln!("使い方：sync-out --work <作品の番号> [--file <先>] | sync-out --all --day [--file <先>]");
+                std::process::exit(2);
+            }
+            let c = novel_ime_core::record::export_day(work.as_deref())?;
+            match file {
+                Some(f) => {
+                    let tmp = format!("{f}.書きかけ");
+                    std::fs::write(&tmp, c.text.as_bytes())?;
+                    std::fs::rename(&tmp, &f)?;
+                }
+                None => {
+                    print!("{}", c.text);
+                    std::io::stdout().flush()?;
+                }
+            }
+            eprintln!("{}", json!({"lines": c.lines, "rest": 0, "long_skipped": c.long, "sentence_skipped": c.sentence, "gone_skipped": c.gone}));
+        }
         Some("sync-out") => {
             let again = args.iter().any(|a| a == "--again");
             let max = args.iter().position(|a| a == "--max").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(6000);
@@ -398,12 +421,20 @@ fn main() -> Result<()> {
             eprintln!("{}", json!({"lines": sent, "rest": rest, "long_skipped": long}));
         }
         Some("sync-in") => {
-            let Some(p) = args.get(2) else {
-                eprintln!("使い方：sync-in <受け取った文字のファイル>");
+            // --work はどこに書いてもよい（見落とすと、作品の限りなしで全部を足してしまう）。余った引数は断る
+            let at = args.iter().position(|a| a == "--work");
+            let work = at.map(|i| args.get(i + 1).cloned().unwrap_or_default());
+            let files: Vec<&String> = args.iter().enumerate().skip(2).filter(|(i, _)| at.is_none_or(|a| *i != a && *i != a + 1)).map(|(_, a)| a).collect();
+            let [p] = files[..] else {
+                eprintln!("使い方：sync-in <受け取った文字のファイル> | sync-in --work <作品の番号> <ファイル>");
                 std::process::exit(2);
             };
             let text = String::from_utf8_lossy(&std::fs::read(p)?).to_string();
-            match novel_ime_core::record::import(&text) {
+            let done = match &work {
+                Some(w) => novel_ime_core::record::import_work(w, &text),
+                None => novel_ime_core::record::import(&text),
+            };
+            match done {
                 Ok((added, dup, own, bad)) => println!("{}", json!({"added": added, "already": dup, "own": own, "bad": bad})),
                 Err(e) => {
                     eprintln!("{e:#}");
@@ -520,7 +551,7 @@ fn main() -> Result<()> {
             println!("{}", json!({"machine": novel_ime_core::record::machine_id(), "dir": d.display().to_string(), "records": files}));
         }
         _ => {
-            eprintln!("使い方：novel-ime-core daemon | convert <読み> [文脈] | works | set-work <作品> [ジャンル] [方言] | add-word <語> <読み> | sync-out [--again] [--max <バイト>] | sync-in <ファイル> | sync-info");
+            eprintln!("使い方：novel-ime-core daemon | convert <読み> [文脈] | works | set-work <作品> [ジャンル] [方言] | add-word <語> <読み> | sync-out [--again] [--max <バイト>] | sync-out --all [--day] [--file <先>] | sync-out --work <作品の番号> [--file <先>] | sync-in [--work <作品の番号>] <ファイル> | sync-info");
             std::process::exit(2);
         }
     }

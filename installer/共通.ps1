@@ -12,13 +12,13 @@ function Assert-RealShell {
   Add-Type -Namespace RittokuSetup -Name Pkg -MemberDefinition '[DllImport("kernel32.dll")] public static extern int GetCurrentPackageFullName(ref uint len, System.Text.StringBuilder name);' -ErrorAction SilentlyContinue
   $len = [uint32]0
   if ([RittokuSetup.Pkg]::GetCurrentPackageFullName([ref]$len, $null) -eq 122) {
-    Say "Store 版のアプリの中で動いています。インストーラーをエクスプローラーから開き直してください。"; exit 3
+    Say "Microsoft Store 版のアプリから起動されています。エクスプローラーからインストーラーを開いてください。"; exit 3
   }
   $probe = Join-Path $env:LOCALAPPDATA ("rittoku-probe-" + $PID)
   New-Item -ItemType Directory $probe -Force | Out-Null
   $inCopy = [bool](Get-ChildItem (Join-Path $env:LOCALAPPDATA "Packages") -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName ("LocalCache\Local\" + (Split-Path -Leaf $probe))) } | Select-Object -First 1)
   Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
-  if ($inCopy) { Say "書き込みがアプリの写しへ入ります（本物の置き場に入りません）。インストーラーをエクスプローラーから開き直してください。"; exit 3 }
+  if ($inCopy) { Say "このアプリからは正しい保存先に書き込めません。エクスプローラーからインストーラーを開いてください。"; exit 3 }
 }
 
 function Assert-TrialPlaces([string]$Root, [string]$Roaming) {
@@ -580,10 +580,15 @@ function Test-CoreComesUp([string]$Root, [string]$Name) {
   if (-not (Test-Path -LiteralPath $check)) { return $false }
   # 確かめの出力（落ちたわけ・シムと本体の記録の終わり）を 本体の確かめ.txt に残す（0.7.3 で落ちたわけが残っていなかった）。字は書かれない
   $log = Join-Path $Root "本体の確かめ.txt"
-  $p = Start-Process -FilePath $check -ArgumentList $Name -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError "$log.err"
-  $null = $p.Handle
-  if (-not $p.WaitForExit(60000)) { try { $p.Kill() } catch {}; Add-Content -LiteralPath $log -Value "（1分で打ち切った）" -Encoding UTF8; return $false }
-  $p.ExitCode -eq 0
+  # PC が混んでいると良い本体も落ちることがあるので、落ちたら少し待ってもう1回だけ確かめる（入れ直し）。1回目の出力は 本体の確かめ_1回目.txt に残す
+  foreach ($n in 1, 2) {
+    $p = Start-Process -FilePath $check -ArgumentList $Name -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+    $null = $p.Handle
+    if (-not $p.WaitForExit(60000)) { try { $p.Kill() } catch {}; Add-Content -LiteralPath $log -Value "（1分で打ち切った）" -Encoding UTF8; return $false }
+    if ($p.ExitCode -eq 0) { return $true }
+    if ($n -eq 1) { Copy-Item -LiteralPath $log (Join-Path $Root "本体の確かめ_1回目.txt") -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 3 }
+  }
+  $false
 }
 
 # 本体を中身の名前で置き、core.txt をそれへ向ける。シムが登録されていれば、先に確かめて、起きなければ core.txt を替えない。

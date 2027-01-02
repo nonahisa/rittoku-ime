@@ -1398,6 +1398,101 @@ fn erasing_a_commit_right_after_it_is_told() {
     assert_eq!(retracts(&mock).len(), 2);
 }
 
+/// 語の途中まで消した直後だけ、打ち直しと見る（D0304）。漢字を消した・カーソルが動いた・確定したら見ない
+#[test]
+fn typing_right_after_erasing_kana_is_a_retype() {
+    let (mut bridge, _mock) = bridge_with_mock();
+    let erase = |b: &mut EngineBridge, before: &str, n: usize| {
+        b.set_app_context(Some(before));
+        for _ in 0..n {
+            b.passed_edit(true);
+            b.forget_context();
+        }
+        b.after_erase()
+    };
+    assert!(!bridge.after_erase());
+    assert!(erase(&mut bridge, "窓に入れてください", 3), "入れてく｜");
+    bridge.passed_edit(false);
+    assert!(!bridge.after_erase(), "カーソルが動いた");
+    assert!(!erase(&mut bridge, "古い宿に", 2), "語を丸ごと消した");
+    assert!(erase(&mut bridge, "古い宿に", 1), "助詞だけ消した");
+    bridge.tell_commit("と", "と");
+    assert!(!bridge.after_erase(), "確定した");
+    // マウスで別の所へ動いた（知らせは来ない）：打ち始めに読んだ字で分かる
+    assert!(erase(&mut bridge, "窓に入れてください", 3));
+    bridge.set_app_context(Some("窓に入れてく"));
+    assert!(bridge.after_erase(), "同じ所");
+    bridge.set_app_context(Some("別の所で"));
+    assert!(!bridge.after_erase(), "別の所");
+    // 別の所で確定したあと、マウスで動いてから消した：消し始めに読んだ字で見る
+    bridge.set_app_context(Some("前の所の字"));
+    assert!(bridge.wants_erase_text());
+    bridge.set_erase_text(Some("窓に入れてください".into()));
+    for _ in 0..3 {
+        bridge.passed_edit(true);
+        bridge.forget_context();
+        assert!(!bridge.wants_erase_text(), "押し続けているあいだは読み直さない");
+    }
+    bridge.set_app_context(Some("窓に入れてく"));
+    assert!(bridge.after_erase(), "消した所");
+    bridge.backspace_eaten();
+    assert!(bridge.after_erase() && bridge.wants_erase_text(), "括弧の対を消したら読み直す");
+    bridge.end_erase();
+    // 矢印で動いて（前の字を忘れて）から消した：読めた字で、漢字を消したと分かる
+    bridge.passed_edit(false);
+    bridge.forget_context();
+    bridge.set_erase_text(Some("古い宿".into()));
+    bridge.passed_edit(true);
+    assert!(!bridge.after_erase(), "漢字を消した");
+    assert!(erase(&mut bridge, "窓に入れてください", 3));
+    bridge.discard();
+    assert!(!bridge.after_erase(), "アプリが変換を終わらせた");
+    bridge.forget_context();
+    bridge.passed_edit(true);
+    assert!(bridge.after_erase(), "前の字が分からないときは、打ち直しと見る");
+    bridge.set_private_field(true);
+    bridge.passed_edit(true);
+    assert!(!bridge.after_erase(), "パスワード欄");
+}
+
+/// 字を見せないアプリ（LINE など）で消した分は、数だけを知らせる。前の字を確かめて `retract` で知らせた分は重ねない
+#[test]
+fn what_an_unreadable_app_erased_is_told_by_count() {
+    use crate::engine_client::AppNotice;
+    let (mut bridge, mock) = bridge_with_mock();
+    let erased = |mock: &MockClient| {
+        mock.state.notices.borrow().iter().filter_map(|n| if let AppNotice::Erased { chars } = n { Some(*chars) } else { None }).collect::<Vec<_>>()
+    };
+    bridge.passed_edit(true);
+    assert!(erased(&mock).is_empty(), "確定した字が無ければ知らせない");
+    bridge.tell_commit("かさの", "傘の");
+    for _ in 0..3 {
+        bridge.passed_edit(true);
+        bridge.forget_context();
+    }
+    assert_eq!(erased(&mock), vec![Some(1), Some(1)], "確定した字の数まで");
+    bridge.tell_commit("かさの", "傘の");
+    bridge.passed_edit(false);
+    bridge.passed_edit(true);
+    assert_eq!(erased(&mock)[2..], [None], "カーソルが動いたら、そのあとは知らせない");
+    // 前の字を読めるアプリ
+    bridge.tell_commit("かさの", "傘の");
+    bridge.backspace_on_commit();
+    bridge.passed_edit(true);
+    assert_eq!((retracts(&mock).len(), erased(&mock).len()), (1, 3), "重ねない");
+    bridge.forget_context();
+    bridge.passed_edit(true);
+    assert_eq!(erased(&mock).len(), 4);
+    // OnKeyDown だけのアプリでは、知らせを控えている。キーを通すときに出す
+    bridge.tell_commit("かさの", "傘の");
+    bridge.set_hold_notices(true);
+    bridge.passed_edit(true);
+    assert_eq!(erased(&mock).len(), 5);
+    bridge.set_private_field(true);
+    bridge.passed_edit(true);
+    assert_eq!(erased(&mock).len(), 5, "パスワード欄");
+}
+
 /// 絵文字など、いくつかの字で1つに見える字で終わるときは、何字消えるか分からないので知らせない
 #[test]
 fn erasing_an_emoji_is_not_guessed() {

@@ -103,6 +103,8 @@ pub struct Core {
     pub pick_vertical: Option<bool>,
     /// 直前の答えの候補ごとの、エンジンが位置を決めた印（`pins_of`。殻へ candidate_pinned で渡す）
     pub last_pinned: Vec<bool>,
+    /// 直前に変換した読みの、変換モデルの点（読み、字 → 点）。同じ読みでも文脈ごとに測り直した物だけを持つ（`unfit_of`）
+    last_model: Option<(String, HashMap<String, f32>)>,
     /// 判断2：直前の読みの核の候補の点（読み、字 → Aster の点）。殻へ candidate_scores で渡す
     last_scores: Option<(String, HashMap<String, f32>)>,
     /// 直前の変換で足した「もしかして」（読みと、直した字）。作者が元の読みのまま確定したかを見る
@@ -192,6 +194,29 @@ impl Recent {
         }
     }
 
+    /// アプリへ通したキーで、カーソルの前の字が消えた知らせ（前の字を見せないアプリの分）。`chars` が無ければ、もう分からないので全部捨てる
+    fn erased(&mut self, app: &str, chars: Option<usize>) {
+        if app.to_lowercase() != self.app {
+            return;
+        }
+        let Some(n) = chars else { return self.forget() };
+        for _ in 0..n {
+            // 「…」は3字にして覚えている（context_form）
+            let cut = if self.text.ends_with("...") { 3 } else { 1 };
+            let Some(gone) = self.text.chars().next_back() else { break };
+            // いくつかの字で1つに見える字（絵文字・結合文字）は、何字消えたか分からない
+            if gone >= '\u{1F000}' || matches!(gone, '\u{200D}' | '\u{3099}' | '\u{309A}' | '\u{FE00}'..='\u{FE0F}' | '\u{0300}'..='\u{036F}') {
+                return self.forget();
+            }
+            for _ in 0..cut {
+                self.text.pop();
+                if let Some((_, _, t)) = self.last.as_mut() {
+                    t.pop();
+                }
+            }
+        }
+    }
+
     /// すぐ前の確定と同じ読みを打っているか（続きまで・途中までも）。短い読み（助詞など）は見ない
     fn retyping(&self, reading: &str) -> bool {
         let typed = reading.trim_end_matches(|c: char| c.is_ascii_alphabetic());
@@ -225,6 +250,11 @@ fn half_width(s: &str) -> String {
         .collect()
 }
 
+/// 確定した字を、フロントエンドが送る文脈と同じ形に。読みと違い、「…」も「...」になる（読みは打ったまま残す。postprocess.rs の engine_nfkc）
+fn context_form(s: &str) -> String {
+    half_width(s).replace('…', "...").replace('‥', "..").replace('￥', "¥")
+}
+
 /// 前に確定した字を文脈の代わりに使う長さと、使える間（これより前のものは別の欄のものかもしれないので使わない）
 const RECENT_CHARS: usize = 40;
 const RECENT_SECS: u64 = 60;
@@ -244,6 +274,13 @@ enum Change {
 }
 /// 判断2：核の答えに無い1番目の候補（作品辞書の語など）に、核のいちばん良い点より足す点（フロントエンドの下線の幅 3.0 を越える）
 const UNSEEN_TOP_LEAD: f32 = 4.0;
+/// 前の文で決まる同音語（`homonyms.tsv`）で、覚えた語を2番目へ下げる点の差（作品と会話の文 8,710 件の測り ：
+/// 3 なら、覚えた別の語で外れていた分の 63% が直り、覚えた語が正しかった文を外すのは 1.7%）
+const HOMONYM_LEAD: f32 = 3.0;
+/// 読みの全体が同じ物を覚えているときの境（D0233「どの変換も2回で覚える」を優先して、広く取る）
+const HOMONYM_LEAD_WHOLE: f32 = 4.0;
+/// 「きのう」だけの読みで、「昨日」を「機能」の先に出す点の差（前の字なし 1.1・「、」のあと 1.8。「新しい」のあとは 3.3、「変換の」のあとは 6.7）
+const KINOU_LEAD: f32 = 2.5;
 /// 「もしかして」を出すか（元の読みの1位の点 `s0`、直した読みの1位の点 `s1`）。どちらかに合うとき（測って決めた）：
 /// - 元がとても悪く（−2.0 以下）、差が大きい（1.5 以上）。直した読みは −2.0 以上でよい（もろちん −3.12 → 勿論 −1.53）
 /// - 直した読みがほぼ満点（−0.05 以上）で、差が 1.0 以上（がっうこ −1.22 → 学校 −0.00）
@@ -498,7 +535,7 @@ impl Drop for Core {
 
 impl Core {
     pub fn new(base: Base, zenz: Option<Zenz>) -> Self {
-        Self { base, zenz, shown_corrected: None, terms: HashMap::new(), speech: HashMap::new(), learns: HashMap::new(), cleared_seen: None, unsaved: vec![], other_writes: None, unsaved_tried: None, homo: data::homophones(), kata_en: data::kata_en(), zenz_top: 10, last_req: None, shell_seen: 0, foreign_seen: 0, recent: Recent::default(), zenz_used: false, ctx_from: "", ctx_len: 0, picker: Default::default(), srcs: HashMap::new(), pick_why: "", last_work: String::new(), pick_vertical: None, last_pinned: vec![], last_scores: None, typo_shown: None, head_empty: true, typo_seen: HashMap::new(), last_ans: None, guessed: HashMap::new(), bodies: HashMap::new(), reused: false }
+        Self { base, zenz, shown_corrected: None, last_model: None, terms: HashMap::new(), speech: HashMap::new(), learns: HashMap::new(), cleared_seen: None, unsaved: vec![], other_writes: None, unsaved_tried: None, homo: data::homophones(), kata_en: data::kata_en(), zenz_top: 10, last_req: None, shell_seen: 0, foreign_seen: 0, recent: Recent::default(), zenz_used: false, ctx_from: "", ctx_len: 0, picker: Default::default(), srcs: HashMap::new(), pick_why: "", last_work: String::new(), pick_vertical: None, last_pinned: vec![], last_scores: None, typo_shown: None, head_empty: true, typo_seen: HashMap::new(), last_ans: None, guessed: HashMap::new(), bodies: HashMap::new(), reused: false }
     }
     /// 作品の手がかり（統合の作品辞書・フォルダー）を、IME の頼みと同じように持たせる（辞書チューニングの③④が本文を変換するとき）
     pub fn set_src(&mut self, key: &str, w: crate::pick::WorkRef) {
@@ -633,7 +670,12 @@ impl Core {
             }
             (chosen, near)
         };
-        let words = self.base.analyze(&order[0]);
+        let mut words = self.base.analyze(&order[0]);
+        // 打った読みの全体が用語なら、いまの1番目を丸ごと1語と見て比べる。解析器は1番目の字を、打った読みと違う読みに
+        // 読むことがあり（氷結刃 → ひょうけつやいば）、読みの突き合わせでは外れる
+        if near.iter().any(|(_, r, _)| *r == q.reading) && words.iter().map(|w| w.r.as_str()).collect::<String>() != q.reading {
+            words = vec![Word { s: order[0].clone(), r: q.reading.clone() }];
+        }
         let (mut strong, mut weak): (Terms, Terms) = (vec![], vec![]);
         for (w, r, n) in &near {
             if *n >= STRONG { &mut strong } else { &mut weak }.push((w.clone(), r.clone()));
@@ -736,6 +778,15 @@ impl Core {
         self.shown_corrected = corrected.clone().map(|c| (reading.to_string(), c));
         let fits = |c: &str| passes(c, reading) || corrected.as_deref().is_some_and(|r| passes(c, r));
         let top_score = raw_c.iter().find(|c| passes(&c.text, reading)).or(raw_c.first()).map(|c| c.score);
+        let mut model: HashMap<String, f32> = HashMap::new();
+        for c in raw_c.iter().filter(|c| c.score.is_finite()) {
+            let e = model.entry(c.text.clone()).or_insert(c.score);
+            *e = e.max(c.score);
+        }
+        // 変換モデルの点で、`a` が `b` をどれだけ上回るか（答えに無い候補は、いちばん低い点より 1 低く見る。`scores_for` と同じ）
+        let low = model.values().copied().fold(f32::INFINITY, f32::min) - 1.0;
+        let lead = |a: &str, b: &str| model.get(a).copied().unwrap_or(low) - model.get(b).copied().unwrap_or(low);
+        self.last_model = Some((reading.to_string(), model.clone()));
         let raw: Vec<String> = raw_c.into_iter().map(|c| c.text).collect();
         mark("aster", &mut marks);
         let fix = if q.typo { self.typo_fix(reading, &q.context, top_score, &q.work)? } else { None };
@@ -783,12 +834,29 @@ impl Core {
             }
         }
         mark("zenz", &mut marks);
+        // 前の文で決まる同音語（感じ／漢字 など）は、覚えた語でも、変換モデルが1番目の語をはっきり良いと見るなら2番目へ（D0301：
+        // 「漢字に」を覚えたあと、「接続する感じかもしれない」が「漢字かもしれない」になった）
+        let mut held: Option<String> = None;
         if q.learn && !body.is_empty() {
             let an = self.analyze_many(&body);
             if !an.is_empty() && an.len() == body.len() {
                 let base: HashMap<String, f64> = zs.clone().unwrap_or_else(|| body.iter().enumerate().map(|(j, c)| (c.clone(), -0.5 * j as f64)).collect());
                 let lr = self.learner(&q.work);
-                zs = Some(body.iter().enumerate().map(|(j, c)| (c.clone(), base[c] + 3.0 * lr.delta(&an[0], &an[j]))).collect());
+                // 前の文に合わない同音語は、覚えた分を足さない（D0301。下の `held`）
+                let off = |j: usize| lead(&body[0], &body[j]) > HOMONYM_LEAD && crate::text::homonyms_differ(&an[0], &an[j]);
+                zs = Some(
+                    body.iter()
+                        .enumerate()
+                        .map(|(j, c)| {
+                            let d = lr.delta(&an[0], &an[j]);
+                            if d > 0.0 && off(j) {
+                                held.get_or_insert_with(|| c.clone());
+                                return (c.clone(), base[c]);
+                            }
+                            (c.clone(), base[c] + 3.0 * d)
+                        })
+                        .collect(),
+                );
             }
         }
         if let Some(z) = &zs {
@@ -853,12 +921,25 @@ impl Core {
             }
             if !lw.is_empty() && any_in(reading, &lw) {
                 let top3 = cut(&cands, 0, 3);
-                for (c, ws) in top3.iter().zip(self.analyze_many(&top3)) {
+                let (homo, other): (Terms, Terms) = lw.iter().cloned().partition(|(w, r)| crate::text::is_homonym(w, r));
+                let an = self.analyze_many(&top3);
+                let first = (!homo.is_empty()).then(|| an[0].clone());
+                // `v` は、ほかに覚えた語を含まず、1番目と同音語だけが違い、点がはっきり低い
+                let off = |v: &str, ws: &[Word]| first.as_ref().is_some_and(|f| lead(&cands[0], v) > HOMONYM_LEAD && crate::text::homonyms_differ(f, ws) && !has_term(ws, &other));
+                for (c, ws) in top3.iter().zip(an.iter().cloned()) {
                     if keep && has_term(&ws, &lw) && !head.contains(c) {
+                        if off(c, &ws) {
+                            held.get_or_insert_with(|| c.clone());
+                            continue;
+                        }
                         src.insert(c.clone(), "学習".into());
                         head.push(c.clone());
                     }
                     for v in substitute(&ws, reading, &lw) {
+                        if first.is_some() && off(&v, &self.base.analyze(&v)) {
+                            held.get_or_insert(v);
+                            continue;
+                        }
                         if !head.contains(&v) {
                             src.insert(v.clone(), "学習".into());
                             head.push(v);
@@ -928,6 +1009,11 @@ impl Core {
                 src.insert(v, "学習".into());
             }
         }
+        if let Some(v) = held.filter(|v| !order.is_empty() && order[0] != *v) {
+            order.retain(|c| *c != v);
+            order.insert(1, v.clone());
+            src.insert(v, "学習".into());
+        }
         self.apply_guessed(q, &mut order, &mut src, &terms);
         // 中点だけの読み（「・・・」など）は、三点リーダーを先に、打ったままを次に出し、Aster の崩れた形は出さない
         let dots = dot_leaders(reading);
@@ -958,18 +1044,33 @@ impl Core {
             order = [cut(&order, 0, 2), add, rest].concat();
         }
         let pref = if q.learn { self.learner(&q.work).whole_of(reading) } else { None };
+        let mut lowered = false;
         // 「もしかして」を選んだことがあっても、1位へは上げない（勝手に替えない）
         if let Some((w, _)) = pref.as_ref().filter(|(w, _)| Some(w) != fix.as_ref()) {
+            // 読みの全体を覚えた物も同じ。ただし「2回で覚える」（D0233）を優先して、もっと開いたときだけ2番目に
+            lowered = order.first().is_some_and(|t| t != w && lead(t, w) > HOMONYM_LEAD_WHOLE && crate::text::homonyms_differ(&self.base.analyze(t), &self.base.analyze(w)));
             order.retain(|c| c != w);
-            order.insert(0, w.clone());
+            order.insert(usize::from(lowered), w.clone());
             src.insert(w.clone(), "学習".into());
+        }
+        // 「きのう」だけの読みは、変換モデルが迷っていれば「昨日」を先に（D0302。v1.1 のモデルは、前の字が無いと「機能」を先に出す）。
+        // 前の字から「機能」がはっきり良いとき（新しい機能・変換の機能）と、作者が「機能」を覚えさせたときは替えない
+        if pref.is_none() && reading.trim_end_matches(['、', '。', '？', '！', '?', '!']) == "きのう" {
+            // 候補の「？」「！」は全角、読みは半角で届くので、1番目の字から作る
+            let day = order.first().map(|t| t.replacen("機能", "昨日", 1)).unwrap_or_default();
+            if let Some(t) = order.first().filter(|t| t.starts_with("機能") && src.get(*t).is_none_or(|s| s == "核") && order.contains(&day) && lead(t, &day) < KINOU_LEAD).cloned() {
+                order.retain(|c| *c != day);
+                order.insert(0, day.clone());
+                src.insert(day, "昨日".into());
+                debug_assert!(order[1] == t);
+            }
         }
         // 辞書チューニングの②（作者が認めた上げる・下げる）：上げる字は、学習で1位が決まっていれば2番目、無ければ1番目へ。
         // 下げる字は1ページ目の終わり（9番目）へ（一覧のいちばん後ろへ回すと、あとで候補の数で切られて消えるので。下げるのは消すことではない）。
         // 候補に無い字は足さない（並べ替えるだけ）
         let (up, down) = crate::tune::priorities(&q.work, reading);
         if !up.is_empty() || !down.is_empty() {
-            let at = usize::from(pref.is_some() && !order.is_empty());
+            let at = usize::from(pref.is_some() && !lowered && !order.is_empty());
             for w in up.iter().rev() {
                 if order.contains(w) && pref.as_ref().map(|(p, _)| p) != Some(w) {
                     order.retain(|c| c != w);
@@ -1266,7 +1367,7 @@ impl Core {
         self.engine_answer_full(reading, context, continue_beam, app, title, Ask::default())
     }
 
-    /// フロントエンドの確定の知らせ（`{"commit":{"text","reading","app","id"}}`・`{"retract":{"id","left"}}`）を、文脈の代わりに使うために覚える。
+    /// フロントエンドの確定の知らせ（`{"commit":{"text","reading","app","id"}}`・`{"retract":{"id","left"}}`・`{"erased":{"app","chars" か "all"}}`）を、文脈の代わりに使うために覚える。
     /// メモリーに置くだけで、どこにも書かない。試しの身なりの分は、呼ぶ側が渡さない
     pub fn heard(&mut self, n: &serde_json::Value) {
         let s = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -1275,9 +1376,11 @@ impl Core {
             if c.get("private").and_then(|p| p.as_bool()) == Some(true) {
                 return self.recent.forget();
             }
-            self.recent.committed(&s(c, "app"), id(c), &half_width(&s(c, "reading")), &half_width(&s(c, "text")), Instant::now());
+            self.recent.committed(&s(c, "app"), id(c), &half_width(&s(c, "reading")), &context_form(&s(c, "text")), Instant::now());
         } else if let Some(r) = n.get("retract") {
-            self.recent.retracted(id(r), &half_width(&s(r, "left")));
+            self.recent.retracted(id(r), &context_form(&s(r, "left")));
+        } else if let Some(e) = n.get("erased") {
+            self.recent.erased(&s(e, "app"), e.get("chars").and_then(|x| x.as_u64()).map(|n| n.min(80) as usize));
         }
     }
 
@@ -1479,7 +1582,10 @@ impl Core {
             vertical: pick.vertical,
             no_dates: ask.no_dates,
         };
-        let out = self.convert(&q)?;
+        let mut out = self.convert(&q)?;
+        if ask.erased {
+            self.rejoin(reading, &ctx, &mut out)?;
+        }
         if let Some(c) = out.cands.first() {
             if !ask.trial {
                 self.recent.pending = Some((reading.to_string(), c.text.clone()));
@@ -1490,6 +1596,30 @@ impl Core {
         self.last_pinned = pins_of(reading, &out.cands);
         self.last_ans = Some(LastAns { reading: reading.to_string(), context: context.to_string(), zenz: self.zenz_used, cands: ans.0.clone(), pos: ans.1.clone(), typo_done: typo, head_empty: self.head_empty, work: q.work.clone(), pinned: self.last_pinned.clone(), place: app.unwrap_or("").to_lowercase() });
         Ok(ans)
+    }
+
+    /// 語の途中まで消して打ち直したとき（入れてく｜ださい。D0304）：前に残ったかな1〜3字をつなげて読み直し、全部かなの語になるなら、
+    /// 打ったかなを1番目にする。残りだけを変換すると「ダサい」のような別の語になるため。作者の覚えた字・辞書の語が1番目なら替えない
+    fn rejoin(&mut self, reading: &str, context: &str, out: &mut ConvertOut) -> Result<()> {
+        const TAIL: usize = 3;
+        let Some(top) = out.cands.first() else { return Ok(()) };
+        // 覚えた分の点だけで1番目に上がった候補は、出どころが「核」のまま。変換モデルの1番でなければ、覚えた物と見て替えない
+        let learned = self.last_model.as_ref().is_some_and(|(r, m)| r == reading && m.get(&top.text).is_none_or(|s| m.values().any(|o| o > s)));
+        if top.src != "核" || learned || clen(reading) < 2 || !all_hira(reading) || all_hira(&top.text) {
+            return Ok(());
+        }
+        let ctx: Vec<char> = context.chars().collect();
+        let tail = ctx.iter().rev().take(TAIL).take_while(|c| all_hira(&c.to_string())).count();
+        for k in 1..=tail {
+            let whole: String = ctx[ctx.len() - k..].iter().collect::<String>() + reading;
+            let before: String = ctx[..ctx.len() - k].iter().collect();
+            if self.base.candidates(&whole, &before)?.first().is_some_and(|c| c.text == whole) {
+                out.cands.retain(|c| c.text != reading);
+                out.cands.insert(0, Cand { text: reading.to_string(), src: "打ち直し".into() });
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn english_cands(&self, reading: &str) -> Vec<String> {
@@ -1508,6 +1638,18 @@ impl Core {
             }
         }
         vec![]
+    }
+
+    /// 前の文に合わない同音語の候補（1番目と同音語だけが違い、変換モデルの点がはっきり低い物。D0301）。
+    /// フロントエンドは、自分の学習でこれを1番目へ上げない（エンジンが1番目に決めた物は入らない）
+    pub fn unfit_of(&self, reading: &str, cands: &[String]) -> Vec<String> {
+        const SEEN: usize = 20;
+        let Some((_, m)) = self.last_model.as_ref().filter(|(r, _)| r == reading) else { return vec![] };
+        let Some(top) = cands.first().filter(|_| crate::text::has_homonym_reading(reading)) else { return vec![] };
+        let low = m.values().copied().fold(f32::INFINITY, f32::min) - 1.0;
+        let of = |c: &String| m.get(c).copied().unwrap_or(low);
+        let t = self.base.analyze(top);
+        cands[1..].iter().take(SEEN).filter(|c| of(top) - of(c) > HOMONYM_LEAD && crate::text::homonyms_differ(&t, &self.base.analyze(c))).cloned().collect()
     }
 
     /// いまの作品・アプリで、この読みに覚えている書き方（候補の窓の「学」の印。D0221）
@@ -2045,6 +2187,8 @@ pub struct Ask {
     pub no_dates: bool,
     /// 設定で「関西弁の候補」を入れてある（D0207）
     pub kansai: bool,
+    /// 確定した字を Backspace で消した直後の打ち始め（D0304。`rejoin`）
+    pub erased: bool,
 }
 
 /// 設定の「関西弁の候補」で使う方言の名前（データの `方言/関西弁.tsv`）
@@ -2530,7 +2674,21 @@ mod tests {
         // 短い読みの確定は、打ち直しと見ない
         r.committed("LINE.exe", 12, "こと", "事", t);
         assert_eq!(r.context_for("いま", t), "それを断るなら事");
+        // 前の字を見せないアプリで、消した数だけが届く。確定をまたいで消しても、残りだけを使う
+        r.erased("line.exe", Some(1));
+        assert_eq!(r.context_for("いま", t), "それを断るなら");
+        r.erased("LINE.exe", Some(3));
+        assert_eq!(r.context_for("いま", t), "それを断");
+        r.erased("Code.exe", Some(3));
+        assert_eq!(r.context_for("いま", t), "それを断", "ほかのアプリの分は見ない");
+        r.committed("LINE.exe", 13, "", &context_form("……"), t);
+        assert_eq!(r.context_for("いま", t), "それを断......");
+        r.erased("LINE.exe", Some(1));
+        assert_eq!(r.context_for("いま", t), "それを断...", "「…」は3字で1つ");
+        r.erased("LINE.exe", None);
+        assert_eq!(r.context_for("いま", t), "", "カーソルが動いた");
         assert_eq!(half_width("ほんと？　Ａ１…「」"), "ほんと? A1…「」");
+        assert_eq!(context_form("ほんと？……‥￥"), "ほんと?........¥");
         // 長く続いても後ろだけ。切れた確定を消されたら、全部捨てる
         r.asked("LINE.exe", true);
         r.committed("LINE.exe", 8, "", &"長".repeat(100), t);

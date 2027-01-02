@@ -75,7 +75,7 @@ fn id_of(m: &Value) -> Option<Id> {
 
 /// 1件を消す。途中で書けなければ、消した分を戻して Err
 pub fn forget(places: &Places, m: &Value) -> Result<(), String> {
-    let id = id_of(m).ok_or("どの学習かが分かりません")?;
+    let id = id_of(m).ok_or("対象の学習を特定できません")?;
     let (key, reading, text) = &id;
     let mut undo = Undo { lines: vec![], times: (m["engine"] != false).then(|| m["times"].as_u64().unwrap_or(1).clamp(1, 1000) as u32), joined: m["joined"] == true };
     let done = (|| -> std::io::Result<()> {
@@ -90,7 +90,7 @@ pub fn forget(places: &Places, m: &Value) -> Result<(), String> {
     })();
     if let Err(e) = done {
         let stuck = undo.lines.iter().filter(|(p, l)| put_back(p, l).is_err()).count();
-        return Err(if stuck == 0 { format!("学習を削除できませんでした（元のままです）: {e}") } else { format!("学習を途中までしか削除できませんでした。もう一度［削除］を押してください: {e}") });
+        return Err(if stuck == 0 { format!("学習を削除できませんでした（変更はありません）: {e}") } else { format!("学習の一部を削除できませんでした。もう一度［削除］を押してください: {e}") });
     }
     UNDO.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(id, undo);
     Ok(())
@@ -98,9 +98,9 @@ pub fn forget(places: &Places, m: &Value) -> Result<(), String> {
 
 /// このアプリで消した1件を、消す前の回数で戻す。途中で書けなければ、まだの分だけを残して Err（もう一度押せる）
 pub fn restore(places: &Places, m: &Value) -> Result<(), String> {
-    let id = id_of(m).ok_or("どの学習かが分かりません")?;
+    let id = id_of(m).ok_or("対象の学習を特定できません")?;
     let mut all = UNDO.lock().unwrap_or_else(|e| e.into_inner());
-    let undo = all.get_or_insert_default().get_mut(&id).ok_or("戻す分が残っていません")?;
+    let undo = all.get_or_insert_default().get_mut(&id).ok_or("元に戻せる学習がありません")?;
     let why = |e: std::io::Error| format!("学習を元に戻せませんでした。もう一度［元に戻す］を押してください: {e}");
     while let Some((p, l)) = undo.lines.last() {
         put_back(p, l).map_err(why)?;
@@ -121,8 +121,8 @@ pub fn answer(places: Option<Places>, action: &str, m: &Value) -> Value {
         "type": "learned_done", "key": m["key"], "reading": m["reading"], "text": m["text"],
         "forgot": restoring != r.is_ok(), "failed": r.is_err(),
         "status": match r {
-            Ok(()) if restoring => "元に戻しました。次に打つときから効きます。".to_string(),
-            Ok(()) => "削除しました。次に打つときから効きます。".to_string(),
+            Ok(()) if restoring => "元に戻しました。次の入力から反映されます。".to_string(),
+            Ok(()) => "削除しました。次の入力から反映されます。".to_string(),
             Err(e) => e,
         },
     })

@@ -35,8 +35,8 @@ pub(crate) enum Unread {
 impl std::fmt::Display for Unread {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Unread::Busy(e) => write!(f, "いま読めない（{e}）"),
-            Unread::Broken => write!(f, "壊れている（JSON として読めない）"),
+            Unread::Busy(e) => write!(f, "現在読み込めない（{e}）"),
+            Unread::Broken => write!(f, "破損している（JSON として読み込めない）"),
         }
     }
 }
@@ -121,7 +121,7 @@ pub(crate) fn write_lock_now() -> WriteLock {
 fn take_in_lock() -> WriteLock {
     lock_tries(&paths::learn_dir().join("取り込み.lock"), 1)
 }
-fn lock_tries(path: &Path, tries: usize) -> WriteLock {
+pub(crate) fn lock_tries(path: &Path, tries: usize) -> WriteLock {
     let Ok(f) = fs::OpenOptions::new().create(true).truncate(false).write(true).open(path) else { return WriteLock { file: None, busy: false } };
     let mut busy = false;
     for i in 0..tries {
@@ -171,6 +171,24 @@ pub fn works() -> Vec<String> {
     v
 }
 
+/// 設定資料の読みを、打つときの形に：ひらがなにし、繰り返しの印は前の字に開く（かねこみすゞ → かねこみすず）。
+/// 統合は「ゝ」「ゞ」をかなとして書くが、キーでは前の字をもう一度打つ
+pub fn typed_reading(s: &str) -> String {
+    const PLAIN: &str = "かきくけこさしすせそたちつてとはひふへほう";
+    const VOICED: &str = "がぎぐげござじずぜぞだぢづでどばびぶべぼゔ";
+    let swap = |c: char, from: &str, to: &str| from.chars().position(|x| x == c).and_then(|i| to.chars().nth(i));
+    let mut out = String::new();
+    for c in hira(s.trim()).chars() {
+        let last = out.chars().next_back();
+        out.push(match (c, last) {
+            ('ゝ' | 'ヽ', Some(l)) => swap(l, VOICED, PLAIN).unwrap_or(l),
+            ('ゞ' | 'ヾ', Some(l)) => swap(l, PLAIN, VOICED).unwrap_or(l),
+            _ => c,
+        });
+    }
+    out
+}
+
 /// 作品辞書：設定資料の名前と読み（2字以上・読みがかな）
 pub fn work_terms(work: &str) -> Terms {
     work_terms_in(&paths::novel().join(work))
@@ -187,7 +205,7 @@ pub fn work_terms_in(dir: &Path) -> Terms {
                 continue;
             }
             if let (Some(name), Some(rd)) = (j.get("name").and_then(Value::as_str), j.get("reading").and_then(Value::as_str)) {
-                let rd = hira(rd.trim());
+                let rd = typed_reading(rd);
                 if clen(name) >= 2 && all_hira(&rd) {
                     put(&mut t, name, &rd);
                 }
@@ -227,7 +245,7 @@ pub fn dict_terms(p: &Path) -> Option<(Terms, usize)> {
         if f.get(2).is_some_and(|k| k.trim() == FREQUENT) {
             continue;
         }
-        let (name, rd) = (f.first().copied().unwrap_or("").trim(), hira(f.get(1).copied().unwrap_or("").trim()));
+        let (name, rd) = (f.first().copied().unwrap_or("").trim(), typed_reading(f.get(1).copied().unwrap_or("")));
         if clen(name) >= 2 && clen(name) <= 64 && clen(&rd) <= 64 && all_hira(&rd) {
             put(&mut t, name, &rd);
         } else {
@@ -257,7 +275,7 @@ pub fn dict_noreading(p: &Path) -> Option<(Vec<(String, u64)>, Terms)> {
         }
         out.push((name.to_string(), n));
     }
-    let people = s.lines().map(|l| l.split('\t').collect::<Vec<_>>()).filter(|f| f.len() > 2 && f[2] == "character" && !f[0].starts_with('#')).map(|f| (f[0].to_string(), hira(f[1]))).filter(|(_, r)| all_hira(r)).collect();
+    let people = s.lines().map(|l| l.split('\t').collect::<Vec<_>>()).filter(|f| f.len() > 2 && f[2] == "character" && !f[0].starts_with('#')).map(|f| (f[0].to_string(), typed_reading(f[1]))).filter(|(_, r)| all_hira(r)).collect();
     Some((out, people))
 }
 /// 作品の本文（同じ読みの別の語が本文によく出るかを数えるため。メモリーに持つだけ）
@@ -313,7 +331,7 @@ pub fn dict_frequent(p: &Path) -> Terms {
         if f.get(2).map(|k| k.trim()) != Some(FREQUENT) {
             continue;
         }
-        let (name, rd) = (f[0].trim().to_string(), hira(f.get(1).copied().unwrap_or("").trim()));
+        let (name, rd) = (f[0].trim().to_string(), typed_reading(f.get(1).copied().unwrap_or("")));
         if !(clen(&name) >= 2 && clen(&name) <= 64 && clen(&rd) <= 64 && all_hira(&rd)) || name == rd {
             continue;
         }
@@ -440,18 +458,19 @@ pub fn toggle_word(work: &str, text: &str, reading: &str) -> anyhow::Result<bool
     anyhow::ensure!(!text.is_empty() && all_hira(&reading), "読みはかなで");
     // 画面から1回ずつ頼まれる物なので、打つときより長く待つ。それでも取れなければ、もう片方の語を消さないように断る
     let lock = lock_tries(&paths::learn_dir().join("書く.lock"), 300);
-    anyhow::ensure!(!lock.busy(), "ほかの登録がまだ終わっていないので、書かずに止めた。少し待ってから、もう一度登録してください");
+    anyhow::ensure!(!lock.busy(), "別の登録を処理中のため、登録を中止しました。しばらく待ってから、もう一度登録してください");
     // 作者が手で直すこともあるファイルなので、読めない・壊れているときは触らずに断る
     let mut d = match read_strict(&words_path(work)) {
         Ok(None) => Map::new(),
         Ok(Some(Value::Object(m))) => m,
-        Ok(Some(_)) => anyhow::bail!("登録した単語のファイル（{}.json）の形が違うので、書かずに止めた", safe_name(work)),
-        Err(e) => anyhow::bail!("登録した単語のファイル（{}.json）が{e}ので、書かずに止めた", safe_name(work)),
+        Ok(Some(_)) => anyhow::bail!("登録した単語のファイル（{}.json）の形式が正しくないため、登録を中止しました", safe_name(work)),
+        Err(e) => anyhow::bail!("登録した単語のファイル（{}.json）が{e}ため、登録を中止しました", safe_name(work)),
     };
     // ほかの機械で登録した語（ファイルには無い）を外すときも、外したと記録する
     let shown = user_words(work).iter().any(|(w, r)| w == text && *r == reading);
     let own = d.get(text).and_then(Value::as_str).map(str::to_string);
-    let added = if own.as_deref() == Some(reading.as_str()) || shown {
+    // 自分のファイルに残っていても、ほかの機械で外していれば見えていない。そのときは登録し直す（外すと数えると、2回押さないと戻らない）
+    let added = if shown {
         // 外すのは、この読みで登録した分だけ（別の読みで登録してある自分の分は残す）
         if own.as_deref() == Some(reading.as_str()) {
             d.shift_remove(text);
@@ -461,16 +480,16 @@ pub fn toggle_word(work: &str, text: &str, reading: &str) -> anyhow::Result<bool
         // このファイルは1つの字に読みを1つだけ持つ。別の読みで足すと前の読みが黙って消えるので、書かずに断る（点検）。
         // 断るのは、別の読みがいま一覧に見えているとき（ほかの機械の登録も）。ほかの機械で外した語は見えず、断ると外しようが無い
         if let Some((_, o)) = user_words(work).iter().find(|(w, _)| w == text) {
-            anyhow::bail!("この字は、もう別の読み（{o}）で登録してあります。替えるときは、先にそちらを外してください");
+            anyhow::bail!("この単語は、別の読み（{o}）ですでに登録されています。変更する場合は、先にその登録を解除してください");
         }
         d.insert(text.to_string(), Value::String(reading.clone()));
         true
     };
     write_atomic(&words_path(work), &serde_json::to_string_pretty(&Value::Object(d))?)?;
     let kept = crate::record::append(if added { "登録" } else { "外した" }, work, &reading, text, None);
-    // ほかの機械の登録は、外した出来事を記録に書けて初めて外れる。自分のファイルの分は、書けなくても外れている
-    if shown && !added && user_words(work).iter().any(|(w, r)| w == text && *r == reading) {
-        kept.map_err(|e| anyhow::anyhow!("外したことを記録に書けなかったので、外れていません（{e}）"))?;
+    // ほかの機械で登録した・外した語は、自分の出来事を記録に書けて初めて替わる。自分のファイルの分は、書けなくても替わっている
+    if user_words(work).iter().any(|(w, r)| w == text && *r == reading) != added {
+                kept.map_err(|e| anyhow::anyhow!("記録に書き込めなかったため、{}（{e}）", if added { "登録できませんでした" } else { "登録を解除できませんでした" }))?;
     }
     Ok(added)
 }
@@ -497,7 +516,7 @@ fn write_atomic_if(p: &Path, s: &str, ok: impl Fn() -> bool) -> anyhow::Result<(
         let mut left = 4;
         loop {
             if !ok() {
-                return Err(std::io::Error::other("書くあいだに、書いてよい条件が替わった"));
+                return Err(std::io::Error::other("書き込みの途中で条件が変わったため、中止しました"));
             }
             match fs::rename(&tmp, p) {
                 Err(_) if left > 0 => {
@@ -650,7 +669,7 @@ impl Learn {
     pub fn load_to_write(work: &str) -> anyhow::Result<Self> {
         let path = Self::path_of(work);
         let stamp = crate::record::cleared_stamp();
-        anyhow::ensure!(stamp.is_some(), "学習を消した印がいま読めない");
+        anyhow::ensure!(stamp.is_some(), "学習を削除した記録を読み込めません");
         let gone = crate::record::cleared()?;
         let (o, lost) = read_map_to_write(&path)?;
         let mut l = Self::of(work, Some(Value::Object(o)));
@@ -725,7 +744,7 @@ impl Learn {
         for f in forgot {
             let (reading, text) = (f["読み"].as_str().unwrap_or(""), f["書き方"].as_str().unwrap_or(""));
             let n = whole.get(reading).and_then(|g| g.get(text)).and_then(Value::as_f64).unwrap_or(0.0);
-            let later = mine.iter().filter(|v| v["読み"] == f["読み"] && v["書き方"] == f["書き方"] && v["t"].as_u64() > f["t"].as_u64()).count() as f64;
+            let later = mine.iter().filter(|v| v["読み"] == f["読み"] && v["書き方"] == f["書き方"] && crate::record::cmp_time(v, f).is_gt()).count() as f64;
             if n > later {
                 Self::lower(whole, reading, text, n - later);
                 let mut prev = String::new();
@@ -1160,7 +1179,7 @@ fn put_back(p: &Path, was: &Option<Vec<u8>>) -> anyhow::Result<()> {
 /// 戻りは（移したファイルの数, 移した先, 消しているあいだに書き戻されて残った数）。動いているエンジンは、消した印（`record::cleared_stamp`）を見て覚えを捨てる
 pub fn clear_learned() -> anyhow::Result<(usize, Option<PathBuf>, usize)> {
     let lock = write_lock();
-    anyhow::ensure!(lock.held(), "学習のファイルをほかの動きが使っている（少し待って、もう一度）");
+    anyhow::ensure!(lock.held(), "学習のファイルは使用中です。しばらく待ってから、もう一度お試しください");
     let files = learned_files()?;
     let (gone, taken) = (crate::record::cleared_path(), shell_mark());
     let (gone_was, taken_was) = (read_bytes(&gone)?, read_bytes(&taken)?);
@@ -1205,9 +1224,9 @@ pub fn clear_learned() -> anyhow::Result<(usize, Option<PathBuf>, usize)> {
         let marks = [put_back(&taken, &taken_was), put_back(&gone, &gone_was)].into_iter().filter(Result::is_err).count();
         let _ = fs::remove_dir(&to); // 空のときだけ消える
         // 画面には1行だけ出る
-        anyhow::ensure!(stuck == 0, "学習を消す途中で止まり、{stuck} 件を戻せなかった（{} に残っている）：{e:#}", to.display());
-        anyhow::ensure!(marks == 0, "学習のファイルは元へ戻したが、消した印を戻せなかった：{e:#}");
-        anyhow::bail!("学習を消せなかった（元のまま）：{e:#}");
+        anyhow::ensure!(stuck == 0, "学習の削除が中断され、{stuck} 件のファイルを元に戻せませんでした（{} に残っています）：{e:#}", to.display());
+        anyhow::ensure!(marks == 0, "学習の削除を中止し、学習のファイルは元に戻しましたが、削除した記録を元に戻せませんでした：{e:#}");
+        anyhow::bail!("学習を削除できませんでした（学習は元のままです）：{e:#}");
     }
     Ok((files.len(), (files.len() + late > 0).then_some(to), left))
 }
@@ -1568,6 +1587,12 @@ mod tests {
     }
 
     /// フロントエンドが履歴を詰め直しても、前に取り込んだ選びをもう一度は足さない。消して作り直したときは、頭から読む
+    #[test]
+    fn repeat_marks_open_to_what_is_typed() {
+        for (a, b) in [("かねこみすゞ", "かねこみすず"), ("いすゞ", "いすず"), ("こゝろ", "こころ"), ("ミスヾ", "みすず"), ("ばゝ", "ばは"), (" あかり ", "あかり"), ("ゝ", "ゝ")] {
+            assert_eq!(typed_reading(a), b);
+        }
+    }
     #[test]
     fn a_compacted_history_is_not_taken_in_again() {
         let d = at("packed");

@@ -182,6 +182,21 @@ fn breaks_context(vk: u32, ctrl_or_alt: bool) -> bool {
     matches!(vk, 0x08 | 0x09 | 0x0D | 0x20 | 0x21..=0x28 | 0x2D | 0x2E)
 }
 
+/// rittoku: アプリへ通したキーが、カーソルの前の字をどう替えるか。true：1字消える。false：カーソルが動く・まとめて消えるなどで分からない。
+/// None：前の字は残るか、続きとして使ってよい（改行・空白。LINE は Enter で送ったあとも、前の文が文脈になる）
+fn passed_edit(vk: u32, ctrl: bool, alt: bool) -> Option<bool> {
+    match vk {
+        0x0D => None,
+        // Alt+Tab：窓を替えただけ
+        0x09 if alt => None,
+        _ if ctrl || alt => breaks_context(vk, true).then_some(false),
+        VK_BACK => Some(true),
+        // Tab・PgUp PgDn End Home・矢印
+        0x09 | 0x21..=0x28 => Some(false),
+        _ => None,
+    }
+}
+
 impl SetsunaTextService_Impl {
     /// `OnKeyDown`'s body: what `vk` does, and whether the IME ate it.
     fn key_down(&self, pic: Option<&ITfContext>, vk: u32) -> Result<BOOL> {
@@ -260,6 +275,10 @@ impl SetsunaTextService_Impl {
         }
 
         if ctrl_down() || alt_down() || win_down() {
+            // rittoku: Chromium は OnTestKeyDown を呼ばないので、Ctrl+A・Ctrl+Backspace などもここで知らせる（同じ知らせは重なってもよい）
+            if ctrl_down() || alt_down() {
+                self.note_passthrough(vk);
+            }
             return Ok(FALSE);
         }
 
@@ -303,6 +322,7 @@ impl SetsunaTextService_Impl {
                     && crate::tsf::edit_session::apply_tail_newline(context, client_id, text)
                 {
                     setsuna_core::diagnostics::log("tail: newline added".to_string());
+                    self.inner.borrow_mut().engine.end_erase();
                     return Ok(TRUE);
                 }
             }
@@ -552,6 +572,13 @@ impl SetsunaTextService_Impl {
     /// is idempotent.
     fn note_passthrough(&self, vk: u32) {
         if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            // rittoku: 消した字を、エンジンが文脈の代わりに使わないように
+            if let Some(one) = passed_edit(vk, ctrl_down(), alt_down()) {
+                inner.engine.passed_edit(one);
+            } else if matches!(vk, 0x0D | 0x20 | 0x30..=0x5A) && !ctrl_down() && !alt_down() && !inner.engine.is_active() {
+                // 改行・空白・字がアプリへ行った：消した直後の打ち直しではなくなる（D0304）
+                inner.engine.end_erase();
+            }
             if !inner.engine.is_active() && breaks_context(vk, ctrl_down() || alt_down()) {
                 inner.engine.forget_context();
             }
@@ -1531,6 +1558,14 @@ mod tests {
         assert!(note_backspace_here(VK_BACK, false), "いきなり OnKeyDown（Chrome・VS Code）");
         assert!(!note_backspace_here(VK_BACK, true), "問い合わせで確かめ済み");
         assert!(!note_backspace_here(0x0D, false), "Backspace だけ");
+        // 消した字を文脈の代わりに使わないための見分け
+        assert_eq!(passed_edit(VK_BACK, false, false), Some(true));
+        for (vk, ctrl) in [(VK_BACK, true), (0x41, true), (0x5A, true), (0x25, false), (0x24, false), (0x09, false)] {
+            assert_eq!(passed_edit(vk, ctrl, false), Some(false), "{vk:#x}");
+        }
+        for (vk, ctrl, alt) in [(0x0D, false, false), (0x0D, true, false), (0x20, false, false), (0x43, true, false), (0x11, true, false), (0x09, false, true), (0x70, false, false), (0x41, false, false)] {
+            assert_eq!(passed_edit(vk, ctrl, alt), None, "{vk:#x}");
+        }
     }
 
     #[test]

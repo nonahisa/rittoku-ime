@@ -51,13 +51,13 @@ fn work_args(target: &str) -> Vec<String> {
 pub(crate) fn run_json(exe: &Path, args: &[String], stdin: Option<&str>) -> Result<Value, String> {
     let mut c = command(exe);
     c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = c.spawn().map_err(|e| format!("エンジンを起こせません: {e}"))?;
+    let mut child = c.spawn().map_err(|e| format!("エンジンを起動できません: {e}"))?;
     if let Some(mut si) = child.stdin.take() {
         if let Some(t) = stdin {
-            si.write_all(t.as_bytes()).map_err(|e| format!("文章を渡せません: {e}"))?;
+            si.write_all(t.as_bytes()).map_err(|e| format!("エンジンに文章を送信できません: {e}"))?;
         }
     }
-    let out = child.wait_with_output().map_err(|e| format!("エンジンが答えません: {e}"))?;
+    let out = child.wait_with_output().map_err(|e| format!("エンジンが応答しません: {e}"))?;
     serde_json::from_slice(&out.stdout).map_err(|_| why_failed(&out.stderr))
 }
 
@@ -65,8 +65,8 @@ pub(crate) fn run_json(exe: &Path, args: &[String], stdin: Option<&str>) -> Resu
 fn why_failed(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     match text.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
-        Some(l) => format!("エンジンが止まりました: {}", l.chars().take(200).collect::<String>()),
-        None => "エンジンが答えませんでした（エンジンが古いかもしれません）".to_string(),
+        Some(l) => format!("エンジンが停止しました: {}", l.chars().take(200).collect::<String>()),
+        None => "エンジンが応答しませんでした（エンジンのバージョンが古い可能性があります）".to_string(),
     }
 }
 
@@ -82,7 +82,7 @@ fn learn_items(exe: &Path, target: &str, items: &[(String, String)]) -> Value {
     // 同じ名前の文章は、前の分と入れ替わる。黙って替えずに、いくつ替えたかを伝える
     let before = sources(exe, target);
     let same = items.iter().filter(|(n, _)| before.as_array().is_some_and(|b| b.iter().any(|s| s["name"] == n.as_str()))).count();
-    let swapped = if same > 0 { format!("。同じ名前の {same} 件は、前の分と入れ替えました") } else { String::new() };
+    let swapped = if same > 0 { format!("。同じ名前の {same} 件は、以前の内容と置き換えました") } else { String::new() };
     for (name, text) in items {
         let mut a = vec!["learn-text".to_string()];
         a.extend(work_args(target));
@@ -92,15 +92,15 @@ fn learn_items(exe: &Path, target: &str, items: &[(String, String)]) -> Value {
                 ok += 1;
                 chars += v["learned"][0]["chars"].as_u64().unwrap_or(0);
             }
-            Ok(_) => err = Some("覚えられませんでした".to_string()),
+            Ok(_) => err = Some("学習できませんでした".to_string()),
             Err(e) => err = Some(e),
         }
     }
     let failed = err.is_some();
     let status = match err {
         Some(e) if ok == 0 => e,
-        Some(e) => format!("{ok} 件を覚えました（{chars} 字）。覚えられなかったものがあります: {e}"),
-        None => format!("{ok} 件を覚えました（{chars} 字）{swapped}。次に打つときから効きます。"),
+        Some(e) => format!("{ok} 件を学習しました（{chars} 字）。学習できなかったものがあります: {e}"),
+        None => format!("{ok} 件を学習しました（{chars} 字）{swapped}。次の入力から反映されます。"),
     };
     json!({"type": "text", "available": true, "sources": sources(exe, target), "status": status, "failed": failed, "done": true})
 }
@@ -184,8 +184,8 @@ pub fn handle(dirs: &[PathBuf], action: &str, message: &Value, proxy: &EventLoop
             a.extend(work_args(&target));
             a.push(message["tag"].as_str().unwrap_or_default().to_string());
             let (failed, status) = match run_json(&exe, &a, None) {
-                Ok(v) if v["forgot"] == true => (false, "消しました。次に打つときから効きます。".to_string()),
-                Ok(_) => (true, "消せませんでした".to_string()),
+                Ok(v) if v["forgot"] == true => (false, "削除しました。次の入力から反映されます。".to_string()),
+                Ok(_) => (true, "削除できませんでした".to_string()),
                 Err(e) => (true, e),
             };
             Some(json!({"type": "text", "available": true, "sources": sources(&exe, &target), "status": status, "failed": failed}))
@@ -200,7 +200,7 @@ mod tests {
 
     #[test]
     fn the_engines_own_reason_is_told() {
-        assert_eq!(why_failed("読んでいます\nError: 書けない\n\n".as_bytes()), "エンジンが止まりました: Error: 書けない");
+        assert_eq!(why_failed("読んでいます\nError: 書けない\n\n".as_bytes()), "エンジンが停止しました: Error: 書けない");
         assert!(why_failed(b"").contains("古い"));
     }
 
@@ -229,7 +229,7 @@ mod tests {
         let r = learn_items(&exe, "試しの作品", &items);
         println!("{r}");
         assert_eq!(r["done"], true);
-        assert!(r["status"].as_str().unwrap().starts_with("2 件を覚えました"), "{r}");
+        assert!(r["status"].as_str().unwrap().starts_with("2 件を学習しました"), "{r}");
         let s = r["sources"].as_array().unwrap();
         assert_eq!(s.len(), 2);
         assert!(!r.to_string().contains("柚葵"), "答えに本文が出ない");

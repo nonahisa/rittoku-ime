@@ -68,6 +68,9 @@ struct DaemonRequest<'a> {
     /// Rittoku IME：設定で「関西弁の候補」を入れてある
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     kansai: bool,
+    /// Rittoku IME：確定した字を Backspace で消した直後の打ち始め（`set_erased`）
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    erased: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     translate: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,6 +113,9 @@ struct DaemonResponse {
     /// Rittoku IME：この読みに覚えている書き方（`EngineResult::learned`）
     #[serde(default)]
     learned: Vec<String>,
+    /// Rittoku IME：前の文に合わない同音語の候補（`EngineResult::unfit`）
+    #[serde(default)]
+    unfit: Vec<String>,
     /// Rittoku IME：打っている原稿が縦書きか（`EngineResult::vertical`）
     #[serde(default)]
     vertical: Option<bool>,
@@ -140,6 +146,8 @@ struct Pending {
     dispatched_at: Instant,
     /// 六徳 IME：確定の知らせ。あれば変換の頼みでなく知らせの1行を送り、答えは捨てる
     notice: Option<crate::engine_client::AppNotice>,
+    /// Rittoku IME：消した直後の打ち始めの頼みか（`set_erased`。D0304）
+    erased: bool,
 }
 
 #[derive(Default)]
@@ -167,7 +175,7 @@ struct State {
     /// An analysis its caller waits for: sent before `pending`.
     analysis: Option<Pending>,
     in_flight: Option<InFlight>,
-    /// 六徳 IME：確定の知らせ。変換の頼みのあとに送る
+    /// 六徳 IME：確定の知らせ。頼みより先にあった分は先に、あとの分は変換の頼みのあとに送る
     notices: std::collections::VecDeque<Pending>,
 }
 
@@ -291,6 +299,7 @@ impl Shared {
             return;
         }
         st.analysis = Some(Pending {
+            erased: false,
             req_id: self.next_analysis.fetch_add(1, Ordering::SeqCst),
             context: String::new(),
             reading: String::new(),
@@ -315,6 +324,7 @@ impl Shared {
             return false;
         }
         lock(&self.state).analysis = Some(Pending {
+            erased: false,
             req_id,
             context: String::new(),
             reading: String::new(),
@@ -347,6 +357,7 @@ impl Shared {
         let deadline = Instant::now() + timeout;
         let texts = analyze.len();
         lock(&self.state).analysis = Some(Pending {
+            erased: false,
             notice: None,
             req_id: id,
             context: String::new(),
@@ -504,6 +515,7 @@ impl EngineClient for ChildDaemonClient {
         {
             let mut st = lock(&self.shared.state);
             st.pending = Some(Pending {
+                erased: erased(),
                 notice: None,
                 req_id,
                 context: context.to_string(),
@@ -595,7 +607,14 @@ fn next_request(shared: &Shared) -> Option<Pending> {
     if !shared.alive.load(Ordering::SeqCst) {
         return None;
     }
-    let p = st.analysis.take().or_else(|| st.pending.take()).or_else(|| st.notices.pop_front())?;
+    // rittoku: 頼みより先にあった確定の知らせは、先に送る（追い越すと、エンジンはいま確定した字を知らずに変換する）
+    let told_first = matches!((st.notices.front(), &st.pending), (Some(n), Some(p)) if n.dispatched_at <= p.dispatched_at);
+    let p = st
+        .analysis
+        .take()
+        .or_else(|| if told_first { st.notices.pop_front() } else { None })
+        .or_else(|| st.pending.take())
+        .or_else(|| st.notices.pop_front())?;
     st.in_flight = Some(InFlight {
         notice: p.notice.is_some(),
         req_id: p.req_id,
@@ -639,6 +658,7 @@ fn request_line(shared: &Shared, pending: &Pending) -> Option<String> {
         trial: crate::config::trial(),
         no_dates: NO_DATES.load(Ordering::SeqCst),
         kansai: KANSAI.load(Ordering::SeqCst),
+        erased: pending.erased,
         translate: pending.translate.as_deref().filter(|_| !pending.ahead),
         pretranslate: pending.translate.as_deref().filter(|_| pending.ahead),
     };
@@ -847,6 +867,7 @@ fn deliver(shared: &Shared, resp: DaemonResponse, inflight: Option<InFlight>, no
             pinned: resp.candidate_pinned,
             learn_key: resp.learn_key,
             learned: resp.learned,
+            unfit: resp.unfit,
             vertical: resp.vertical,
             corrected_reading: resp.corrected_reading,
             engine_ms: resp.engine_ms,
@@ -1227,6 +1248,7 @@ mod tests {
         let shared = Arc::new(Shared::new(&cfg));
         shared.ready.store(true, Ordering::SeqCst);
         lock(&shared.state).pending = Some(Pending {
+            erased: false,
             notice: None,
             req_id: 7,
             context: String::new(),
@@ -1340,6 +1362,7 @@ mod tests {
         let shared = Arc::new(Shared::new(&cfg));
         shared.ready.store(true, Ordering::SeqCst);
         lock(&shared.state).pending = Some(Pending {
+            erased: false,
             req_id: 7,
             context: String::new(),
             reading: "きょう".into(),
@@ -1403,6 +1426,7 @@ mod tests {
         assert!(lock(&shared.latest).is_none());
         assert!(lock(&shared.state).in_flight.is_none());
         lock(&shared.state).analysis = Some(Pending {
+            erased: false,
             req_id: 9,
             context: String::new(),
             reading: String::new(),
